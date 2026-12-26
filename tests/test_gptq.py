@@ -1,6 +1,8 @@
 """Tests for GPTQ int4 quantization (operators/gptq.py)."""
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 from palimpsest.common import set_seed
 from palimpsest.operators.gptq import (

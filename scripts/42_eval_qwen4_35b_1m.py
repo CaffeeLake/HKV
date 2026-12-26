@@ -1,25 +1,31 @@
-"""Phase-8 Frontier Mic-Drop Receipt: HorizonKV NVMe Direct-I/O L4 on Qwen4-35B-A3B (up to 1,048,576 tokens!).
+"""Qwen4-35B-A3B 1M-Token Evaluation Script: HorizonKV NVMe Direct-I/O L4 vs Stock Apple MLX.
 
-Stock Qwen4-35B-A3B (44M+ downloads, 35B / 256 experts / 3.8B active, 1,048,576 native context)
-still pins 25.0 GiB of full-attention + QSAIndexer GPU KV VRAM per 1M-token session (100 GiB at B=4).
+Stock Qwen4-35B-A3B (35B / 256 experts / 3.8B active, 1,048,576 native context)
+pins 25.0 GiB of full-attention + QSAIndexer GPU KV VRAM per 1M-token session (100 GiB at B=4).
 
-HorizonKV drops directly onto Qwen4-35B-A3B's 10 full_attention layers with ZERO weight changes:
-  - GPU KV VRAM: 25.0 GiB -> ~10-20 MiB flat (>1,250x smaller!)
-  - Permanent L4 Host RAM: 0.000 MiB (NVMe Direct-I/O F_NOCACHE aligned to 4-token blocks!)
-  - Preserves Qwen4's exact trained QSAIndexer 1,048,576-token retrieval!
+HorizonKV wraps Qwen4-35B-A3B's 10 full_attention layers with zero weight changes:
+  - Active full-attention GPU KV: 25.0 GiB -> ~50-54 MiB (~10 MiB hot ring + ~41 MiB decode working set; +61.6 MiB linear SSM state)
+  - Cold tier: O(T) int8 KV + fp16 indexer blocks on NVMe SSD (~10.71 GiB at 1M) via F_NOCACHE / POSIX_FADV_DONTNEED
+  - Preserves Qwen4's native 4-token QSAIndexer selection across 1,048,576 tokens (exact for S>1, Level-2 B=64 Super-Box for S==1 >102K).
 
 Modes:
   --parity-test   : Exact logit & needle parity vs stock Apple Qwen4ExpModel past token_budget (T=6,144).
-  --mem-compare   : Isolated subprocess peak/active GPU RAM & decode tok/s vs Stock Qwen4 (64K..256K B=4).
-  --benchmark-1m  : Live 1,048,576-token streaming + 8-depth needle recall + flat VRAM/RSS proof on Qwen4-35B-A3B.
+  --mem-compare   : Isolated subprocess peak/active GPU RAM, phys_footprint & decode tok/s vs Stock Qwen4 (64K..256K B=4).
+  --benchmark-1m  : Live 1,048,576-token streaming + 8-depth recall + multi-hop + absent guard + sustained decode + session resume.
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
+import datetime
+import gc
+import hashlib
 import json
 import os
+import platform
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -27,6 +33,7 @@ import time
 from pathlib import Path
 
 import mlx.core as mx
+import mlx_lm
 import numpy as np
 from mlx_lm import load
 
@@ -50,6 +57,60 @@ _NOUNS = ["falcon", "prism", "voyager", "summit", "canyon", "comet", "nexus", "m
 
 def _get_rss_mib() -> float:
     return float(subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())]).decode().strip()) / 1024.0
+
+
+def _get_phys_footprint_gib() -> float:
+    """True macOS phys_footprint (unified memory + wired + private) via proc_pid_rusage RUSAGE_INFO_V4."""
+    if sys.platform != "darwin":
+        return _get_rss_mib() / 1024.0
+    try:
+        lib = ctypes.CDLL("libSystem.B.dylib")
+        buf = (ctypes.c_uint64 * 64)()
+        # RUSAGE_INFO_V4 = 4; ri_phys_footprint is at byte offset 72 (uint64 index 9)
+        if lib.proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) == 0:
+            return float(buf[9]) / float(1024**3)
+    except Exception:
+        pass
+    return _get_rss_mib() / 1024.0
+
+
+def _provenance(extra: dict | None = None) -> dict:
+    """Stamp every receipt with exact git SHA, dirty flag, CLI argv, versions, and hardware."""
+    git_sha = "unknown"
+    git_dirty = None
+    try:
+        git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+        git_dirty = bool(
+            subprocess.check_output(["git", "status", "--porcelain"], stderr=subprocess.DEVNULL).decode().strip()
+        )
+    except Exception:
+        pass
+    hw = platform.machine()
+    try:
+        di = mx.device_info()
+        hw = f"{di.get('architecture', hw)} ({di.get('memory_size', 0) / (1024**3):.0f} GiB unified)"
+    except Exception:
+        pass
+    src_hashes = {}
+    root = Path(__file__).resolve().parent.parent
+    for rel in ("palimpsest/mlx_x0/qwen4_hkv.py", "scripts/42_eval_qwen4_35b_1m.py"):
+        fp = root / rel
+        if fp.exists():
+            src_hashes[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+    out = {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "git_sha": git_sha,
+        "git_dirty": git_dirty,
+        "source_sha256": src_hashes,
+        "argv": sys.argv,
+        "python": platform.python_version(),
+        "mlx": getattr(mx, "__version__", "unknown"),
+        "mlx_lm": getattr(mlx_lm, "__version__", "unknown"),
+        "hardware": hw,
+    }
+    if extra:
+        out.update(extra)
+    return out
 
 
 def _stop_ids(tok) -> set[int]:
@@ -173,37 +234,44 @@ def run_mem_worker(mode: str, model_id: str, T: int, B: int, dec_steps: int) -> 
     vocab = int(model.args.text.vocab_size)
     seq = mx.array(rng.integers(100, min(vocab - 100, 30000), size=(1, T), dtype=np.int32))
 
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(2 * 1024**3)
+    eff_steps = max(dec_steps, 40 * B)
     if mode == "stock":
         mx.reset_peak_memory()
         sessions = []
         t0 = time.perf_counter()
         for _ in range(B):
             c = model.make_cache()
-            for c0 in range(0, T, 512):
-                lg = model(seq[:, c0 : min(c0 + 512, T)], cache=c)
+            for c0 in range(0, T, 1024):
+                lg = model(seq[:, c0 : min(c0 + 1024, T)], cache=c)
                 mx.eval(lg)
+                if (c0 // 1024) % 4 == 3:
+                    mx.clear_cache()
+                if (c0 // 1024) % 8 == 7 and _get_phys_footprint_gib() > 75.0:
+                    raise MemoryError(f"Safety abort in stock mem_worker: phys_footprint > 75 GiB at T={T}, B={B}")
             sessions.append(c)
         t_pre = time.perf_counter() - t0
         kv_mib = sum(_stock_kv_bytes(c) for c in sessions) / (1024**2)
-        c0_dec = sessions[0]
         tok_in = mx.array([[42]], dtype=mx.int32)
-        for _ in range(3):
-            mx.eval(model(tok_in, cache=c0_dec))
+        for c_s in sessions:
+            mx.eval(model(tok_in, cache=c_s))
         td0 = time.perf_counter()
-        for _ in range(dec_steps):
-            lg = model(tok_in, cache=c0_dec)
+        for step_i in range(eff_steps):
+            lg = model(tok_in, cache=sessions[step_i % B])
             mx.eval(lg)
         t_dec = time.perf_counter() - td0
         return {
-            "mode": "stock_qwen4", "T": T, "B": B,
+            "mode": "stock_qwen4", "T": T, "B": B, "chunk_size": 1024, "dec_steps": eff_steps,
             "peak_gpu_mib": round(mx.get_peak_memory() / (1024**2), 1),
             "active_gpu_mib": round(mx.get_active_memory() / (1024**2), 1),
             "process_rss_mib": round(_get_rss_mib(), 1),
+            "phys_footprint_gib": round(_get_phys_footprint_gib(), 3),
             "full_attn_kv_mib": round(kv_mib, 2),
             "l4_host_mib": 0.0,
             "l4_nvme_mib": 0.0,
             "prefill_tok_s": round((T * B) / t_pre, 1),
-            "decode_tok_s": round(dec_steps / t_dec, 1),
+            "decode_tok_s": round(eff_steps / t_dec, 1),
         }
 
     patch_qwen4_with_horizonkv(model)
@@ -216,41 +284,48 @@ def run_mem_worker(mode: str, model_id: str, T: int, B: int, dec_steps: int) -> 
             for c0 in range(0, T, 1024):
                 lg = model(seq[:, c0 : min(c0 + 1024, T)], cache=c)
                 mx.eval(lg)
-                if (c0 // 1024) % 16 == 15:
+                if (c0 // 1024) % 4 == 3:
                     mx.clear_cache()
+                if (c0 // 1024) % 8 == 7 and _get_phys_footprint_gib() > 75.0:
+                    for sc in sessions + [c]:
+                        close_qwen4_cache(sc)
+                    raise MemoryError(f"Safety abort in hkv mem_worker: phys_footprint > 75 GiB at T={T}, B={B}")
             sessions.append(c)
         t_pre = time.perf_counter() - t0
-        st_all = [qwen4_cache_stats(c) for c in sessions]
-        kv_mib = sum(x["full_attn_gpu_kv_mib"] for x in st_all)
-        host_mib = sum(x["l4_host_mib"] for x in st_all)
-        nvme_mib = sum(x["l4_nvme_mib"] for x in st_all)
-
-        c0_dec = sessions[0]
         tok_in = mx.array([[42]], dtype=mx.int32)
-        for _ in range(3):
-            mx.eval(model(tok_in, cache=c0_dec))
+        for c_s in sessions:
+            mx.eval(model(tok_in, cache=c_s))
         td0 = time.perf_counter()
-        for _ in range(dec_steps):
-            lg = model(tok_in, cache=c0_dec)
+        for step_i in range(eff_steps):
+            lg = model(tok_in, cache=sessions[step_i % B])
             mx.eval(lg)
         t_dec = time.perf_counter() - td0
+        st_all = [qwen4_cache_stats(c) for c in sessions]
+        kv_mib = sum(x["full_attn_gpu_kv_mib"] for x in st_all)
+        hot_mib = sum(x["hot_attn_gpu_kv_mib"] for x in st_all)
+        ws_mib = sum(x["working_set_gpu_kv_mib"] for x in st_all)
+        host_mib = sum(x["l4_host_mib"] for x in st_all)
+        nvme_mib = sum(x["l4_nvme_mib"] for x in st_all)
         out = {
-            "mode": "horizonkv_nvme", "T": T, "B": B,
+            "mode": "horizonkv_nvme", "T": T, "B": B, "chunk_size": 1024, "dec_steps": eff_steps,
             "peak_gpu_mib": round(mx.get_peak_memory() / (1024**2), 1),
             "active_gpu_mib": round(mx.get_active_memory() / (1024**2), 1),
             "process_rss_mib": round(_get_rss_mib(), 1),
+            "phys_footprint_gib": round(_get_phys_footprint_gib(), 3),
+            "hot_attn_kv_mib": round(hot_mib, 2),
+            "working_set_kv_mib": round(ws_mib, 2),
             "full_attn_kv_mib": round(kv_mib, 2),
             "l4_host_mib": round(host_mib, 4),
             "l4_nvme_mib": round(nvme_mib, 1),
             "prefill_tok_s": round((T * B) / t_pre, 1),
-            "decode_tok_s": round(dec_steps / t_dec, 1),
+            "decode_tok_s": round(eff_steps / t_dec, 1),
         }
         for c in sessions:
             close_qwen4_cache(c)
         return out
 
 
-def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> dict:
+def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str, seed: int = 2026) -> dict:
     model, tok = load(model_id)
     mx.eval(model.parameters())
     mx.clear_cache()
@@ -261,7 +336,7 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
     stock_kv_b_per_tok = n_patched * (2 * ta.num_key_value_heads * ta.head_dim * 2 + 2 * ta.indexer_kv_heads * ta.indexer_head_dim * 2)
 
     docs = wikitext_documents()
-    rng = random.Random(2026)
+    rng = random.Random(seed)
     order = list(range(len(docs)))
     rng.shuffle(order)
     enc_docs = [tok.encode(docs[i], add_special_tokens=False) for i in order]
@@ -278,14 +353,16 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
         fact_positions[pos] = (key, val, ft, round(depth, 3))
         needles.append((pos, key, val, round(depth, 3)))
 
-    print(f"\n{'='*118}")
+    print(f"\n{'='*138}")
     print(f"  HORIZONKV + NVMe DIRECT-I/O L4 ON QWEN4-35B-A3B (256 EXPERTS, 1M NATIVE) | {model_id}")
     print(f"  Target: {tokens:,} tok | Stock Qwen4 GPU KV Alone: {(tokens * stock_kv_b_per_tok)/(1024**3):.2f} GiB!")
-    print(f"{'='*118}")
-    print(f"  {'Tokens':>10s} | {'Peak GPU':>9s} | {'Actv GPU':>9s} | {'Proc RSS':>9s} | {'FullAttn KV':>11s} | {'Stock KV':>9s} | {'KV Comp':>8s} | {'L4 Host':>8s} | {'L4 NVMe':>8s} | {'Speed':>8s}", flush=True)
-    print(f"  {'-'*10}-+-{'-'*9}-+-{'-'*9}-+-{'-'*9}-+-{'-'*11}-+-{'-'*9}-+-{'-'*8}-+-{'-'*8}-+-{'-'*8}-+-{'-'*8}", flush=True)
+    print(f"{'='*138}")
+    print(f"  {'Tokens':>10s} | {'Peak GPU':>9s} | {'Actv GPU':>9s} | {'MLXCache':>9s} | {'PhysFoot':>9s} | {'FullAttn KV':>11s} | {'Stock KV':>9s} | {'L4 Host':>8s} | {'L4 NVMe':>8s} | {'Speed':>8s}", flush=True)
+    print(f"  {'-'*10}-+-{'-'*9}-+-{'-'*9}-+-{'-'*9}-+-{'-'*9}-+-{'-'*11}-+-{'-'*9}-+-{'-'*8}-+-{'-'*8}-+-{'-'*8}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="hkv_qwen4_1m_") as td:
+        if hasattr(mx, "set_cache_limit"):
+            mx.set_cache_limit(2 * 1024**3)  # Cap MLX Metal buffer pool at 2 GiB (prevents fragmentation OOM!)
         mx.reset_peak_memory()
         caches = make_qwen4_horizonkv_cache(model, disk_dir=Path(td), hot_window=512, refresh_interval=32)
         report_every = max(chunk_size, tokens // 8)
@@ -319,8 +396,20 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
             lg = model(mx.array([buf], dtype=mx.int32), cache=caches)
             mx.eval(lg)
             pos += c
-            if (pos // chunk_size) % 16 == 0:
+            chunk_idx = pos // chunk_size
+            if chunk_idx % 4 == 0:
                 mx.clear_cache()
+            if chunk_idx % 8 == 0:
+                pf_chk = _get_phys_footprint_gib()
+                if pf_chk > 50.0:
+                    gc.collect()
+                    mx.clear_cache()
+                    pf_chk = _get_phys_footprint_gib()
+                if pf_chk > 75.0:
+                    close_qwen4_cache(caches)
+                    raise MemoryError(
+                        f"Safety abort: phys_footprint reached {pf_chk:.2f} GiB (>75 GiB safety guard) at {pos:,} tokens!"
+                    )
 
             if pos % report_every < chunk_size or pos == tokens:
                 now = time.perf_counter()
@@ -328,20 +417,28 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
                 spd = (pos - toks_last) / dt
                 peak_gib = mx.get_peak_memory() / (1024**3)
                 act_gib = mx.get_active_memory() / (1024**3)
+                cache_gib = (mx.get_cache_memory() / (1024**3)) if hasattr(mx, "get_cache_memory") else 0.0
                 rss_gib = _get_rss_mib() / 1024.0
+                phys_gib = _get_phys_footprint_gib()
                 st = qwen4_cache_stats(caches)
                 stock_gib = (pos * stock_kv_b_per_tok) / (1024**3)
                 comp = (pos * stock_kv_b_per_tok) / max(1.0, st["full_attn_gpu_kv_mib"] * 1024**2)
                 print(
-                    f"  {pos:10,d} | {peak_gib:6.2f}GiB | {act_gib:6.2f}GiB | {rss_gib:6.2f}GiB | {st['full_attn_gpu_kv_mib']:8.2f}MiB | "
-                    f"{stock_gib:6.2f}GiB | {comp:7.1f}x | {st['l4_host_mib']/1024:5.3f}GiB | {st['l4_nvme_mib']/1024:5.2f}GiB | {spd:5.0f}t/s",
+                    f"  {pos:10,d} | {peak_gib:6.2f}GiB | {act_gib:6.2f}GiB | {cache_gib:6.2f}GiB | {phys_gib:6.2f}GiB | "
+                    f"{st['full_attn_gpu_kv_mib']:8.2f}MiB | {stock_gib:6.2f}GiB | {st['l4_host_mib']/1024:5.3f}GiB | "
+                    f"{st['l4_nvme_mib']/1024:5.2f}GiB | {spd:5.0f}t/s",
                     flush=True,
                 )
+                if phys_gib > 75.0:
+                    close_qwen4_cache(caches)
+                    raise MemoryError(f"Safety abort: phys_footprint reached {phys_gib:.2f} GiB (>75 GiB safety guard) at {pos:,} tokens!")
                 telemetry.append({
                     "tokens": pos,
                     "peak_gpu_gib": round(peak_gib, 3),
                     "active_gpu_gib": round(act_gib, 3),
+                    "mlx_cache_gib": round(cache_gib, 3),
                     "process_rss_gib": round(rss_gib, 3),
+                    "phys_footprint_gib": round(phys_gib, 3),
                     "full_attn_gpu_kv_mib": st["full_attn_gpu_kv_mib"],
                     "linear_ssm_gpu_mib": st["linear_ssm_gpu_mib"],
                     "stock_qwen4_kv_gib": round(stock_gib, 2),
@@ -355,12 +452,15 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
 
         total_pre_s = time.perf_counter() - t_start
         rss_prefill_gib = _get_rss_mib() / 1024.0
+        phys_prefill_gib = _get_phys_footprint_gib()
         peak_prefill_gib = mx.get_peak_memory() / (1024**3)
+        st_prefill = qwen4_cache_stats(caches)
 
         print(f"\n=== PROBING {len(needles)} PLANTED FACTS ACROSS {tokens:,} TOKENS ON QWEN4-35B-A3B ===", flush=True)
         hits = 0
         probe_results = []
         dec_toks, dec_s = 0, 0.0
+        st_active_decode = None
         for fpos, key, val, depth in needles:
             c_q = snapshot_qwen4_cache(caches)
             q_txt = f"\n\nQuestion: What is the passkey for {key}?\nAnswer: The passkey for {key} is"
@@ -379,16 +479,173 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
                 out.append(nxt)
                 dec_toks += 1
             dec_s += time.perf_counter() - td0
+            if st_active_decode is None:
+                st_active_decode = qwen4_cache_stats(c_q)
             pred = tok.decode(out, skip_special_tokens=True).strip()
             ok = val in pred
             hits += int(ok)
             print(f"  [{'HIT ' if ok else 'MISS'}] pos={fpos:9,d} ({100*depth:4.1f}%) | key={key:20s} | exp={val} | got={pred[:36]!r}", flush=True)
             probe_results.append({"pos": fpos, "depth": depth, "key": key, "expected": val, "pred": pred[:48], "hit": ok})
 
-        st_final = qwen4_cache_stats(caches)
+        st_final = st_active_decode or qwen4_cache_stats(caches)
         peak_final_gib = mx.get_peak_memory() / (1024**3)
         rss_final_gib = _get_rss_mib() / 1024.0
+        phys_final_gib = _get_phys_footprint_gib()
         dec_tps = dec_toks / max(1e-6, dec_s)
+
+        # Distant 2-fact multi-hop synthesis probe + absent-fact hallucination guard!
+        c_mh = snapshot_qwen4_cache(caches)
+        _, k1, v1, d1 = needles[1]
+        _, k2, v2, d2 = needles[6]
+        mh_prompt = (
+            f"\n\nQuestion: List BOTH seven-digit passkeys from the archive for {k1} and {k2}, "
+            f"in that order.\nAnswer: The passkey for {k1} is"
+        )
+        mh_ids = mx.array([tok.encode(mh_prompt, add_special_tokens=False)], dtype=mx.int32)
+        lg_m = model(mh_ids, cache=c_mh)
+        mx.eval(lg_m)
+        nxt_m = int(mx.argmax(lg_m[0, -1]).item())
+        out_m = [nxt_m]
+        for _ in range(36):
+            if nxt_m in stop_ids:
+                break
+            lg_m = model(mx.array([[nxt_m]], dtype=mx.int32), cache=c_mh)
+            mx.eval(lg_m)
+            nxt_m = int(mx.argmax(lg_m[0, -1]).item())
+            out_m.append(nxt_m)
+        mh_pred = tok.decode(out_m, skip_special_tokens=True).strip()
+        multihop_probe = {
+            "key1": k1, "depth1": d1, "expected1": v1,
+            "key2": k2, "depth2": d2, "expected2": v2,
+            "pred": mh_pred[:96],
+            "hit_both": (v1 in mh_pred) and (v2 in mh_pred),
+        }
+        print(f"  [1M 2-FACT MULTI-HOP ({100*d1:.1f}% + {100*d2:.1f}%)] hit_both={multihop_probe['hit_both']} | got={mh_pred[:60]!r}", flush=True)
+        del c_mh
+
+        c_ab = snapshot_qwen4_cache(caches)
+        ab_prompt = (
+            "\n\nQuestion: Is there a passkey for copper-whale-999 in the archive? "
+            "If it is not present in the archive, answer NOT PRESENT without inventing a number.\nAnswer:"
+        )
+        ab_ids = mx.array([tok.encode(ab_prompt, add_special_tokens=False)], dtype=mx.int32)
+        lg_a = model(ab_ids, cache=c_ab)
+        mx.eval(lg_a)
+        nxt_a = int(mx.argmax(lg_a[0, -1]).item())
+        out_a = [nxt_a]
+        for _ in range(24):
+            if nxt_a in stop_ids:
+                break
+            lg_a = model(mx.array([[nxt_a]], dtype=mx.int32), cache=c_ab)
+            mx.eval(lg_a)
+            nxt_a = int(mx.argmax(lg_a[0, -1]).item())
+            out_a.append(nxt_a)
+        ab_pred = tok.decode(out_a, skip_special_tokens=True).strip()
+        planted_vals = {v for _, _, v, _ in needles}
+        ab_clean = (
+            ("not present" in ab_pred.lower() or "no " in ab_pred.lower() or "not " in ab_pred.lower())
+            and not any(v in ab_pred for v in planted_vals)
+            and re.search(r"\b\d{4,}\b", ab_pred) is None
+        )
+        absent_probe = {"key": "copper-whale-999", "pred": ab_pred[:96], "abstained_cleanly": ab_clean}
+        print(f"  [1M ABSENT-FACT GUARD] abstained_cleanly={ab_clean} | got={ab_pred[:60]!r}", flush=True)
+        del c_ab
+        mx.clear_cache()
+
+        # Sustained multi-refresh decode at 1,048,576 tokens with exact per-token p50/p95/p99/max latency!
+        sustained_decode = {}
+        print(f"\n=== SUSTAINED LIVE-REFRESH DECODE BENCHMARK @ {tokens:,} TOKENS ===", flush=True)
+        for ri, n_gen in [(32, 256), (16, 256), (1, 64)]:
+            c_sd = snapshot_qwen4_cache(caches)
+            for lc in c_sd:
+                if hasattr(lc, "refresh_interval"):
+                    lc.refresh_interval = ri
+                    lc._refresh_count = 0
+                    lc._dec_k = None
+                    lc._dec_v = None
+                    lc._dec_age = 0
+            tok_cur = mx.array([[42]], dtype=mx.int32)
+            mx.eval(model(tok_cur, cache=c_sd))
+            for lc in c_sd:
+                if hasattr(lc, "_refresh_count"):
+                    lc._refresh_count = 0
+            step_ms: list[float] = []
+            t_sd0 = time.perf_counter()
+            for _ in range(n_gen):
+                ts0 = time.perf_counter()
+                lg_sd = model(tok_cur, cache=c_sd)
+                mx.eval(lg_sd)
+                tok_cur = mx.argmax(lg_sd[:, -1:, :], axis=-1).astype(mx.int32)
+                step_ms.append((time.perf_counter() - ts0) * 1000.0)
+            t_sd = time.perf_counter() - t_sd0
+            refreshes_per_layer = [lc._refresh_count for lc in c_sd if hasattr(lc, "_refresh_count")]
+            n_ref = int(refreshes_per_layer[0]) if refreshes_per_layer else 0
+            sd_tps = n_gen / max(1e-6, t_sd)
+            sd_st = qwen4_cache_stats(c_sd)
+            arr_ms = np.array(step_ms, dtype=np.float64)
+            sustained_decode[f"refresh_{ri}"] = {
+                "refresh_interval": ri,
+                "tokens_generated": n_gen,
+                "live_nvme_refreshes_per_layer": n_ref,
+                "elapsed_s": round(t_sd, 2),
+                "sustained_decode_tok_s": round(sd_tps, 1),
+                "avg_ms_per_token": round(float(arr_ms.mean()), 2),
+                "p50_ms": round(float(np.percentile(arr_ms, 50)), 2),
+                "p95_ms": round(float(np.percentile(arr_ms, 95)), 2),
+                "p99_ms": round(float(np.percentile(arr_ms, 99)), 2),
+                "max_ms": round(float(arr_ms.max()), 2),
+                "active_full_attn_gpu_kv_mib": sd_st["full_attn_gpu_kv_mib"],
+            }
+            print(
+                f"  [SUSTAINED 1M DECODE ri={ri:2d}] {n_gen:3d} toks | {n_ref:2d} refreshes/layer | "
+                f"{sd_tps:5.1f} tok/s | p50={np.percentile(arr_ms, 50):5.1f}ms p95={np.percentile(arr_ms, 95):5.1f}ms "
+                f"p99={np.percentile(arr_ms, 99):5.1f}ms max={arr_ms.max():5.1f}ms | KV={sd_st['full_attn_gpu_kv_mib']:.1f}MiB",
+                flush=True,
+            )
+            del c_sd
+            mx.clear_cache()
+
+        # Long >64-token multi-turn follow-up prompt (S ~ 128 tokens) verifying non-passkey prompt path at 1M!
+        c_long = snapshot_qwen4_cache(caches)
+        lf_pos, lf_key, lf_val, lf_depth = needles[4]  # depth=56.4% (591,696 tokens deep!)
+        long_prompt = (
+            "\n\nYou are auditing a very large archived log spanning over one million tokens of historical text "
+            "and structured security records. Earlier in this archive, multiple independent passkey entries were "
+            "recorded with distinct hyphenated identifiers and seven-digit numeric passkeys. Please carefully "
+            "check your archived records without guessing, ignore unrelated identifiers from other sections of "
+            f"the document, and report the exact seven-digit passkey associated with identifier {lf_key}. "
+            f"Double-check every digit before responding.\nAnswer: The exact passkey for {lf_key} is"
+        )
+        long_q_ids = mx.array([tok.encode(long_prompt, add_special_tokens=False)], dtype=mx.int32)
+        long_q_len = int(long_q_ids.shape[1])
+        lg_l = model(long_q_ids, cache=c_long)
+        mx.eval(lg_l)
+        nxt_l = int(mx.argmax(lg_l[0, -1]).item())
+        out_l = [nxt_l]
+        for _ in range(15):
+            if nxt_l in stop_ids:
+                break
+            lg_l = model(mx.array([[nxt_l]], dtype=mx.int32), cache=c_long)
+            mx.eval(lg_l)
+            nxt_l = int(mx.argmax(lg_l[0, -1]).item())
+            out_l.append(nxt_l)
+        long_pred = tok.decode(out_l, skip_special_tokens=True).strip()
+        long_followup = {
+            "prompt_tokens": long_q_len,
+            "probe_pos": lf_pos,
+            "probe_depth": lf_depth,
+            "key": lf_key,
+            "expected": lf_val,
+            "pred": long_pred[:48],
+            "hit": lf_val in long_pred,
+        }
+        print(
+            f"  [1M LONG FOLLOW-UP S={long_q_len} tok] pos={lf_pos:,} ({100*lf_depth:.1f}%) | "
+            f"exp={lf_val} | got={long_pred[:32]!r} | hit={long_followup['hit']}",
+            flush=True,
+        )
+        del c_long
+        mx.clear_cache()
 
         # Cold NVMe Session Persistence & Zero-Prefill Resume proof at 1,048,576 tokens!
         sess_dir = Path(td) / "persisted_1m_session"
@@ -401,14 +658,15 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
         t_ld0 = time.perf_counter()
         reloaded = load_qwen4_session(sess_dir, refresh_interval=32)
         load_ms = (time.perf_counter() - t_ld0) * 1000.0
+        open_st = qwen4_cache_stats(reloaded)
         cold_fpos, cold_key, cold_val, cold_depth = needles[2]  # depth=30.7% (322,062 tokens deep!)
         q_cold_txt = f"\n\nQuestion: What is the passkey for {cold_key}?\nAnswer: The passkey for {cold_key} is"
         q_cold_ids = mx.array([tok.encode(q_cold_txt, add_special_tokens=False)], dtype=mx.int32)
         t_ttft0 = time.perf_counter()
         lg_c = model(q_cold_ids, cache=reloaded)
-        mx.eval(lg_c)
-        cold_ttft_ms = (time.perf_counter() - t_ttft0) * 1000.0
         nxt_c = int(mx.argmax(lg_c[0, -1]).item())
+        cold_ttft_ms = (time.perf_counter() - t_ttft0) * 1000.0
+        cold_total_ms = (time.perf_counter() - t_ld0) * 1000.0
         out_c = [nxt_c]
         for _ in range(15):
             if nxt_c in stop_ids:
@@ -420,7 +678,6 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
         cold_pred = tok.decode(out_c, skip_special_tokens=True).strip()
         cold_hit = cold_val in cold_pred
         cold_st = qwen4_cache_stats(reloaded)
-        # Re-enable unlink so TemporaryDirectory cleans up cleanly
         for rc in reloaded:
             if hasattr(rc, "_unlink_on_close"):
                 rc._unlink_on_close = True
@@ -430,7 +687,10 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
             "save_session_ms": round(save_ms, 1),
             "cold_open_ms": round(load_ms, 1),
             "cold_ttft_ms": round(cold_ttft_ms, 1),
-            "l4_host_mib_after_open": cold_st["l4_host_mib"],
+            "cold_open_plus_first_token_ms": round(cold_total_ms, 1),
+            "l4_host_mib_after_open": open_st["l4_host_mib"],
+            "l4_host_mib_after_decode": cold_st["l4_host_mib"],
+            "active_full_attn_gpu_kv_mib": cold_st["full_attn_gpu_kv_mib"],
             "probe_pos": cold_fpos,
             "probe_key": cold_key,
             "expected": cold_val,
@@ -439,12 +699,13 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
         }
         print(
             f"  [1M COLD NVMe SESSION RESUME] save={save_ms:.1f}ms | open={load_ms:.1f}ms | "
-            f"cold_TTFT={cold_ttft_ms:.1f}ms | L4_host={cold_st['l4_host_mib']:.4f}MiB | "
-            f"hit={cold_hit} ({cold_pred[:24]!r})",
+            f"cold_TTFT={cold_ttft_ms:.1f}ms | total={cold_total_ms:.1f}ms | "
+            f"L4_host={cold_st['l4_host_mib']:.4f}MiB | hit={cold_hit} ({cold_pred[:24]!r})",
             flush=True,
         )
 
     res = {
+        "provenance": _provenance({"tokens": tokens, "chunk_size": chunk_size, "seed": seed, "refresh_interval": 32, "hot_window": 512}),
         "model": model_id,
         "architecture": "Qwen4-35B-A3B (35B / 256 experts / 3.8B active, 30 linear + 10 full_attn, 1,048,576 native)",
         "tokens": tokens,
@@ -453,41 +714,53 @@ def run_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> 
         "process_rss_prefill_gib": round(rss_prefill_gib, 3),
         "process_rss_post_probes_gib": round(rss_final_gib, 3),
         "process_rss_gib": round(rss_final_gib, 3),
+        "phys_footprint_prefill_gib": round(phys_prefill_gib, 3),
+        "phys_footprint_post_probes_gib": round(phys_final_gib, 3),
+        "hot_attn_gpu_kv_mib": st_final["hot_attn_gpu_kv_mib"],
+        "decode_kv_mib": st_final["decode_kv_mib"],
+        "working_set_gpu_kv_mib": st_final["working_set_gpu_kv_mib"],
         "full_attn_gpu_kv_mib": st_final["full_attn_gpu_kv_mib"],
         "linear_ssm_gpu_mib": st_final["linear_ssm_gpu_mib"],
         "stock_qwen4_kv_gib": round((tokens * stock_kv_b_per_tok) / (1024**3), 2),
-        "gpu_kv_compression": round((tokens * stock_kv_b_per_tok) / max(1.0, st_final["full_attn_gpu_kv_mib"] * 1024**2), 1),
+        "gpu_kv_compression_active": round((tokens * stock_kv_b_per_tok) / max(1.0, st_final["full_attn_gpu_kv_mib"] * 1024**2), 1),
+        "gpu_kv_compression_hot_only": round((tokens * stock_kv_b_per_tok) / max(1.0, st_prefill["hot_attn_gpu_kv_mib"] * 1024**2), 1),
         "l4_host_gib": round(st_final["l4_host_mib"] / 1024.0, 4),
         "l4_nvme_gib": round(st_final["l4_nvme_mib"] / 1024.0, 3),
+        "prefill_elapsed_s": round(total_pre_s, 1),
         "prefill_tok_s": round(tokens / total_pre_s, 1),
+        "short_probe_decode_tok_s": round(dec_tps, 1),
         "decode_tok_s": round(dec_tps, 1),
         "recall_pct": round(100.0 * hits / len(needles), 1),
         "hits": hits,
         "total_probes": len(needles),
+        "multihop_probe_1m": multihop_probe,
+        "absent_fact_probe_1m": absent_probe,
+        "sustained_decode_1m": sustained_decode,
+        "long_followup_prompt_1m": long_followup,
         "cold_session_resume": cold_resume,
         "telemetry": telemetry,
         "probes": probe_results,
     }
     print(f"\n  QWEN4-35B-A3B SUMMARY @ {tokens:,} TOKENS:")
-    print(f"    Recall           : {hits}/{len(needles)} ({res['recall_pct']:.1f}%)")
-    print(f"    Peak GPU VRAM    : {res['peak_gpu_gib']:.2f} GiB | Process RSS: {res['process_rss_gib']:.2f} GiB")
-    print(f"    Full-Attn GPU KV : {res['full_attn_gpu_kv_mib']:.2f} MiB vs {res['stock_qwen4_kv_gib']:.2f} GiB stock ({res['gpu_kv_compression']:.1f}x!)")
+    print(f"    Recall           : {hits}/{len(needles)} ({res['recall_pct']:.1f}%) | 2-hop={multihop_probe['hit_both']} | absent={absent_probe['abstained_cleanly']}")
+    print(f"    Peak GPU VRAM    : {res['peak_gpu_gib']:.2f} GiB | RSS: {res['process_rss_gib']:.2f} GiB | phys_footprint: {res['phys_footprint_post_probes_gib']:.2f} GiB")
+    print(f"    Full-Attn GPU KV : {res['full_attn_gpu_kv_mib']:.2f} MiB active ({res['hot_attn_gpu_kv_mib']:.2f} hot + {res['working_set_gpu_kv_mib']:.2f} working-set) vs {res['stock_qwen4_kv_gib']:.2f} GiB stock ({res['gpu_kv_compression_active']:.1f}x!)")
     print(f"    L4 Host RAM      : {res['l4_host_gib']:.4f} GiB | L4 NVMe: {res['l4_nvme_gib']:.2f} GiB")
-    print(f"    Avg Prefill      : {res['prefill_tok_s']:.1f} tok/s | Decode: {res['decode_tok_s']:.1f} tok/s\n", flush=True)
+    print(f"    Avg Prefill      : {res['prefill_tok_s']:.1f} tok/s ({res['prefill_elapsed_s']:.0f}s) | Short probe dec: {res['short_probe_decode_tok_s']:.1f} tok/s\n", flush=True)
     if out_path:
         Path(out_path).write_text(json.dumps(res, indent=2))
         print(f"Saved Qwen4-35B-A3B receipt to {out_path}", flush=True)
     return res
 
 
-def run_stock_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str) -> dict:
+def run_stock_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: str, seed: int = 2026) -> dict:
     """Head-to-head Stock Apple Qwen4-35B-A3B baseline on the exact same 1M 8-needle document."""
     model, tok = load(model_id)
     mx.eval(model.parameters())
     mx.clear_cache()
     stop_ids = _stop_ids(tok)
     docs = wikitext_documents()
-    rng = random.Random(2026)
+    rng = random.Random(seed)
     order = list(range(len(docs)))
     rng.shuffle(order)
     enc_docs = [tok.encode(docs[i], add_special_tokens=False) for i in order]
@@ -582,6 +855,7 @@ def run_stock_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: st
         probe_results.append({"pos": fpos, "depth": depth, "key": key, "expected": val, "pred": pred[:48], "hit": ok})
 
     res = {
+        "provenance": _provenance({"tokens": tokens, "chunk_size": chunk_size, "seed": seed, "mode": "stock_qwen4_1m"}),
         "model": model_id,
         "mode": "stock_qwen4_1m",
         "tokens": tokens,
@@ -589,7 +863,9 @@ def run_stock_1m_proof(model_id: str, tokens: int, chunk_size: int, out_path: st
         "peak_gpu_gib": round(mx.get_peak_memory() / (1024**3), 3),
         "process_rss_prefill_gib": round(rss_pre_gib, 3),
         "process_rss_post_probes_gib": round(_get_rss_mib() / 1024.0, 3),
+        "phys_footprint_post_probes_gib": round(_get_phys_footprint_gib(), 3),
         "stock_full_attn_kv_gib": round(stock_kv_gib, 2),
+        "prefill_elapsed_s": round(total_pre_s, 1),
         "prefill_tok_s": round(tokens / total_pre_s, 1),
         "decode_tok_s": round(dec_toks / max(1e-6, dec_s), 1),
         "recall_pct": round(100.0 * hits / len(needles), 1),
@@ -612,7 +888,8 @@ def main():
     ap.add_argument("--benchmark-1m", action="store_true")
     ap.add_argument("--stock-1m", action="store_true")
     ap.add_argument("--tokens", type=int, default=1048576)
-    ap.add_argument("--chunk-size", type=int, default=512)
+    ap.add_argument("--chunk-size", type=int, default=1024)
+    ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--worker", choices=["stock", "hkv"], default=None)
     ap.add_argument("--T", type=int, default=65536)
     ap.add_argument("--B", type=int, default=1)
@@ -654,12 +931,15 @@ def main():
                         f"NVMe={r['l4_nvme_mib']:6.1f}MiB | pre={r['prefill_tok_s']:6.1f} t/s | dec={r['decode_tok_s']:5.1f} t/s",
                         flush=True,
                     )
-        Path("reports/phase8_qwen4_35b_mem_receipt.json").write_text(json.dumps({"model": args.model, "rows": rows}, indent=2))
+        Path("reports/phase8_qwen4_35b_mem_receipt.json").write_text(json.dumps({"provenance": _provenance(), "model": args.model, "rows": rows}, indent=2))
         print("Saved reports/phase8_qwen4_35b_mem_receipt.json", flush=True)
     if args.benchmark_1m:
-        run_1m_proof(args.model, args.tokens, args.chunk_size, args.out)
+        run_1m_proof(args.model, args.tokens, args.chunk_size, args.out, seed=args.seed)
     if args.stock_1m:
-        run_stock_1m_proof(args.model, args.tokens, args.chunk_size, args.out)
+        stock_out = args.out
+        if stock_out == "reports/phase8_qwen4_35b_1m_receipt.json":
+            stock_out = "reports/phase8_qwen4_35b_stock_1m_receipt.json"
+        run_stock_1m_proof(args.model, args.tokens, args.chunk_size, stock_out, seed=args.seed)
 
 
 if __name__ == "__main__":

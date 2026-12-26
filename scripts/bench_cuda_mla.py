@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""HorizonKV PyTorch / CUDA DeepSeek-MLA Persistent Cold-Session Resume Benchmark.
+"""HorizonKV PyTorch / CUDA Synthetic Absorbed-MLA Lookup & Cold-Session Resume Benchmark.
 
-Reproduces the production operator scenario for DeepSeek-V2 / V3 / V4 Multi-Head
-Latent Attention (`kv_lora_rank=512`, `qk_rope_head_dim=64`, ~1.125 KiB/tok fp16
+Synthetic absorbed-MLA lookup microbenchmark reproducing the persistent NVMe
+cold-session layout for DeepSeek-V2 / V3 / R1 / Kimi-K2 Multi-Head Latent
+Attention (`kv_lora_rank=512`, `qk_rope_head_dim=64`, ~1.125 KiB/tok fp16
 -> ~0.570 KiB/tok int8):
   1. Streams a synthetic 610,000-token (configurable `--tokens`) multi-layer
      (`--layers 32`) MLA session with planted needles (including `B=16` block-
@@ -14,8 +15,8 @@ Latent Attention (`kv_lora_rank=512`, `qk_rope_head_dim=64`, ~1.125 KiB/tok fp16
   3. Resumes from cold NVMe via `TorchHorizonMLASession.load_session(...)` with
      zero re-prefill and measures:
        - Cold-session open latency (ms) & cold-session TTFT (ms)
-       - PCIe bytes transferred per query (per layer & across all layers)
-       - GPU KV VRAM (`O(1)`) vs dense fp16 full-KV session size
+       - Selected int8 KV payload bytes (on CPU & CUDA) and real PCIe H2D bytes (CUDA only)
+       - Active KV memory (`O(1)`, including any live decode working set) vs dense fp16 KV
        - Permanent Host RAM (`0.000 MiB` when aligned to `B=16`)
        - NVMe disk footprint (`.blk` + `.box`) & exact box-bound prune ratio
        - Planted-needle exact retrieval & cross-block `[-1..+4]` span accuracy
@@ -151,9 +152,10 @@ def run_prefill_and_save(
         expand_hi=4,
         max_l4_tokens=args.max_l4_tokens,
         max_cand_blocks=args.max_cand_blocks,
-        refresh_interval=1,
+        refresh_interval=args.refresh_interval,
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
+        evict_box_page_cache=not args.keep_box_page_cache,
         unlink_on_close=False,
     )
 
@@ -246,8 +248,16 @@ def run_cold_resume_benchmark(
         dtype=dtype,
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
+        evict_box_page_cache=not args.keep_box_page_cache,
         unlink_on_close=False,
     )
+    for layer in resumed.layers:
+        layer.box_top_blocks = args.box_top_blocks
+        layer.top_tokens = args.top_tokens
+        layer.k_per_query = args.k_per_query
+        layer.max_l4_tokens = args.max_l4_tokens
+        layer.max_cand_blocks = args.max_cand_blocks
+        layer.refresh_interval = args.refresh_interval
     _sync_device(device)
     resume_open_ms = (time.perf_counter() - t_open0) * 1000.0
 
@@ -292,6 +302,8 @@ def run_cold_resume_benchmark(
         _sync_device(device)
         t_q0 = time.perf_counter()
 
+        selected_payload_total = 0
+        selected_dtype_total = 0
         pcie_kv_int8_total = 0
         pcie_kv_dtype_total = 0
         pcie_h2d_total = 0
@@ -323,6 +335,8 @@ def run_cold_resume_benchmark(
             )
 
             st = layer.last_query_stats
+            selected_payload_total += int(st.get("selected_payload_bytes", 0))
+            selected_dtype_total += int(st.get("selected_dtype_bytes", 0))
             pcie_kv_int8_total += int(st.get("pcie_kv_int8_bytes", 0))
             pcie_kv_dtype_total += int(st.get("pcie_kv_dtype_bytes", 0))
             pcie_h2d_total += int(st.get("pcie_total_h2d_bytes", 0))
@@ -361,6 +375,9 @@ def run_cold_resume_benchmark(
                 "mean_head0_cosine": round(float(np.mean(cos_sims)), 5),
                 "mean_prune_ratio": round(float(np.mean(prune_ratios)), 5),
                 "avg_cold_tokens_per_layer": round(cold_sel_total / max(1, num_layers), 1),
+                "selected_payload_bytes_per_layer": selected_payload_total // max(1, num_layers),
+                "selected_payload_bytes_all_layers": selected_payload_total,
+                "selected_dtype_bytes_all_layers": selected_dtype_total,
                 "pcie_kv_int8_bytes_per_layer": pcie_kv_int8_total // max(1, num_layers),
                 "pcie_kv_int8_bytes_all_layers": pcie_kv_int8_total,
                 "pcie_kv_dtype_bytes_all_layers": pcie_kv_dtype_total,
@@ -370,6 +387,8 @@ def run_cold_resume_benchmark(
             }
         )
 
+    hot_kv_bytes = resumed.hot_kv_bytes()
+    working_set_bytes = resumed.working_set_bytes()
     gpu_kv_bytes = resumed.gpu_kv_bytes()
     host_bytes = resumed.host_bytes()
     blk_disk_bytes = resumed.blk_disk_bytes()
@@ -385,6 +404,12 @@ def run_cold_resume_benchmark(
         if per_needle_results
         else 0.0
     )
+    mean_selected_payload_all = (
+        float(np.mean([r["selected_payload_bytes_all_layers"] for r in per_needle_results]))
+        if per_needle_results
+        else 0.0
+    )
+    mean_selected_payload_layer = mean_selected_payload_all / max(1, num_layers)
     mean_pcie_kv_all = (
         float(np.mean([r["pcie_kv_int8_bytes_all_layers"] for r in per_needle_results]))
         if per_needle_results
@@ -406,8 +431,10 @@ def run_cold_resume_benchmark(
         if per_needle_results
         else 0.0
     )
+    is_cuda = device.type == "cuda"
 
     return {
+        "benchmark_kind": "synthetic_absorbed_mla_lookup",
         "device": str(device),
         "dtype": str(dtype).replace("torch.", ""),
         "tokens": total_tokens,
@@ -416,7 +443,11 @@ def run_cold_resume_benchmark(
         "qk_rope_head_dim": d_pe,
         "num_heads": H,
         "box_block_size": args.box_block_size,
+        "evict_box_page_cache": not args.keep_box_page_cache,
         "dense_fp16_session_mib": round(dense_fp16_kv_bytes / (1024**2), 2),
+        "hot_kv_bytes": hot_kv_bytes,
+        "working_set_bytes": working_set_bytes,
+        "gpu_kv_bytes": gpu_kv_bytes,
         "gpu_kv_vram_mib": round(gpu_kv_bytes / (1024**2), 3),
         "gpu_kv_compression_x": round(dense_fp16_kv_bytes / max(1, gpu_kv_bytes), 2),
         "host_ram_mib": round(host_bytes / (1024**2), 6),
@@ -428,10 +459,20 @@ def run_cold_resume_benchmark(
         "cold_first_query_ms": round(first_query_ms, 3),
         "cold_session_ttft_ms": round(resume_open_ms + first_query_ms, 3),
         "mean_query_ms": round(mean_query_ms, 3),
-        "pcie_kv_kib_per_layer": round(mean_pcie_kv_layer / 1024.0, 2),
-        "pcie_kv_mib_all_layers": round(mean_pcie_kv_all / (1024**2), 4),
-        "pcie_total_h2d_mib_all_layers": round(mean_pcie_h2d_all / (1024**2), 4),
-        "pcie_reduction_vs_full_reload_x": round(dense_fp16_kv_bytes / max(1.0, mean_pcie_kv_all), 1),
+        "selected_payload_bytes_all_layers": int(round(mean_selected_payload_all)),
+        "selected_payload_kib_per_layer": round(mean_selected_payload_layer / 1024.0, 2),
+        "selected_payload_mib_all_layers": round(mean_selected_payload_all / (1024**2), 4),
+        "selected_payload_reduction_vs_full_reload_x": round(
+            dense_fp16_kv_bytes / max(1.0, mean_selected_payload_all), 1
+        ),
+        "pcie_kv_kib_per_layer": round(mean_pcie_kv_layer / 1024.0, 2) if is_cuda else 0.0,
+        "pcie_kv_mib_all_layers": round(mean_pcie_kv_all / (1024**2), 4) if is_cuda else 0.0,
+        "pcie_total_h2d_mib_all_layers": round(mean_pcie_h2d_all / (1024**2), 4) if is_cuda else 0.0,
+        "pcie_reduction_vs_full_reload_x": (
+            round(dense_fp16_kv_bytes / max(1.0, mean_pcie_h2d_all), 1)
+            if (is_cuda and mean_pcie_h2d_all > 0)
+            else 0.0
+        ),
         "mean_box_prune_ratio": round(mean_prune, 5),
         "needle_accuracy_pct": round(100.0 * exact_needle_hits / max(1, total_probes), 2),
         "needle_hits": f"{exact_needle_hits}/{total_probes}",
@@ -443,9 +484,11 @@ def run_cold_resume_benchmark(
 
 
 def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> None:
+    is_cuda = str(resume["device"]).startswith("cuda")
+    kv_label = "HorizonKV GPU KV VRAM " if is_cuda else "HorizonKV Active KV   "
     print("=" * 84)
     print(
-        f"HorizonKV PyTorch/CUDA MLA Cold-Session Resume Benchmark "
+        f"HorizonKV Synthetic Absorbed-MLA Lookup & Cold-Session Resume Benchmark "
         f"({resume['tokens']:,} tok x {resume['layers']}L, r_kv={resume['kv_lora_rank']}, "
         f"d_pe={resume['qk_rope_head_dim']}, H={resume['num_heads']}, {resume['device']}/{resume['dtype']})"
     )
@@ -457,7 +500,7 @@ def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> No
         )
     print(f"  Dense fp16 Full KV    : {resume['dense_fp16_session_mib']:,.2f} MiB")
     print(
-        f"  HorizonKV GPU KV VRAM : {resume['gpu_kv_vram_mib']:.3f} MiB "
+        f"  {kv_label}: {resume['gpu_kv_vram_mib']:.3f} MiB "
         f"({resume['gpu_kv_compression_x']:,.1f}x compression, strictly O(1)!)"
     )
     print(
@@ -472,11 +515,19 @@ def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> No
     print(f"  Cold Session Open     : {resume['resume_open_ms']:.2f} ms (zero cold bytes loaded!)")
     print(f"  Cold First Query      : {resume['cold_first_query_ms']:.2f} ms across {resume['layers']} layers")
     print(f"  Cold-Session TTFT     : {resume['cold_session_ttft_ms']:.2f} ms (open + first query)")
-    print(
-        f"  PCIe KV Transferred   : {resume['pcie_kv_kib_per_layer']:.2f} KiB/layer "
-        f"| {resume['pcie_kv_mib_all_layers']:.4f} MiB total across {resume['layers']}L "
-        f"({resume['pcie_reduction_vs_full_reload_x']:,.0f}x less than full reload!)"
-    )
+    if is_cuda:
+        print(
+            f"  PCIe H2D Transferred  : {resume['pcie_total_h2d_mib_all_layers']:.4f} MiB total across "
+            f"{resume['layers']}L (selected KV={resume['pcie_kv_kib_per_layer']:.2f} KiB/layer, "
+            f"{resume['pcie_reduction_vs_full_reload_x']:,.0f}x less than full reload!)"
+        )
+    else:
+        print(
+            f"  Selected KV Payload   : {resume['selected_payload_kib_per_layer']:.2f} KiB/layer "
+            f"| {resume['selected_payload_mib_all_layers']:.4f} MiB total across {resume['layers']}L "
+            f"({resume['selected_payload_reduction_vs_full_reload_x']:,.0f}x smaller than full KV; "
+            f"PCIe H2D=0 B on {resume['device']})"
+        )
     print(f"  Box-Bound Prune Ratio : {resume['mean_box_prune_ratio'] * 100.0:.2f}% of B={resume['box_block_size']} blocks skipped")
     print(
         f"  Planted Needle Recall : {resume['needle_hits']} ({resume['needle_accuracy_pct']:.2f}%) "
@@ -488,7 +539,7 @@ def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark PyTorch/CUDA DeepSeek MLA persistent NVMe cold-session resume."
+        description="Synthetic absorbed-MLA lookup & persistent NVMe cold-session resume benchmark (DeepSeek-V2 / V3 / R1 / Kimi-K2 MLA)."
     )
     parser.add_argument("--tokens", type=int, default=610_000, help="Session length in tokens (default: 610000)")
     parser.add_argument("--layers", type=int, default=32, help="Number of MLA layers (default: 32)")
@@ -504,6 +555,7 @@ def main() -> None:
     parser.add_argument("--top-tokens", type=int, default=64, help="Top cold tokens budget (default: 64)")
     parser.add_argument("--max-l4-tokens", type=int, default=256, help="Hard cap on retrieved cold tokens/layer (default: 256)")
     parser.add_argument("--max-cand-blocks", type=int, default=64, help="Cap on candidate blocks verified/layer (default: 64)")
+    parser.add_argument("--refresh-interval", type=int, default=16, help="Decode L4 refresh cadence (default: 16; use 1 for every-step scan)")
     parser.add_argument("--num-needles", type=int, default=8, help="Number of planted needles across depth (default: 8)")
     parser.add_argument(
         "--session-dir",
@@ -539,6 +591,11 @@ def main() -> None:
         help="Device for Stage-2 exact int8 candidate verification (default: auto)",
     )
     parser.add_argument(
+        "--keep-box-page-cache",
+        action="store_true",
+        help="Keep .box index warm in OS page cache (sets evict_box_page_cache=False for faster multi-turn reads)",
+    )
+    parser.add_argument(
         "--skip-prefill",
         action="store_true",
         help="Skip prefill and resume an already persisted --session-dir",
@@ -571,8 +628,29 @@ def main() -> None:
         _print_summary(prefill_stats, resume_stats)
 
         if args.out is not None:
+            import datetime as _dt
+            import hashlib as _hl
+
+            root = Path(__file__).resolve().parent.parent
+            src_hashes = {}
+            for rel in ("horizonkv/torch_mla.py", "scripts/bench_cuda_mla.py"):
+                fp = root / rel
+                if fp.exists():
+                    src_hashes[rel] = _hl.sha256(fp.read_bytes()).hexdigest()[:16]
             args.out.parent.mkdir(parents=True, exist_ok=True)
-            receipt = {"prefill": prefill_stats, "cold_resume": resume_stats}
+            receipt = {
+                "provenance": {
+                    "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+                    "source_sha256": src_hashes,
+                    "argv": list(sys.argv),
+                    "methodology_note": (
+                        "Synthetic absorbed-MLA lookup microbenchmark: isotropic N(0,1) background latents, "
+                        "1.4x RMSNorm needles (~33.6 sigma SNR), zero Transformer layer compute."
+                    ),
+                },
+                "prefill": prefill_stats,
+                "cold_resume": resume_stats,
+            }
             args.out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
             print(f"Saved receipt to {args.out}")
     finally:

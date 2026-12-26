@@ -23,7 +23,9 @@ prefill (X0 mode).
 import sys
 from pathlib import Path
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from palimpsest.common import set_seed

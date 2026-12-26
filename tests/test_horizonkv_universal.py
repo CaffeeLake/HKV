@@ -21,10 +21,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+
+mx = pytest.importorskip("mlx.core")
+nn = pytest.importorskip("mlx.nn")
 
 import horizonkv
 from horizonkv import (
@@ -542,10 +543,687 @@ def test_persistent_nvme_sessions_mla_and_qwen4(tmp_path: Path):
         qr = q_re[0]
         assert qr.offset == 32
         assert qr.n_blocks == 8
-        assert qr.host_bytes() == 0
+        assert qr.host_bytes() < 16 * 1024
         assert qr.disk_bytes() > 0
         k_read, _ = qr.read_kv_blocks(np.array([0, 7], dtype=np.int32))
         mx.eval(k_read)
         assert k_read.shape == (1, 2, 8, 32)
     finally:
         close_cache(q_re)
+
+
+def test_qwen4_sbox_superbox_zero_underestimation(tmp_path: Path):
+    """Verify Level-2 B=64 Super-Box (.sbox) satisfies Zero-Underestimation on ReLU QSAIndexer bounds."""
+    from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache
+
+    rng = np.random.default_rng(123)
+    Di = 64
+    n_sboxes = 8
+    n_blks = n_sboxes * 64  # 512 QSAIndexer blocks = 8 complete Super-Boxes
+    qc = HorizonQwen4LayerCache(
+        n_kv_heads=2, head_dim=16, idx_dim=Di, compress_ratio=4,
+        disk_path=tmp_path / "sbox_test" / "L00", hot_window=16,
+    )
+    try:
+        k_b = mx.zeros((1, 2, n_blks * 4, 16), dtype=mx.bfloat16)
+        v_b = mx.zeros((1, 2, n_blks * 4, 16), dtype=mx.bfloat16)
+        idx_raw = (rng.standard_normal((1, n_blks, Di)) * 0.6).astype(np.float32)
+        qc.append_blocks(k_b, v_b, mx.array(idx_raw, dtype=mx.bfloat16))
+        assert qc.n_sboxes == n_sboxes
+        assert qc._sbox_tail_n == 0
+        assert qc.host_bytes() == 0
+
+        # Check exact ReLU upper bound across 32 random 4-head queries x 8 super-boxes = 256 pairs!
+        srecs = qc.read_sbox_range(0, n_sboxes)
+        bmin = srecs["bmin"].astype(np.float32) * srecs["bscale"].astype(np.float32)[:, None]
+        bmax = srecs["bmax"].astype(np.float32) * srecs["bscale"].astype(np.float32)[:, None]
+        idx_fp16 = qc.read_idx_range(0, n_blks)["bk"].astype(np.float32)  # (512, Di)
+        q = rng.standard_normal((32, 4, Di)).astype(np.float32)
+        q_pos = np.maximum(q, 0.0)
+        q_neg = np.minimum(q, 0.0)
+        # Exact ReLU UB per (query, super-box)
+        ub_h = np.einsum("qhd,sd->qhs", q_pos, bmax) + np.einsum("qhd,sd->qhs", q_neg, bmin)
+        ub_relu = np.maximum(ub_h, 0.0).sum(axis=1)  # (32, 8)
+        # True max ReLU score inside each 64-block super-box
+        true_h = np.einsum("qhd,bd->qhb", q, idx_fp16)
+        true_relu = np.maximum(true_h, 0.0).sum(axis=1).reshape(32, n_sboxes, 64).max(axis=2)
+        violations = int(np.sum(true_relu > ub_relu + 1e-3))
+        assert violations == 0, f"Super-Box ReLU UB violated {violations} times!"
+
+        # Verify coalesced read_idx_sboxes matches read_idx_range bit-for-bit
+        sel_sbs = np.array([0, 2, 5, 7], dtype=np.int32)
+        recs_sb, blk_ids = qc.read_idx_sboxes(sel_sbs)
+        assert recs_sb.shape[0] == 4 * 64
+        assert np.array_equal(recs_sb["bk"], idx_fp16[blk_ids].astype(np.float16))
+    finally:
+        qc.close()
+
+
+@pytest.mark.parametrize("shape_kind", ["qwen4_full", "small_shape"])
+@pytest.mark.parametrize("length", [64, 1024])
+def test_qwen4_chunk_causality_invariance(tmp_path: Path, shape_kind: str, length: int):
+    """Regression test: changing future tokens in a Qwen4 chunk MUST NOT change earlier prefix outputs."""
+    from types import SimpleNamespace
+
+    qwen4_layers = pytest.importorskip("mlx_lm.models.qwen4_exp.layers")
+    from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4Attention, HorizonQwen4LayerCache
+
+    mx.random.seed(2026)
+    if shape_kind == "qwen4_full":
+        args = SimpleNamespace(
+            num_attention_heads=16, num_key_value_heads=2, head_dim=256, hidden_size=2048,
+            partial_rotary_factor=0.25, rope_theta=1e7, indexer_n_heads=4, indexer_head_dim=128,
+            indexer_kv_heads=1, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6,
+            sparse_attention=True, sparse_prefill_min_context=32768, sparse_prefill_fused=True,
+        )
+    else:
+        args = SimpleNamespace(
+            num_attention_heads=2, num_key_value_heads=1, head_dim=64, hidden_size=128,
+            partial_rotary_factor=0.5, rope_theta=1e6, indexer_n_heads=2, indexer_head_dim=64,
+            indexer_kv_heads=1, indexer_budget=2048, indexer_compress_ratio=4, rms_norm_eps=1e-6,
+            sparse_attention=True, sparse_prefill_min_context=32768, sparse_prefill_fused=True,
+        )
+    attn = HorizonQwen4Attention(qwen4_layers.Attention(args))
+    attn.set_dtype(mx.bfloat16)
+    attn.eval()
+
+    def draw(n: int) -> mx.array:
+        return mx.random.normal((1, n, args.hidden_size)).astype(mx.bfloat16)
+
+    cache = HorizonQwen4LayerCache(
+        n_kv_heads=args.num_key_value_heads,
+        head_dim=args.head_dim,
+        idx_dim=args.indexer_head_dim,
+        disk_path=tmp_path / f"{shape_kind}_{length}",
+    )
+    try:
+        for _ in range(16):
+            mx.eval(attn(draw(1024), cache=cache))
+        start = draw(32)
+        a = draw(length - 32)
+        b = draw(length - 32)
+        ya = np.array(attn(mx.concatenate([start, a], axis=1), cache=cache.snapshot())[0, :32].astype(mx.float32))
+        yb = np.array(attn(mx.concatenate([start, b], axis=1), cache=cache.snapshot())[0, :32].astype(mx.float32))
+        np.testing.assert_allclose(ya, yb, atol=1e-5, rtol=0)
+    finally:
+        cache.close()
+
+
+def test_qwen4_lru_deepcopy_and_self_contained_session(tmp_path: Path):
+    """Verify LRUPromptCache independent deep-copy, full GPU KV accounting, and self-contained session reload."""
+    import shutil
+    from mlx_lm.models.cache import LRUPromptCache
+    from horizonkv.attach import _ensure_qwen4_cache_compat
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        load_qwen4_session,
+        qwen4_cache_stats,
+        save_qwen4_session,
+    )
+
+    _ensure_qwen4_cache_compat()
+    src_dir = tmp_path / "live_scratch"
+    src_dir.mkdir()
+    c = HorizonQwen4LayerCache(
+        n_kv_heads=2, head_dim=32, idx_dim=16, compress_ratio=4,
+        disk_path=src_dir / "L00", hot_window=16, refresh_interval=19,
+    )
+    try:
+        k = mx.ones((1, 2, 16, 32), dtype=mx.bfloat16) * 1.25
+        v = mx.ones((1, 2, 16, 32), dtype=mx.bfloat16) * -0.75
+        idx = mx.ones((1, 4, 16), dtype=mx.bfloat16) * 0.5
+        c.append_blocks(k, v, idx)
+        c.update_hot(k, v, 16)
+        c.offset = 16
+        # Simulate live decode working set (_dec_k/_dec_v) — MUST be counted in gpu_kv_bytes()!
+        c._dec_k = mx.ones((1, 2, 32, 32), dtype=mx.bfloat16)
+        c._dec_v = mx.ones((1, 2, 32, 32), dtype=mx.bfloat16)
+        c._dec_max_pos = 15
+        c._dec_age = 7
+        assert c.working_set_bytes() == c._dec_k.nbytes + c._dec_v.nbytes
+        assert c.gpu_kv_bytes() == c.hot_kv_bytes() + c.working_set_bytes()
+        st = qwen4_cache_stats([c])
+        assert st["decode_kv_mib"] == st["working_set_gpu_kv_mib"]
+        assert abs(st["full_attn_gpu_kv_mib"] - (st["hot_attn_gpu_kv_mib"] + st["decode_kv_mib"])) <= 0.02
+        assert abs(st["total_gpu_state_mib"] - st["full_attn_gpu_kv_mib"]) <= 0.02
+
+        # LRUPromptCache deep-copy must succeed with distinct FDs
+        lru = LRUPromptCache()
+        lru.insert_cache("m", [1, 2, 3, 4], [c])
+        fork, _ = lru.fetch_nearest_cache("m", [1, 2, 3, 4, 5])
+        assert fork[0]._idx_fd != c._idx_fd
+        assert fork[0]._owns_fds is True
+        fork[0].close()
+
+        # Save self-contained session, delete live scratch dir, move session dir, reload & verify exact state!
+        sess_a = tmp_path / "sess_a"
+        save_qwen4_session([c], sess_a, model_id="test/qwen4-tiny")
+    finally:
+        c.close()
+    shutil.rmtree(src_dir)
+    sess_b = tmp_path / "sess_b_relocated"
+    shutil.move(str(sess_a), str(sess_b))
+
+    reloaded = load_qwen4_session(sess_b, expected_model_id="test/qwen4-tiny")
+    try:
+        rc = reloaded[0]
+        assert rc.offset == 16
+        assert rc.n_blocks == 4
+        assert rc.refresh_interval == 19
+        assert rc._dec_age == 7
+        assert rc._dec_max_pos == 15
+        assert rc._dec_k is not None and rc._dec_v is not None
+        assert rc.working_set_bytes() > 0
+    finally:
+        for x in reloaded:
+            if hasattr(x, "close"):
+                x.close()
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Adversarial Audit P0/P1 Regressions across MLA, GQA, Attach, CLI,
+#         Dynamic Exports, and Lazy Sitehook
+# ---------------------------------------------------------------------------
+
+
+def test_p0_3_gqa_deepcopy_unordered_disk_l4_and_isolated_state(tmp_path: Path):
+    """P0-3 regression: HorizonGQACache.__deepcopy__ with an unordered disk L4 archive MUST:
+      - Preserve `_uo_pos[:_uo_n]`, `_uo_row[:_uo_n]`, `_uo_n`, `_uo_sorted_dirty` across fork + post-fork append
+      - Allocate distinct `_l4_cache_pos_sets` and `_rng` on clone
+      - Implement `make_mask(..., return_array=True)` returning a causal array & prune empty `hkv_*` dir on close()
+    """
+    import copy
+
+    hkv_dir = tmp_path / "hkv_gqa_uo_test"
+    cache = HorizonGQACache(
+        n_q=4,
+        n_kv=2,
+        head_dim=32,
+        layer_idx=0,
+        hot_window=16,
+        sink=4,
+        k_ep=8,
+        l4_mask=[True, False],
+        disk_dir=hkv_dir,
+        box_block_size=16,
+    )
+    clone = None
+    try:
+        arch = cache.layer_state.l4_archives[0]
+        assert arch is not None and arch.is_disk
+        rng = np.random.default_rng(101)
+        # First append 20 chronological tokens (1 disk block + 4 tail), then append out-of-order positions
+        # to trigger transition to unordered mode (`_sorted == False`, `_uo_pos` populated)!
+        k1 = rng.integers(-50, 50, size=(20, 32), dtype=np.int8)
+        v1 = rng.integers(-50, 50, size=(20, 32), dtype=np.int8)
+        s1 = np.full((20,), 0.05, dtype=np.float16)
+        p1 = np.arange(100, 120, dtype=np.int32)
+        arch.append_evicted(k1, v1, s1, s1, p1)
+
+        k2 = rng.integers(-50, 50, size=(8, 32), dtype=np.int8)
+        v2 = rng.integers(-50, 50, size=(8, 32), dtype=np.int8)
+        s2 = np.full((8,), 0.05, dtype=np.float16)
+        p2 = np.array([50, 55, 52, 60, 48, 70, 65, 58], dtype=np.int32)  # unordered!
+        arch.append_evicted(k2, v2, s2, s2, p2)
+        assert arch._sorted is False
+        assert arch._uo_pos is not None and arch._uo_n == 28
+
+        clone = copy.deepcopy(cache)
+        c_arch = clone.layer_state.l4_archives[0]
+        assert c_arch is not None
+        assert c_arch._blk_fd != arch._blk_fd
+        assert c_arch._sorted is False
+        assert c_arch._uo_pos is not None and c_arch._uo_n == 28
+        np.testing.assert_array_equal(c_arch._uo_pos[:28], arch._uo_pos[:28])
+        np.testing.assert_array_equal(c_arch._uo_row[:28], arch._uo_row[:28])
+
+        # Verify distinct mutable containers on cloned layer_state
+        assert clone.layer_state._l4_cache_pos_sets is not cache.layer_state._l4_cache_pos_sets
+        assert clone.layer_state._rng is not cache.layer_state._rng
+        clone.layer_state._l4_cache_pos_sets[0].add(999)
+        assert 999 not in cache.layer_state._l4_cache_pos_sets[0]
+
+        # Post-fork append on clone MUST keep all original + new positions intact!
+        k3 = rng.integers(-50, 50, size=(12, 32), dtype=np.int8)
+        v3 = rng.integers(-50, 50, size=(12, 32), dtype=np.int8)
+        s3 = np.full((12,), 0.05, dtype=np.float16)
+        p3 = np.array([25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36], dtype=np.int32)
+        c_arch.append_evicted(k3, v3, s3, s3, p3)
+        c_arch._ensure_uo_sorted()
+        expected_pos = np.sort(np.concatenate([p1, p2, p3]))
+        np.testing.assert_array_equal(c_arch._uo_pos[: c_arch._uo_n], expected_pos)
+        assert arch._uo_n == 28  # original completely unaffected!
+
+        # Verify make_mask(..., return_array=True) returns an actual boolean causal mx.array
+        cache.offset = 5
+        m_arr = cache.make_mask(4, return_array=True)
+        assert isinstance(m_arr, mx.array)
+        assert m_arr.shape == (4, 9)
+        assert m_arr.dtype == mx.bool_
+        assert bool(m_arr[0, 5].item()) is True and bool(m_arr[0, 6].item()) is False
+
+        # P1-5: HorizonGQAAttention MUST tile L > 512 with query_l4=True when L4 has cold tokens,
+        # and raise NotImplementedError on B != 1!
+        from horizonkv.gqa_cache import HorizonGQAAttention
+
+        class _TinyGQA(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.n_heads = 4
+                self.n_kv_heads = 2
+                self.head_dim = 32
+                self.scale = 32 ** -0.5
+                self.q_proj = nn.Linear(64, 128, bias=False)
+                self.k_proj = nn.Linear(64, 64, bias=False)
+                self.v_proj = nn.Linear(64, 64, bias=False)
+                self.o_proj = nn.Linear(128, 64, bias=False)
+                self.rope = nn.RoPE(32)
+
+        w_gqa = HorizonGQAAttention(_TinyGQA())
+        with pytest.raises(NotImplementedError):
+            w_gqa(mx.zeros((2, 4, 64), dtype=mx.bfloat16), cache=cache)
+
+        gqa_l4_flags: list[tuple[int, bool]] = []
+        orig_fc = cache.layer_state.forward_chunk
+
+        def _spy_fc(q_raw, k_raw, q_rot, k_rot, v, **kw):
+            gqa_l4_flags.append((int(q_raw.shape[1]), bool(kw.get("query_l4", False))))
+            return orig_fc(q_raw, k_raw, q_rot, k_rot, v, **kw)
+
+        cache.layer_state.forward_chunk = _spy_fc  # type: ignore[method-assign]
+        out_540 = w_gqa(mx.random.normal((1, 540, 64)).astype(mx.bfloat16), cache=cache)
+        mx.eval(out_540)
+        assert out_540.shape == (1, 540, 64)
+        assert len(gqa_l4_flags) > 1
+        assert all(ql4 for _, ql4 in gqa_l4_flags), f"L > 512 skipped L4: {gqa_l4_flags}"
+        assert sum(sz for sz, _ in gqa_l4_flags) == 540
+    finally:
+        if clone is not None:
+            clone.close()
+        cache.close()
+    assert not hkv_dir.exists(), "close() should prune empty hkv_* parent directory"
+
+
+def test_p0_7_p0_8_opus_p1_p1_5_mla_stale_dec_quant_cross_chunk_and_large_l(tmp_path: Path):
+    """Regressions for HorizonMLACache & HorizonMLAAttention:
+      - P0-7: `prompt[-1]` (`L == 1`) after 9-token follow-up recalls Needle B (no stale `_dec_c`!)
+      - P0-8: `_quant_int8_rows` on zeros / 1e-6 produces finite positive fp16 scale (never 0.0 / NaN!)
+      - Opus P1: Cross-chunk Stage-2 scoring ranks by RAW logits before global peak-shift
+      - P1-5: `L > 512` follow-up chunk tiles with `use_l4=True` (never silently skips L4!)
+      - P1-6: `make_mask(..., return_array=True)`, `B != 1` raises NotImplementedError, `prefill_mla_layerwise_l4` offset guard
+    """
+    from horizonkv.mla import _FP16_MIN_POS, _quant_int8_rows, prefill_mla_layerwise_l4
+
+    # P0-8: _quant_int8_rows on zeros and tiny sub-fp16-scale values
+    for arr in (mx.zeros((4, 32), dtype=mx.float32), mx.full((4, 32), 1e-6, dtype=mx.float32)):
+        q, sc = _quant_int8_rows(arr)
+        assert np.all(np.isfinite(sc))
+        assert np.all(sc >= _FP16_MIN_POS)
+        assert q.dtype == np.int8
+
+    # P0-7: Stale `_dec_c` MUST be invalidated across 9-token (< B=16, no disk spill) follow-up!
+    d_c, d_pe = 64, 16
+    needle_a = np.zeros((d_c,), dtype=np.float32)
+    needle_a[:8] = 4.0
+    needle_b = np.zeros((d_c,), dtype=np.float32)
+    needle_b[8:16] = 4.0
+
+    cache = HorizonMLACache(
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=0,
+        hot_window=16,
+        disk_path=tmp_path / "p0_7_mla",
+        box_block_size=16,
+        box_top_blocks=4,
+        k_per_query=1,
+        top_tokens=1,
+        expand_lo=0,
+        expand_hi=0,
+        refresh_interval=16,
+        dtype=mx.float32,
+    )
+    try:
+        # Fill 144 tokens -> 128 cold (8 blocks) + 16 hot
+        c_init = np.zeros((144, d_c), dtype=np.float32)
+        c_init[10] = needle_a
+        c_init[90] = needle_b
+        cache.update(mx.array(c_init), mx.zeros((144, d_pe), dtype=mx.float32))
+
+        # Turn 1 decode (L=1): warm `_dec_c` with Needle A
+        qa = mx.array(needle_a).reshape(1, 1, 1, d_c)
+        qb = mx.array(needle_b).reshape(1, 1, 1, d_c)
+        z_pe1 = mx.zeros((1, 1, 1, d_pe), dtype=mx.float32)
+        kc_a, _ = cache.fetch_active_latents(qa, z_pe1, mx.zeros((1, d_c)), mx.zeros((1, d_pe)), query_l4=True)
+        mx.eval(kc_a)
+        assert cache._dec_c is not None
+        assert float(mx.max(kc_a[:, :8]).item()) > 3.5
+
+        # Turn 2 follow-up prompt[:-1] of length 9 (< B=16 -> NO disk block spills!), querying Needle A
+        qa9 = mx.broadcast_to(qa, (1, 1, 9, d_c))
+        z_pe9 = mx.zeros((1, 1, 9, d_pe), dtype=mx.float32)
+        _ = cache.fetch_active_latents(qa9, z_pe9, mx.zeros((9, d_c)), mx.zeros((9, d_pe)), query_l4=True)
+        cache.update(mx.zeros((9, d_c)), mx.zeros((9, d_pe)))
+        assert cache._dec_c is None, "L > 1 follow-up MUST clear _dec_c even without disk spill!"
+
+        # Now `prompt[-1]` (L == 1) queries Needle B: MUST NOT hit stale Needle A!
+        kc_b, _ = cache.fetch_active_latents(qb, z_pe1, mx.zeros((1, d_c)), mx.zeros((1, d_pe)), query_l4=True)
+        mx.eval(kc_b)
+        kc_b_np = np.array(kc_b)
+        assert float((kc_b_np @ needle_b).max()) > 100.0, "prompt[-1] missed Needle B due to stale _dec_c!"
+
+        # P1-6: make_mask(return_array=True) + B != 1 NotImplementedError
+        m_arr = cache.make_mask(4, return_array=True)
+        assert isinstance(m_arr, mx.array) and m_arr.shape == (4, cache.offset + 4)
+        with pytest.raises(NotImplementedError):
+            cache.update_and_attend(
+                mx.zeros((2, 1, 1, d_c)), mx.zeros((2, 1, 1, d_pe)),
+                mx.zeros((2, 1, 1, d_c)), mx.zeros((2, 1, 1, d_pe)), scale=0.1,
+            )
+    finally:
+        cache.close()
+
+    # Opus P1: Cross-chunk raw ranking (chunk 0 has two high-signal needles, chunk 1 has weak noise!)
+    rng = np.random.default_rng(77)
+    ram_c = HorizonMLACache(
+        kv_lora_rank=32,
+        qk_rope_head_dim=8,
+        sink=0,
+        hot_window=0,
+        disk_path=None,
+        k_per_query=2,
+        top_tokens=2,
+        expand_lo=0,
+        expand_hi=0,
+        dtype=mx.float32,
+    )
+    n_tok = 200
+    c_mat = (rng.standard_normal((n_tok, 32)) * 0.01).astype(np.float32)
+    pe_mat = np.zeros((n_tok, 8), dtype=np.float32)
+    q_dir = np.zeros((32,), dtype=np.float32)
+    q_dir[0] = 1.0
+    # Put TWO needles in chunk 0 (indices 5 and 12, scores 100 and 90), and tiny bump (score 1.0) in chunk 1 (idx 150)
+    c_mat[5, 0] = 100.0
+    c_mat[12, 0] = 90.0
+    c_mat[150, 0] = 1.0
+    c_mat[151, 0] = 0.99
+    ram_c.update(mx.array(c_mat), mx.array(pe_mat))
+    # Force 4 chunks via chunk_toks=64 so idx 5,12 are in chunk 0 and idx 150,151 are in chunk 2!
+    lc, _ = ram_c.query_cold(
+        mx.array(q_dir).reshape(1, 1, 32),
+        mx.zeros((1, 1, 8), dtype=mx.float32),
+        k_per_q=2,
+        top_tokens=2,
+        expand_lo=0,
+        expand_hi=0,
+        chunk_toks=64,
+    )
+    mx.eval(lc)
+    got_vals = sorted(np.array(lc)[:, 0].tolist())
+    assert len(got_vals) == 2
+    assert got_vals[0] > 80.0 and got_vals[1] > 95.0, (
+        f"Cross-chunk per-chunk normalization bug! Expected [~90, ~100], got {got_vals}"
+    )
+
+    # P1-5: L > 512 on HorizonMLAAttention MUST still query L4 (via tiling) when _n_cold > 0!
+    class _SpyMLAAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_heads = 2
+            self.q_lora_rank = None
+            self.kv_lora_rank = 16
+            self.qk_nope_head_dim = 8
+            self.qk_rope_head_dim = 8
+            self.v_head_dim = 8
+            self.q_head_dim = 16
+            self.scale = 16 ** -0.5
+            self.q_proj = nn.Linear(16, 32, bias=False)
+            self.kv_a_proj_with_mqa = nn.Linear(16, 24, bias=False)
+            self.kv_a_layernorm = nn.RMSNorm(16)
+            self.kv_b_proj = nn.Linear(16, 32, bias=False)
+            self.o_proj = nn.Linear(16, 16, bias=False)
+            self.rope = nn.RoPE(8, traditional=True)
+
+    w_mla = HorizonMLAAttention(_SpyMLAAttn())
+    c_big = HorizonMLACache(16, 8, sink=4, hot_window=16, disk_path=None, dtype=mx.float32)
+    c_big.update(mx.random.normal((64, 16)), mx.random.normal((64, 8)))
+    assert c_big._n_cold > 0
+    l4_calls: list[bool] = []
+    orig_fetch = c_big.fetch_active_latents
+
+    def _spy_fetch(*args, **kwargs):
+        l4_calls.append(bool(kwargs.get("query_l4", True)))
+        return orig_fetch(*args, **kwargs)
+
+    c_big.fetch_active_latents = _spy_fetch  # type: ignore[method-assign]
+    out_540 = w_mla(mx.random.normal((1, 540, 16)), cache=c_big)
+    mx.eval(out_540)
+    assert out_540.shape == (1, 540, 16)
+    assert len(l4_calls) > 1 and all(l4_calls), f"Expected tiled query_l4=True calls for L=540, got {l4_calls}"
+
+    # P1-6: prefill_mla_layerwise_l4 guards non-empty cache
+    class _DummyMLAModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [nn.Module()]
+            self.layers[0].self_attn = w_mla
+
+    with pytest.raises(ValueError, match="offset == 0"):
+        prefill_mla_layerwise_l4(_DummyMLAModel(), mx.zeros((1, 8), dtype=mx.int32), [c_big])
+
+
+def test_attach_zero_ref_cycle_and_gemma_local_softcap_skip():
+    """Verify attach() creates ZERO reference cycles (weakref.ref(model) allows immediate GC even
+    with cyclic GC disabled!) AND skips local/sliding-window and Gemma2 attn_logit_softcapping layers."""
+    import gc
+    import weakref
+
+    from horizonkv.gqa_cache import HorizonGQAAttention
+
+    class _DummyGQAAttn(nn.Module):
+        def __init__(self, *, is_sliding: bool = False, softcap: float | None = None):
+            super().__init__()
+            self.n_heads = 4
+            self.n_kv_heads = 2
+            self.head_dim = 32
+            self.scale = 32 ** -0.5
+            self.q_proj = nn.Linear(64, 128, bias=False)
+            self.k_proj = nn.Linear(64, 64, bias=False)
+            self.v_proj = nn.Linear(64, 64, bias=False)
+            self.o_proj = nn.Linear(128, 64, bias=False)
+            self.rope = nn.RoPE(32)
+            self.is_sliding = is_sliding
+            if softcap is not None:
+                self.attn_logit_softcapping = softcap
+
+    class _DummyLayer(nn.Module):
+        def __init__(self, **attn_kw):
+            super().__init__()
+            self.self_attn = _DummyGQAAttn(**attn_kw)
+
+    class _DummyModel(nn.Module):
+        def __init__(self, layer_specs: list[dict]):
+            super().__init__()
+            self.layers = [_DummyLayer(**kw) for kw in layer_specs]
+
+        def make_cache(self):
+            return [None] * len(self.layers)
+
+    # 1. Zero reference cycle test (even with cyclic GC disabled, refcount hits 0 immediately!)
+    was_gc = gc.isenabled()
+    gc.disable()
+    try:
+        m = _DummyModel([{}])
+        attach(m, hot_window=32, l2_slots=16)
+        m_ref = weakref.ref(m)
+        caches = m.make_cache()
+        close_cache(caches)
+        del caches
+        del m
+        assert m_ref() is None, "attach() introduced a reference cycle pinning model in VRAM!"
+    finally:
+        if was_gc:
+            gc.enable()
+
+    # 2. Hybrid model: skips sliding-window & attn_logit_softcapping layers, wraps full GQA layer
+    hybrid = _DummyModel([
+        {"is_sliding": True},
+        {"softcap": 50.0},
+        {},
+    ])
+    attach(hybrid, hot_window=32, l2_slots=16)
+    assert hybrid._horizonkv_info["patched_layers"] == 1
+    assert not isinstance(hybrid.layers[0].self_attn, HorizonGQAAttention)
+    assert not isinstance(hybrid.layers[1].self_attn, HorizonGQAAttention)
+    assert isinstance(hybrid.layers[2].self_attn, HorizonGQAAttention)
+    hc = hybrid.make_cache()
+    assert hc[0] is None and hc[1] is None and isinstance(hc[2], HorizonGQACache)
+    close_cache(hc)
+
+    # 3. Pure Gemma2 softcapped model: refuses to corrupt attention
+    gemma2_like = _DummyModel([{"softcap": 50.0}, {"softcap": 50.0}])
+    with pytest.raises(ValueError, match="softcapping"):
+        attach(gemma2_like, hot_window=32, l2_slots=16)
+
+
+def test_p0_9_p1_9_p1_10_cli_chat_ids_dynamic_star_export_and_lazy_sitehook(tmp_path: Path):
+    """Regressions for:
+      - P0-9: `hkv chat` token-ID tracking (no double-BOS, exact EOS lookahead & length truncation)
+      - P1-9: `from horizonkv import *` succeeds cleanly in a subprocess with `mlx` blocked!
+      - P1-10: `sitecustomize` lazy `sys.meta_path` hook does NOT eagerly import `mlx` / `mlx_lm`!
+    """
+    from types import SimpleNamespace
+    from horizonkv.cli import (
+        _encode_chat_prompt_ids,
+        _plan_chat_turn_ids,
+        _record_chat_turn_committed_ids,
+    )
+
+    # P0-9: Dummy tokenizer verifying no double-BOS & exact token-ID deltas across stop/length
+    class _FakeTok:
+        bos_token = "<bos>"
+        chat_template = True
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            parts = ["<bos>"]
+            for m in messages:
+                parts.append(f"<{m['role']}>{m['content']}<eos>")
+            if add_generation_prompt:
+                parts.append("<assistant>")
+            return "".join(parts)
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            # Map known tokens deterministically; emit 1 for BOS if add_special_tokens=True
+            vocab = {"<bos>": 1, "<user>": 2, "<assistant>": 3, "<eos>": 4, "hi": 10, "ok": 11, "more": 12}
+            ids: list[int] = [1] if add_special_tokens else []
+            i = 0
+            while i < len(text):
+                matched = False
+                for tok, tid in vocab.items():
+                    if text.startswith(tok, i):
+                        ids.append(tid)
+                        i += len(tok)
+                        matched = True
+                        break
+                if not matched:
+                    ids.append(100 + ord(text[i]))
+                    i += 1
+            return ids
+
+    tok = _FakeTok()
+    msgs = [{"role": "user", "content": "hi"}]
+    t1_ids = _encode_chat_prompt_ids(tok, msgs)
+    assert t1_ids == [1, 2, 10, 4, 3], f"Unexpected BOS duplication: {t1_ids}"
+
+    # Turn 1 finishes via EOS (`finish_reason == "stop"`), lookahead committed EOS (token 4)
+    resps_stop = [
+        SimpleNamespace(token=11, finish_reason=None),
+        SimpleNamespace(token=4, finish_reason="stop"),
+    ]
+    cached_ids = _record_chat_turn_committed_ids(t1_ids, resps_stop, actual_cache_offset=len(t1_ids) + 2)
+    assert cached_ids == [1, 2, 10, 4, 3, 11, 4]
+
+    # Turn 2 extends cleanly WITHOUT duplicating EOS or injecting BOS!
+    msgs.append({"role": "assistant", "content": "ok"})
+    msgs.append({"role": "user", "content": "more"})
+    t2_full = _encode_chat_prompt_ids(tok, msgs)
+    delta2, reuse2 = _plan_chat_turn_ids(t2_full, cached_ids, cache_offset=len(cached_ids))
+    assert reuse2 is True
+    assert delta2 == [2, 12, 4, 3]  # ONLY `<user>more<eos><assistant>` — no duplicate EOS or BOS!
+
+    # Turn 2 finishes via max_tokens (`finish_reason == "length"`): no EOS committed, last token kept!
+    resps_len = [
+        SimpleNamespace(token=11, finish_reason=None),
+        SimpleNamespace(token=10, finish_reason="length"),
+    ]
+    cached_ids = _record_chat_turn_committed_ids(
+        cached_ids + delta2, resps_len, actual_cache_offset=len(cached_ids) + len(delta2) + 2
+    )
+    assert cached_ids[-2:] == [11, 10]
+    msgs.append({"role": "assistant", "content": "okhi"})
+    msgs.append({"role": "user", "content": "hi"})
+    t3_full = _encode_chat_prompt_ids(tok, msgs)
+    delta3, reuse3 = _plan_chat_turn_ids(t3_full, cached_ids, cache_offset=len(cached_ids))
+    assert reuse3 is True
+    assert delta3 == [4, 2, 10, 4, 3]  # inserts missing <eos> cleanly without dropping token 10!
+
+    # P1-9: Subprocess with `mlx` completely blocked MUST succeed on `from horizonkv import *`!
+    block_mlx_code = (
+        "import sys; "
+        "sys.modules['mlx'] = None; "
+        "sys.modules['mlx.core'] = None; "
+        "sys.modules['mlx.nn'] = None; "
+        "ns = {}; "
+        "exec('from horizonkv import *', ns); "
+        "assert '__version__' in ns; "
+        "assert 'attach' not in ns; "
+        "assert 'TorchHorizonMLACache' in ns; "
+        "assert 'TorchHorizonMLASession' in ns; "
+        "assert 'wrap_hf_deepseek_mla' in ns; "
+        "print('STAR_IMPORT_NO_MLX_OK')"
+    )
+    proc_star = subprocess.run(
+        [sys.executable, "-c", block_mlx_code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "STAR_IMPORT_NO_MLX_OK" in proc_star.stdout
+
+    # P1-10: `hkv wrap` sitecustomize MUST NOT eagerly import `mlx` or `mlx_lm` at startup!
+    wrap_env = build_wrap_env(nvme_dir=tmp_path / "lazy_nvme")
+    lazy_probe = (
+        "import sys; "
+        "assert 'mlx' not in sys.modules, 'sitecustomize eagerly imported mlx!'; "
+        "assert 'mlx.core' not in sys.modules, 'sitecustomize eagerly imported mlx.core!'; "
+        "assert 'mlx_lm' not in sys.modules, 'sitecustomize eagerly imported mlx_lm!'; "
+        "print('LAZY_SITEHOOK_OK')"
+    )
+    proc_lazy = subprocess.run(
+        [sys.executable, "-c", lazy_probe],
+        env=wrap_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "LAZY_SITEHOOK_OK" in proc_lazy.stdout
+
+    # hkv info: requires BOTH mlx AND mlx_lm to mark MLX adapters [OK], and documents Linux POSIX_FADV_DONTNEED
+    info_txt = format_info()
+    assert "POSIX_FADV_DONTNEED" in info_txt
+    assert "O(T) NVMe" in info_txt
+    info_no_mlxlm = (
+        "import sys; sys.modules['mlx_lm'] = None; "
+        "from horizonkv.cli import format_info; "
+        "txt = format_info(); "
+        "assert '1. MLX Standard GQA   [UNAVAILABLE]' in txt, txt; "
+        "assert '4. MLX Latent MLA     [UNAVAILABLE]' in txt, txt; "
+        "print('INFO_MLX_LM_GATE_OK')"
+    )
+    proc_info = subprocess.run(
+        [sys.executable, "-c", info_no_mlxlm],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "INFO_MLX_LM_GATE_OK" in proc_info.stdout

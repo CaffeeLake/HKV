@@ -1,25 +1,28 @@
-"""Anti-Saturation Stress Benchmark: Breaking the Fixed-VRAM Information-Theoretic Wall.
+"""Anti-Saturation Stress Benchmark: Multi-Fact Recall Under Bounded GPU KV Budgets.
 
-Embeds N in {50, 200, 500} completely independent random (entity, 7-digit code) facts uniformly
-across a 65,536-token held-out WikiText-2 document, prefills ONCE, then probes 20 random needles
-spanning depths 5%..95% against the exact same post-prefill state!
+Embeds N in {50, 200, 500} independent random (entity, 7-digit code) facts uniformly
+across a 65,536-token held-out WikiText-2 document, prefills once, then probes 20 needles
+spanning depths 5%..95% against the exact same post-prefill state.
 
 Compares head-to-head on Meta-Llama-3.1-8B-Instruct:
   - Stream-PyramidKV-int8 (56.4 MiB flat GPU)
   - H2O-int8 (56.4 MiB flat GPU)
-  - PALIMPSEST-X3 (56.6 MiB flat GPU, 0 MiB host — honest O(1) capacity curve)
-  - PALIMPSEST-X3 + L4 (56.6 MiB flat GPU + 1-bit sign-indexed host archive on top 25% groups)
-  - Teacher full-KV bf16 (8,196 MiB GPU KV ceiling)
+  - HorizonKV GPU-only (56.6 MiB flat GPU, 0 MiB host — strict O(1) capacity curve)
+  - HorizonKV + L4 (56.6 MiB flat GPU + RAM or NVMe Direct-I/O cold archive)
+  - Teacher full-KV bf16 (8,192 MiB GPU KV ceiling)
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import json
 import os
+import platform
 import random
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -279,11 +282,72 @@ def probe_teacher(model, tok, doc_toks: list[int], probe_needles: list[tuple[str
     }
 
 
+def _collect_provenance() -> dict:
+    def _git(args: list[str]) -> str:
+        try:
+            return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            return ""
+
+    sha = _git(["rev-parse", "HEAD"])
+    dirty = bool(_git(["status", "--porcelain"])) if sha else None
+    try:
+        import mlx_lm
+
+        mlx_lm_ver = getattr(mlx_lm, "__version__", "unknown")
+    except Exception:
+        mlx_lm_ver = "unknown"
+    return {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "git_sha": sha or "unknown",
+        "git_dirty": dirty,
+        "argv": list(sys.argv),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "mlx": getattr(mx, "__version__", "unknown"),
+        "mlx_lm": mlx_lm_ver,
+        "numpy": np.__version__,
+    }
+
+
+def _zero_calibration_tomography_plan(
+    n_layers: int,
+    n_kv: int,
+    total_group_slots: int = 75000,
+    min_k: int = 48,
+    max_k: int = 4096,
+) -> dict:
+    """On-the-fly depth-prioritized KV group allocation when precomputed head profiles are unavailable."""
+    center = 0.55 * max(1, n_layers - 1)
+    sigma = max(1.0, 0.25 * n_layers)
+    weights = [
+        [float(np.exp(-0.5 * ((li - center) / sigma) ** 2) + 0.15) for _ in range(n_kv)]
+        for li in range(n_layers)
+    ]
+    w_sum = sum(sum(row) for row in weights)
+    base_total = n_layers * n_kv * min_k
+    extra = max(0, total_group_slots - base_total)
+    k_per_group = [
+        [
+            min(max_k, max(min_k, int(round(min_k + extra * (weights[li][g] / w_sum)))))
+            for g in range(n_kv)
+        ]
+        for li in range(n_layers)
+    ]
+    return {"n_layers": n_layers, "n_kv": n_kv, "k_per_group": k_per_group, "source": "zero_calibration_depth_prior"}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="NousResearch/Meta-Llama-3.1-8B-Instruct")
     ap.add_argument("--head-profiles", default="reports/head_profiles_llama31_8b.json")
-    ap.add_argument("--adm-gates", default="runs/phase6_llama31_8b/adm_gates_v3.npz")
+    ap.add_argument(
+        "--adm-gates",
+        "--gate-path",
+        dest="gate_path",
+        default=None,
+        help="Optional learned admission gate checkpoint (.npz). Defaults to runs/phase6_llama31_8b/adm_gates_v3.npz if present, else zero-calibration mode.",
+    )
     ap.add_argument("--context-len", type=int, default=65536)
     ap.add_argument("--n-probes", type=int, default=20)
     ap.add_argument("--nvme-l4-only", action="store_true", help="Benchmark NVMe Direct-I/O L4 (0 MiB host RAM) at N=500")
@@ -307,26 +371,65 @@ def main():
         if isinstance(tid, int) and tid >= 0:
             stop_ids.add(tid)
 
-    gates = load_admission_gates(Path(args.adm_gates), nl)
     params = make_default_layer_params(nl, nq, nkv, dh)
-    for li in range(nl):
-        params[li].adm_gate = gates[li]
-    plan = compile_kv_group_allocation(
-        Path(args.head_profiles), None, n_kv=nkv, total_group_slots=75000,
-        ret_weight=1.0, min_k=48, max_k=4096, power=1.3,
-    )
+    default_gate_path = Path("runs/phase6_llama31_8b/adm_gates_v3.npz")
+    resolved_gate_path = Path(args.gate_path) if args.gate_path else (default_gate_path if default_gate_path.is_file() else None)
+    if resolved_gate_path is not None and resolved_gate_path.is_file():
+        gates = load_admission_gates(resolved_gate_path, nl)
+        for li in range(nl):
+            params[li].adm_gate = gates[li]
+        ep_score_mode = "gate"
+        nov_mode = "none"
+        span_pool_k = 9
+        span_pool_alpha = 0.06
+        gate_mode = f"learned:{resolved_gate_path}"
+    else:
+        if args.gate_path:
+            print(
+                f"[WARN] Admission gate checkpoint not found at {args.gate_path}; "
+                "defaulting to zero-calibration admission (nov_mode='kept', ep_score_mode='nov_only').",
+                flush=True,
+            )
+        else:
+            print(
+                "[INFO] No learned admission gate checkpoint present; "
+                "running standalone zero-calibration admission (nov_mode='kept', ep_score_mode='nov_only').",
+                flush=True,
+            )
+        ep_score_mode = "nov_only"
+        nov_mode = "kept"
+        span_pool_k = 1
+        span_pool_alpha = 0.0
+        gate_mode = "zero_calibration_nov_only"
+
+    hp_path = Path(args.head_profiles) if args.head_profiles else None
+    if hp_path is not None and hp_path.is_file():
+        plan = compile_kv_group_allocation(
+            hp_path, None, n_kv=nkv, total_group_slots=75000,
+            ret_weight=1.0, min_k=48, max_k=4096, power=1.3,
+        )
+        tomography_mode = f"file:{hp_path}"
+    else:
+        print(
+            f"[WARN] Head profile file not found at {args.head_profiles}; "
+            "using on-the-fly zero-calibration depth-prioritized tomography allocation.",
+            flush=True,
+        )
+        plan = _zero_calibration_tomography_plan(nl, nkv, total_group_slots=75000, min_k=48, max_k=4096)
+        tomography_mode = "zero_calibration_depth_prior"
+
     k_hh = [[160] * nkv for _ in range(nl)]
 
     cfg_x3 = X0Config(
         [48] * nl, plan["k_per_group"], k_hh, sink=16, w_med=256, decode_slack=16,
-        hh_decay=0.98, hh_agg="mean", nov_mode="none", ep_score_mode="gate",
-        span_pool_k=9, span_pool_alpha=0.06, use_delta=False, use_sharp=False,
+        hh_decay=0.98, hh_agg="mean", nov_mode=nov_mode, ep_score_mode=ep_score_mode,
+        span_pool_k=span_pool_k, span_pool_alpha=span_pool_alpha, use_delta=False, use_sharp=False,
         state_dtype=mx.bfloat16, l2_bits=8, use_flash_decode=True, fast_bf16_backbone=True,
     )
     cfg_x3_l4 = X0Config(
         [48] * nl, plan["k_per_group"], k_hh, sink=16, w_med=256, decode_slack=16,
-        hh_decay=0.98, hh_agg="mean", nov_mode="none", ep_score_mode="gate",
-        span_pool_k=9, span_pool_alpha=0.06, use_delta=False, use_sharp=False,
+        hh_decay=0.98, hh_agg="mean", nov_mode=nov_mode, ep_score_mode=ep_score_mode,
+        span_pool_k=span_pool_k, span_pool_alpha=span_pool_alpha, use_delta=False, use_sharp=False,
         state_dtype=mx.bfloat16, l2_bits=8, use_flash_decode=True, fast_bf16_backbone=True,
         l4_cfg=L4Config(
             enabled=True, top_tokens=256, k_per_query=32, expand_lo=-1, expand_hi=4,
@@ -342,12 +445,13 @@ def main():
     pyr = StreamingBaselineMLXModel(model, BaselineConfig("streaming_pyramidkv", [64] * nl, k_pyr, sink=16, state_dtype=mx.bfloat16, l2_bits=8))
 
     densities = [int(x) for x in args.densities.split(",") if x.strip()]
+    provenance = _collect_provenance()
     if args.nvme_l4_only:
         with tempfile.TemporaryDirectory(prefix="hkv_nvme_l4_") as td:
             cfg_nvme = X0Config(
                 [48] * nl, plan["k_per_group"], k_hh, sink=16, w_med=256, decode_slack=16,
-                hh_decay=0.98, hh_agg="mean", nov_mode="none", ep_score_mode="gate",
-                span_pool_k=9, span_pool_alpha=0.06, use_delta=False, use_sharp=False,
+                hh_decay=0.98, hh_agg="mean", nov_mode=nov_mode, ep_score_mode=ep_score_mode,
+                span_pool_k=span_pool_k, span_pool_alpha=span_pool_alpha, use_delta=False, use_sharp=False,
                 state_dtype=mx.bfloat16, l2_bits=8, use_flash_decode=True, fast_bf16_backbone=True,
                 l4_cfg=L4Config(
                     enabled=True, top_tokens=256, k_per_query=32, expand_lo=-1, expand_hi=4,
@@ -356,7 +460,16 @@ def main():
                 ),
             )
             x3_nvme = PalimpsestMLXModel(model, params, cfg_nvme)
-            out_data = {"model": args.model, "context_len": args.context_len, "n_probes": args.n_probes, "mode": "nvme_direct_io_box_bound", "densities": {}}
+            out_data = {
+                "model": args.model,
+                "context_len": args.context_len,
+                "n_probes": args.n_probes,
+                "mode": "nvme_direct_io_box_bound",
+                "gate_mode": gate_mode,
+                "tomography_mode": tomography_mode,
+                "provenance": provenance,
+                "densities": {},
+            }
             for n_needles in densities:
                 doc_toks, needles = build_dense_needle_document(tok, args.context_len, n_needles)
                 step = max(1, n_needles // args.n_probes)
@@ -374,7 +487,15 @@ def main():
             print(f"Saved NVMe L4 anti-saturation receipt to {args.out}", flush=True)
         return
 
-    out_data = {"model": args.model, "context_len": args.context_len, "n_probes": args.n_probes, "densities": {}}
+    out_data = {
+        "model": args.model,
+        "context_len": args.context_len,
+        "n_probes": args.n_probes,
+        "gate_mode": gate_mode,
+        "tomography_mode": tomography_mode,
+        "provenance": provenance,
+        "densities": {},
+    }
     for n_needles in densities:
         doc_toks, needles = build_dense_needle_document(tok, args.context_len, n_needles)
         # Evenly spaced 20 probes across all depths [0..n_needles-1]

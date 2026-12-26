@@ -1,18 +1,20 @@
 """Universal 1-line HorizonKV bolt-on (`horizonkv.attach`) across all MLX model families.
 
-Auto-detects model architecture and bolts on zero-weight-copy O(1)-GPU + O(1)-Host-RAM
-NVMe Direct-I/O attention + `model.make_cache()`:
+Auto-detects model architecture and bolts on zero-weight-copy O(1)-GPU VRAM +
+O(1)-Host-RAM + O(T)-NVMe Direct-I/O attention + `model.make_cache()`:
   1. Qwen4-MoE (`qwen4_exp` / `qwen4_moe`): wraps QSAIndexer `full_attention` layers with
      `HorizonQwen4Attention` + `HorizonQwen4LayerCache`.
   2. Multi-Head Latent Attention (`deepseek_v2` / `deepseek_v3` / `kimi_k2`): wraps MLA
      layers with `HorizonMLAAttention` + `HorizonMLACache`.
-  3. Standard GQA (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `gemma`, `phi3`, etc.):
-     wraps full-attention GQA layers with `HorizonGQAAttention` + `HorizonGQACache`.
+  3. Standard GQA (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `mistral`, `gemma3`, `phi3`, etc.):
+     wraps full-attention GQA layers with `HorizonGQAAttention` + `HorizonGQACache`
+     (safely skipping sliding/local-window and Gemma2 `attn_logit_softcapping` layers).
 """
 
 from __future__ import annotations
 
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -53,10 +55,30 @@ def _get_model_layers(model: Any) -> list[nn.Module]:
 
 
 def _is_sliding_layer(layer: Any) -> bool:
-    if getattr(layer, "use_sliding", False) or getattr(layer, "is_sliding", False):
-        return True
-    lt = getattr(layer, "layer_type", None)
-    return lt in ("sliding_attention", "local_attention")
+    attn = getattr(layer, "self_attn", None)
+    orig = getattr(attn, "_orig", attn) if attn is not None else None
+    for obj in (layer, orig):
+        if obj is None:
+            continue
+        if getattr(obj, "use_sliding", False) or getattr(obj, "is_sliding", False):
+            return True
+        lt = getattr(obj, "layer_type", None)
+        if lt in ("sliding_attention", "local_attention"):
+            return True
+    return False
+
+
+def _has_attn_logit_softcapping(layer: Any) -> bool:
+    """Detect Gemma2-style attention logit softcapping layers that standard SDPA/FlashDecode cannot emulate."""
+    attn = getattr(layer, "self_attn", None)
+    orig = getattr(attn, "_orig", attn) if attn is not None else None
+    for obj in (layer, orig):
+        if obj is None:
+            continue
+        cap = getattr(obj, "attn_logit_softcapping", None)
+        if cap is not None and float(cap) > 0.0:
+            return True
+    return False
 
 
 def _is_non_attention_layer(layer: Any) -> bool:
@@ -103,7 +125,7 @@ def _ensure_qwen4_cache_compat() -> None:
         def _get_state(self: Any) -> list[mx.array]:
             return [
                 x
-                for x in (self.hot_k, self.hot_v, self.kv_tail_k, self.kv_tail_v, self.idx_tail)
+                for x in (self.hot_k, self.hot_v, self.kv_tail_k, self.kv_tail_v, self.idx_tail, self._dec_k, self._dec_v)
                 if x is not None
             ]
 
@@ -157,15 +179,26 @@ def attach(
     """1-line universal HorizonKV bolt-on for any loaded MLX model.
 
     Auto-detects Qwen4-MoE, DeepSeek/Kimi MLA, or standard GQA (Llama/Qwen2/Qwen3/
-    Qwen3-MoE/Mistral/Gemma/Phi3), wraps attention layers with zero weight copies, and
-    overrides `model.make_cache` so standard `mlx_lm.generate`, `stream_generate`, and
-    `mlx_lm.server` run in strictly O(1) GPU VRAM + O(1) Host RAM automatically.
+    Qwen3-MoE/Mistral/Gemma3/Phi3), wraps compatible full-attention layers with zero
+    weight copies, and overrides `model.make_cache` (using weak references so `model`
+    is never trapped in a reference cycle) so standard `mlx_lm.generate`,
+    `stream_generate`, and `mlx_lm.server` run in strictly O(1) GPU VRAM + O(1) Host RAM
+    + O(T) NVMe storage automatically.
     """
     family = detect_architecture(model)
     base_nvme = Path(nvme_dir) if nvme_dir is not None else None
-    orig_make_cache = getattr(model, "_horizonkv_orig_make_cache", getattr(model, "make_cache", None))
-    if not hasattr(model, "_horizonkv_orig_make_cache"):
-        model._horizonkv_orig_make_cache = orig_make_cache
+    model_ref = weakref.ref(model)
+
+    # Store original make_cache WITHOUT capturing a strong bound-method reference to `model`
+    if hasattr(model, "_horizonkv_orig_make_cache_spec"):
+        orig_is_bound, orig_make_cache_fn = model._horizonkv_orig_make_cache_spec
+    else:
+        raw_mc = getattr(model, "make_cache", None)
+        if raw_mc is not None and getattr(raw_mc, "__self__", None) is model:
+            orig_is_bound, orig_make_cache_fn = True, raw_mc.__func__
+        else:
+            orig_is_bound, orig_make_cache_fn = False, raw_mc
+        model._horizonkv_orig_make_cache_spec = (orig_is_bound, orig_make_cache_fn)
 
     if family == "qwen4":
         from palimpsest.mlx_x0.qwen4_hkv import (
@@ -177,8 +210,11 @@ def attach(
         patched = patch_qwen4_with_horizonkv(model)
 
         def _make_qwen4_cache() -> list[Any]:
+            m = model_ref()
+            if m is None:
+                raise ReferenceError("Attached model has been garbage-collected")
             return make_qwen4_horizonkv_cache(
-                model,
+                m,
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
                 refresh_interval=refresh_interval,
@@ -198,8 +234,11 @@ def attach(
         patched = patch_mla_with_horizonkv(model)
 
         def _make_mla_cache() -> list[HorizonMLACache]:
+            m = model_ref()
+            if m is None:
+                raise ReferenceError("Attached model has been garbage-collected")
             return make_mla_horizonkv_cache(
-                model,
+                m,
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
                 refresh_interval=refresh_interval,
@@ -222,7 +261,11 @@ def attach(
 
         patched = 0
         for li, layer in enumerate(layers):
-            if _is_non_attention_layer(layer) or _is_sliding_layer(layer):
+            if (
+                _is_non_attention_layer(layer)
+                or _is_sliding_layer(layer)
+                or _has_attn_logit_softcapping(layer)
+            ):
                 layer_specs.append(None)
                 continue
             attn = getattr(layer, "self_attn", None)
@@ -236,6 +279,12 @@ def attach(
                 patched += 1
             else:
                 layer_specs.append(None)
+
+        if patched == 0:
+            raise ValueError(
+                f"No compatible full-attention GQA layers found on {type(model).__name__} "
+                "(local/sliding-window and attn_logit_softcapping layers are skipped to preserve exact attention)."
+            )
 
         n_full = len(full_layer_indices)
         n_kv0 = layer_specs[full_layer_indices[0]][1] if n_full > 0 else 1
@@ -266,7 +315,15 @@ def attach(
 
         def _make_gqa_cache() -> list[Any]:
             sess_dir = _session_nvme_dir(base_nvme)
-            fallback_caches = orig_make_cache() if callable(orig_make_cache) else None
+            fallback_caches = None
+            if callable(orig_make_cache_fn):
+                if orig_is_bound:
+                    m = model_ref()
+                    if m is None:
+                        raise ReferenceError("Attached model has been garbage-collected")
+                    fallback_caches = orig_make_cache_fn(m)
+                else:
+                    fallback_caches = orig_make_cache_fn()
             caches: list[Any] = []
             for li, spec in enumerate(layer_specs):
                 if spec is None:
@@ -315,8 +372,10 @@ def attach(
 
 
 def cache_stats(caches: list[Any]) -> dict[str, Any]:
-    """Honest byte breakdown across ALL HorizonKV cache families (Qwen4, MLA, GQA, hybrid)."""
+    """Honest byte breakdown across ALL HorizonKV cache families (hot KV, working set, total active KV, L4, MLX active)."""
     gpu_kv = 0
+    hot_kv = 0
+    working_set = 0
     other_gpu = 0
     l4_host = 0
     l4_disk = 0
@@ -332,7 +391,13 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
 
         if hasattr(c, "gpu_kv_bytes") and hasattr(c, "host_bytes") and hasattr(c, "disk_bytes"):
             n_horizon += 1
-            gpu_kv += int(c.gpu_kv_bytes())
+            tot_c = int(c.gpu_kv_bytes())
+            gpu_kv += tot_c
+            if hasattr(c, "hot_kv_bytes") and hasattr(c, "working_set_bytes"):
+                hot_kv += int(c.hot_kv_bytes())
+                working_set += int(c.working_set_bytes())
+            else:
+                hot_kv += tot_c
             l4_host += int(c.host_bytes())
             l4_disk += int(c.disk_bytes())
         elif hasattr(c, "nbytes"):
@@ -346,13 +411,22 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
                     other_gpu += int(x.nbytes)
 
     mib = float(1024**2)
+    try:
+        mlx_active_mib = round(float(mx.get_active_memory()) / mib, 2)
+    except Exception:
+        mlx_active_mib = 0.0
     return {
+        "hot_kv_mib": round(hot_kv / mib, 4),
+        "working_set_mib": round(working_set / mib, 4),
         "gpu_kv_mib": round(gpu_kv / mib, 4),
         "other_gpu_mib": round(other_gpu / mib, 4),
         "total_gpu_mib": round((gpu_kv + other_gpu) / mib, 4),
+        "mlx_active_mib": mlx_active_mib,
         "l4_host_mib": round(l4_host / mib, 4),
         "l4_nvme_mib": round(l4_disk / mib, 4),
         "gpu_kv_bytes": gpu_kv,
+        "hot_kv_bytes": hot_kv,
+        "working_set_bytes": working_set,
         "l4_host_bytes": l4_host,
         "l4_nvme_bytes": l4_disk,
         "offset": max_offset,
@@ -362,16 +436,31 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
 
 
 def close_cache(caches: list[Any]) -> None:
-    """Close and clean up NVMe Direct-I/O file descriptors across any HorizonKV cache list."""
+    """Close and clean up NVMe Direct-I/O file descriptors and empty session dirs across any HorizonKV cache list."""
     if not caches:
         return
+    dirs_to_prune: set[Path] = set()
     for c in caches:
         if c is None:
             continue
+        dp = getattr(c, "disk_path", None)
+        if dp is not None and getattr(c, "_unlink_on_close", False):
+            dirs_to_prune.add(Path(dp).parent)
+        ls = getattr(c, "layer_state", None)
+        if ls is not None:
+            for a in getattr(ls, "l4_archives", ()):
+                if a is not None and getattr(a, "disk_path", None) is not None and getattr(a, "_unlink_on_close", False):
+                    dirs_to_prune.add(Path(a.disk_path).parent)
         if hasattr(c, "close") and callable(c.close):
             c.close()
         elif hasattr(c, "close_l4") and callable(c.close_l4):
             c.close_l4()
+    for d in dirs_to_prune:
+        if d.name.startswith("hkv_"):
+            try:
+                d.rmdir()  # only succeeds if empty
+            except OSError:
+                pass
 
 
 def save_session(caches: list[Any], session_dir: Union[str, Path]) -> Path:
@@ -383,7 +472,7 @@ def save_session(caches: list[Any], session_dir: Union[str, Path]) -> Path:
 
     if any(isinstance(c, HorizonQwen4LayerCache) for c in caches):
         return save_qwen4_session(caches, sdir)
-    raise ValueError("save_session currently supports disk-backed Qwen4 and DeepSeek MLA caches (plus horizonkv.torch_mla.HorizonTorchMLACache.save_session).")
+    raise ValueError("save_session currently supports disk-backed Qwen4 and DeepSeek MLA caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
 
 
 def load_session(session_dir: Union[str, Path], refresh_interval: Optional[int] = None) -> list[Any]:
@@ -396,4 +485,4 @@ def load_session(session_dir: Union[str, Path], refresh_interval: Optional[int] 
         return load_mla_session(sdir, refresh_interval=refresh_interval)
     from palimpsest.mlx_x0.qwen4_hkv import load_qwen4_session
 
-    return load_qwen4_session(sdir, refresh_interval=32 if refresh_interval is None else int(refresh_interval))
+    return load_qwen4_session(sdir, refresh_interval=refresh_interval)

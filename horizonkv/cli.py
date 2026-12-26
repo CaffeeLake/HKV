@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import horizonkv
-from horizonkv.attach import attach, cache_stats, close_cache
+try:
+    from horizonkv.attach import attach, cache_stats, close_cache
+except ImportError:
+    attach = None  # type: ignore[assignment]
+    cache_stats = None  # type: ignore[assignment]
+    close_cache = None  # type: ignore[assignment]
 
 
 def get_sitehook_dir() -> Path:
@@ -98,13 +103,26 @@ def build_tf_command(
     return cmd
 
 
-def _register_qwen4_safe() -> None:
+def _register_qwen4_safe(model_id: str = "") -> bool:
     try:
         from palimpsest.mlx_x0.qwen4_hkv import register_qwen4_mlx
 
-        register_qwen4_mlx()
-    except Exception:
-        pass
+        ok = register_qwen4_mlx()
+        if not ok and "qwen4" in model_id.lower():
+            print(
+                "[HorizonKV] Warning: installed mlx-lm does not expose qwen4_exp / MODEL_REMAPPING. "
+                "Install the tested revision in constraints-apple-silicon.txt for Qwen4 support.",
+                file=sys.stderr,
+            )
+        return bool(ok)
+    except Exception as exc:
+        if "qwen4" in model_id.lower():
+            print(
+                f"[HorizonKV] Warning: Qwen4 registration failed ({exc}). "
+                "See constraints-apple-silicon.txt for the tested mlx-lm revision.",
+                file=sys.stderr,
+            )
+        return False
 
 
 def _peak_gpu_gib() -> float:
@@ -129,12 +147,80 @@ def _format_prompt(tokenizer: Any, prompt: str, system: Optional[str], use_chat_
         return prompt
 
 
+def _encode_chat_prompt_ids(tokenizer: Any, messages: Sequence[Mapping[str, str]]) -> list[int]:
+    """Format `messages` and tokenize cleanly without injecting duplicate BOS tokens."""
+    if getattr(tokenizer, "chat_template", None):
+        prompt_str = tokenizer.apply_chat_template(
+            list(messages), tokenize=False, add_generation_prompt=True
+        )
+    else:
+        prompt_str = (
+            "\n".join(f"{m['role'].title()}: {m['content']}" for m in messages) + "\nAssistant:"
+        )
+    bos = getattr(tokenizer, "bos_token", None)
+    add_special = (bos is None) or (not isinstance(bos, str)) or (not prompt_str.startswith(bos))
+    return [int(t) for t in tokenizer.encode(prompt_str, add_special_tokens=add_special)]
+
+
+def _plan_chat_turn_ids(
+    full_ids: Sequence[int],
+    cached_ids: Sequence[int],
+    cache_offset: int,
+) -> tuple[list[int], bool]:
+    """Compute exact incremental token-ID delta for multi-turn KV reuse.
+
+    Returns `(delta_ids, reuse_cache)`. Only reuses the existing KV cache when
+    `cache_offset == len(cached_ids)` AND `full_ids` strictly extends `cached_ids`
+    token-for-token; otherwise requests a clean cache reset.
+    """
+    n_cached = len(cached_ids)
+    full_list = [int(t) for t in full_ids]
+    if (
+        n_cached > 0
+        and int(cache_offset) == n_cached
+        and len(full_list) > n_cached
+        and full_list[:n_cached] == list(cached_ids)
+    ):
+        return full_list[n_cached:], True
+    return full_list, False
+
+
+def _record_chat_turn_committed_ids(
+    prompt_prefix_ids: Sequence[int],
+    streamed_responses: Sequence[Any],
+    actual_cache_offset: int,
+) -> list[int]:
+    """Reconstruct exact token IDs committed inside `prompt_cache` after `stream_generate`.
+
+    In `mlx_lm.generate.generate_step`, 1-step lookahead commits every yielded token
+    (including the EOS token on `finish_reason == "stop"` AND the final token on
+    `finish_reason == "length"`) into `prompt_cache`. Validating against `actual_cache_offset`
+    keeps multi-turn token tracking exact across both stop/length finishes and future mlx_lm changes.
+    """
+    gen_ids: list[int] = []
+    for resp in streamed_responses:
+        tok = getattr(resp, "token", None)
+        if tok is not None:
+            gen_ids.append(int(tok))
+    committed = [int(t) for t in prompt_prefix_ids] + gen_ids
+    off = int(actual_cache_offset)
+    if off == len(committed):
+        return committed
+    if gen_ids and off == len(committed) - 1:
+        # Fallback if a backend stopped without committing the final lookahead token
+        return committed[:-1]
+    if off == len(prompt_prefix_ids):
+        return [int(t) for t in prompt_prefix_ids]
+    # Offset diverged unexpectedly: force clean re-prefill on next turn instead of silent drift
+    return []
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     import mlx.core as mx
     from mlx_lm import load, stream_generate
     from mlx_lm.sample_utils import make_sampler
 
-    _register_qwen4_safe()
+    _register_qwen4_safe(args.model)
     mx.reset_peak_memory()
 
     print(f"[HorizonKV] Loading {args.model} ...", file=sys.stderr)
@@ -200,7 +286,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     from mlx_lm import load, stream_generate
     from mlx_lm.sample_utils import make_sampler
 
-    _register_qwen4_safe()
+    _register_qwen4_safe(args.model)
     mx.reset_peak_memory()
 
     print(f"[HorizonKV] Loading {args.model} for interactive chat ...", file=sys.stderr)
@@ -226,6 +312,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     if args.system:
         messages.append({"role": "system", "content": args.system})
     caches = model.make_cache()
+    cached_ids: list[int] = []
 
     try:
         while True:
@@ -241,6 +328,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             if user_text == "/clear":
                 close_cache(caches)
                 caches = model.make_cache()
+                cached_ids = []
                 messages = [{"role": "system", "content": args.system}] if args.system else []
                 print("[HorizonKV] Cache cleared.", file=sys.stderr)
                 continue
@@ -255,24 +343,27 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 continue
 
             messages.append({"role": "user", "content": user_text})
-            if getattr(tokenizer, "chat_template", None):
-                full_prompt = tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=True
-                )
-            else:
-                full_prompt = "\n".join(f"{m['role'].title()}: {m['content']}" for m in messages) + "\nAssistant:"
+            full_ids = _encode_chat_prompt_ids(tokenizer, messages)
 
-            # Rebuild clean cache for exact full conversation prefix (O(1) VRAM / O(1) Host RAM)
-            close_cache(caches)
-            caches = model.make_cache()
+            # Incremental multi-turn reuse in exact token-ID space: never pass raw str slices
+            # (which would trigger add_special_tokens=True / double-BOS mid-conversation!).
+            delta_ids, reuse = _plan_chat_turn_ids(
+                full_ids, cached_ids, cache_stats(caches)["offset"]
+            )
+            if not reuse:
+                close_cache(caches)
+                caches = model.make_cache()
+                cached_ids = []
+                delta_ids = full_ids
 
             print("Assistant> ", end="", flush=True)
             reply_parts: list[str] = []
+            turn_resps: list[Any] = []
             last_resp = None
             for resp in stream_generate(
                 model,
                 tokenizer,
-                prompt=full_prompt,
+                prompt=delta_ids,
                 max_tokens=int(args.max_tokens),
                 sampler=sampler,
                 prompt_cache=caches,
@@ -280,11 +371,16 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             ):
                 print(resp.text, end="", flush=True)
                 reply_parts.append(resp.text)
+                turn_resps.append(resp)
                 last_resp = resp
             print()
-            messages.append({"role": "assistant", "content": "".join(reply_parts)})
+            reply_text = "".join(reply_parts)
+            messages.append({"role": "assistant", "content": reply_text})
 
             st = cache_stats(caches)
+            cached_ids = _record_chat_turn_committed_ids(
+                cached_ids + delta_ids, turn_resps, st["offset"]
+            )
             gen_tps = getattr(last_resp, "generation_tps", 0.0) if last_resp else 0.0
             print(
                 f"[HorizonKV] GPU KV: {st['gpu_kv_mib']:.2f} MiB | "
@@ -365,11 +461,14 @@ def _cmd_tf(args: argparse.Namespace, extra: Sequence[str]) -> int:
 
 
 def format_info() -> str:
-    """Format HorizonKV installation, MLX/Metal status, and supported adapter summary."""
+    """Format HorizonKV installation, probed backend capabilities, and adapter status."""
     mlx_ver = "not installed"
     mlx_lm_ver = "not installed"
     metal_status = "unavailable"
     device_str = "unknown"
+    qwen4_status = "UNAVAILABLE (requires mlx-lm with qwen4_exp; see constraints-apple-silicon.txt)"
+    torch_status = "not installed (optional: pip install -e '.[cuda]')"
+    vllm_status = "not installed (standalone protocol fallback active)"
 
     try:
         import mlx.core as mx
@@ -390,35 +489,68 @@ def format_info() -> str:
         import mlx_lm
 
         mlx_lm_ver = getattr(mlx_lm, "__version__", "installed")
+        try:
+            from mlx_lm.models import MODEL_REMAPPING  # noqa: F401
+            from mlx_lm.models import qwen4_exp  # noqa: F401
+
+            qwen4_status = "OK (qwen4_exp + MODEL_REMAPPING available)"
+        except Exception:
+            pass
     except Exception:
         pass
 
+    try:
+        import torch
+
+        cuda_s = f"CUDA {torch.version.cuda} ({torch.cuda.get_device_name(0)})" if torch.cuda.is_available() else "CPU-only"
+        torch_status = f"OK ({torch.__version__}, {cuda_s})"
+    except Exception:
+        pass
+
+    try:
+        import vllm  # type: ignore[import-not-found]
+
+        vllm_status = f"OK ({getattr(vllm, '__version__', 'installed')})"
+    except Exception:
+        pass
+
+    mlx_ok = "OK" if (mlx_ver != "not installed" and mlx_lm_ver != "not installed") else "UNAVAILABLE"
     lines = [
-        f"HorizonKV v{horizonkv.__version__}",
+        f"HorizonKV v{horizonkv.__version__}  (O(1) GPU VRAM + O(1) Host RAM + O(T) NVMe L4)",
         f"  Python       : {platform.python_version()} ({platform.system()} {platform.machine()})",
         f"  MLX          : {mlx_ver}  |  mlx-lm: {mlx_lm_ver}",
         f"  Metal Device : {device_str}  ({metal_status})",
+        f"  PyTorch/CUDA : {torch_status}",
+        f"  vLLM         : {vllm_status}",
+        f"  Direct-I/O   : macOS F_NOCACHE / Linux POSIX_FADV_DONTNEED",
         f"  Sitehook     : {get_sitehook_dir() / 'sitecustomize.py'}",
         "",
-        "Supported Engine Adapters:",
-        "  1. MLX Standard GQA   (Llama, Qwen2, Qwen3, Mistral, Gemma, Phi3)",
+        "Probed Engine Adapters:",
+        f"  1. MLX Standard GQA   [{mlx_ok}] (Llama, Qwen2, Qwen3, Mistral, Gemma3, Phi3)",
         "     -> HorizonGQACache + Metal int8 FlashDecoding + NVMe Direct-I/O L4",
-        "  2. MLX Sparse MoE     (Qwen3-MoE, Mixtral)",
+        f"  2. MLX Sparse MoE     [{mlx_ok}] (Qwen3-MoE, Mixtral)",
         "     -> HorizonGQACache + Tomography-Compiled Per-Group L2/L4",
-        "  3. MLX Hybrid QSA     (Qwen4-MoE / qwen4_exp)",
+        f"  3. MLX Hybrid QSA     [{qwen4_status}]",
         "     -> HorizonQwen4LayerCache + QD=16 NVMe Direct-I/O L4",
-        "  4. MLX Latent MLA     (DeepSeek-V2, DeepSeek-V3, Kimi-K2)",
+        f"  4. MLX Latent MLA     [{mlx_ok}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
         "     -> HorizonMLACache + Absorbed-Space B=16 Box-Bound NVMe Direct-I/O L4",
-        "  5. PyTorch / CUDA MLA (DeepSeek-V2, DeepSeek-V3, DeepSeek-V4)",
-        "     -> horizonkv.torch_mla.HorizonTorchMLACache + Persistent NVMe Sessions",
-        "  6. TensorFold Zig     (mlx_tf, qwen4)",
+        f"  5. PyTorch / CUDA MLA [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
+        "     -> horizonkv.torch_mla.TorchHorizonMLACache + Persistent NVMe Sessions",
+        f"  6. vLLM v1 Connector  [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (full_restore KVConnectorBase_V1)",
+        "     -> horizonkv.vllm_connector.HorizonKVConnector",
+        "  7. TensorFold Zig     [CLI] (mlx_tf, qwen4)",
         "     -> `hkv tf` auto-injecting `--horizon-kv <dir>` Direct-I/O L4",
     ]
     return "\n".join(lines)
 
 
 def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--nvme-dir", type=str, default=None, help="Directory for Darwin F_NOCACHE NVMe Direct-I/O L4 store (RAM if omitted).")
+    p.add_argument(
+        "--nvme-dir",
+        type=str,
+        default=None,
+        help="Directory for O(T) NVMe Direct-I/O L4 store (macOS F_NOCACHE / Linux POSIX_FADV_DONTNEED; RAM if omitted).",
+    )
     p.add_argument("--hot-window", type=int, default=512, help="L1_hot GPU sliding window tokens (default: 512).")
     p.add_argument("--l2-slots", type=int, default=256, help="Per-KV-group int8 L2 slots for GQA models (default: 256).")
     p.add_argument("--l4-frac", type=float, default=0.50, help="Fraction of GQA KV groups with L4 cold archive (default: 0.50).")
@@ -429,7 +561,7 @@ def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hkv",
-        description="HorizonKV: Constant-VRAM & Constant-Host-RAM attention for MLX & TensorFold.",
+        description="HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for MLX & TensorFold.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

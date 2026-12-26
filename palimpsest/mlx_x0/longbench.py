@@ -118,15 +118,22 @@ def code_sim_score(prediction: str, ground_truth: str) -> float:
     return SequenceMatcher(None, line.strip(), ground_truth.strip()).ratio()
 
 
+# Official THUDM/LongBench eval.py first-line truncation task set
+FIRST_LINE_TRUNCATE_DATASETS: frozenset[str] = frozenset(
+    {"trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"}
+)
+
+
 def score_longbench_item(dataset: str, prediction: str, answers: list[str]) -> float:
     """Official LongBench max-over-reference score in [0, 1]."""
     if dataset == "passage_retrieval_en":
         fn = retrieval_score
-    elif dataset == "repobench-p":
+    elif dataset in ("repobench-p", "lcc"):
         fn = code_sim_score
     else:
-        # Official LongBench takes first non-empty line for QA tasks if model keeps rambling
-        prediction = prediction.strip().split("\n")[0] if prediction.strip() else ""
+        # Official THUDM/LongBench only truncates to the first line for its exact designated task set
+        if dataset in FIRST_LINE_TRUNCATE_DATASETS:
+            prediction = prediction.lstrip("\n").split("\n")[0]
         fn = qa_f1_score
     return max((fn(prediction, a) for a in answers), default=0.0)
 

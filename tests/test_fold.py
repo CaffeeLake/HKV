@@ -1,6 +1,8 @@
 """Tests for the trained fold module (§8)."""
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 from palimpsest.operators.fold import (
     FoldConfig,

@@ -1,23 +1,26 @@
-"""Phase-9 Groundbreaking Proofs: Closing Every Remaining Scientific & Systems Gap.
+"""Phase-9 Verification Suite: Long-Context KL/PPL, Qwen3-30B 256K Layerwise NVMe, and Single-Group Offload Simulation.
 
 1. --qwen4-kl       : Strict long-context autoregressive KL divergence & perplexity on Qwen4-35B-A3B
-                      at T=32,768 and T=65,536 (512 scored tokens: Stock vs HorizonKV NVMe L4).
-2. --qwen3-256k     : Pure 48/48 full-attention Qwen3-30B-A3B live recall at T=262,144 (256K native!)
-                      using zero-drift Layer-by-Layer Flash Prefill + NVMe Direct-I/O L4 (0 MiB host).
-3. --offload-h2h    : Direct head-to-head on Llama-3.1-8B (T=65,536, N=500 random facts) comparing:
-                      - Full-KV Offload (FlexGen-style: 100% cold KV read per query)
-                      - Low-Rank SVD Pre-RoPE Offload (ShadowKV-style: rank-32 SVD K in host RAM)
-                      - HorizonKV NVMe Direct-I/O B=16 Exact Min-Max Box-Bound L4 (0 MiB host RAM!)
-                      reporting exact Recall, Bytes Read/Query, Host RAM, GPU KV, and Query Latency.
+                      at T=32,768 and T=65,536 (256 scored tokens: Stock vs HorizonKV NVMe L4).
+2. --qwen3-256k     : Pure 48/48 full-attention Qwen3-30B-A3B live recall at T=262,144 (256K native)
+                      using Layer-by-Layer Flash Prefill + NVMe Direct-I/O L4.
+3. --offload-h2h    : Single-group (Layer 15, Group 0) real-tensor offload simulation on Llama-3.1-8B
+                      (T=65,536, linearly extrapolated x256 at equal 256 tokens/head) comparing
+                      FlexGen full offload, ShadowKV low-rank SVD, and HorizonKV DC-Box NVMe L4.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import datetime
+import hashlib
 import json
 import os
+import platform
 import random
+import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -28,25 +31,50 @@ from mlx_lm import load
 
 from palimpsest.compiler.allocate import compile_kv_group_allocation
 from palimpsest.data_mix import wikitext_documents
-from palimpsest.mlx_x0.admission_gate import load_admission_gates
 from palimpsest.mlx_x0.engine import (
     PalimpsestMLXModel,
     X0Config,
     make_default_layer_params,
 )
 from palimpsest.mlx_x0.l4_archive import L4Config
-from palimpsest.mlx_x0.qwen4_hkv import (
-    close_qwen4_cache,
-    make_qwen4_horizonkv_cache,
-    patch_qwen4_with_horizonkv,
-    qwen4_cache_stats,
-    register_qwen4_mlx,
-)
-
-register_qwen4_mlx()
 
 _ADJS = ["silver", "crimson", "emerald", "golden", "frost", "shadow", "crystal", "obsidian", "ivory", "sapphire"]
 _NOUNS = ["falcon", "prism", "voyager", "summit", "canyon", "comet", "nexus", "monolith", "spire", "horizon"]
+
+
+def _collect_provenance() -> dict:
+    def _git(args: list[str]) -> str:
+        try:
+            return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, text=True).strip()
+        except Exception:
+            return ""
+
+    sha = _git(["rev-parse", "HEAD"])
+    dirty = bool(_git(["status", "--porcelain"])) if sha else None
+    try:
+        import mlx_lm
+
+        mlx_lm_ver = getattr(mlx_lm, "__version__", "unknown")
+    except Exception:
+        mlx_lm_ver = "unknown"
+    root = Path(__file__).resolve().parent.parent
+    src_hashes = {}
+    for rel in ("palimpsest/mlx_x0/qwen4_hkv.py", "palimpsest/mlx_x0/l4_archive.py", "scripts/44_eval_groundbreaking_proofs.py"):
+        fp = root / rel
+        if fp.exists():
+            src_hashes[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+    return {
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "git_sha": sha or "unknown",
+        "git_dirty": dirty,
+        "source_sha256": src_hashes,
+        "argv": list(sys.argv),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "mlx": getattr(mx, "__version__", "unknown"),
+        "mlx_lm": mlx_lm_ver,
+        "numpy": np.__version__,
+    }
 
 
 def _kl_and_nll(p_logits: np.ndarray, q_logits: np.ndarray, targets: np.ndarray) -> dict:
@@ -77,6 +105,17 @@ def _kl_and_nll(p_logits: np.ndarray, q_logits: np.ndarray, targets: np.ndarray)
 
 
 def run_qwen4_kl(model_id: str, lengths: list[int], eval_n: int = 256) -> dict:
+    # Lazy-import Qwen4 helpers ONLY when --qwen4-kl is invoked so --offload-h2h and --qwen3-256k
+    # run cleanly on stock mlx-lm (e.g. mlx-lm 0.32.2) without custom Qwen4 model registration!
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        close_qwen4_cache,
+        make_qwen4_horizonkv_cache,
+        patch_qwen4_with_horizonkv,
+        qwen4_cache_stats,
+        register_qwen4_mlx,
+    )
+
+    register_qwen4_mlx()
     print(f"\n=== EXP A: QWEN4-35B-A3B LONG-CONTEXT STRICT AUTOREGRESSIVE KL & PERPLEXITY ===", flush=True)
     model, tok = load(model_id)
     mx.eval(model.parameters())
@@ -443,6 +482,10 @@ def run_offload_h2h(model_id: str = "NousResearch/Meta-Llama-3.1-8B-Instruct") -
     ks_np, vs_np = np.array(ks)[:, 0], np.array(vs)[:, 0]
     k_q_f32 = ki_np.astype(np.float32) * ks_np.astype(np.float32)[:, None]
 
+    # Benchmark real Dual-Channel DC-Box NVMe Direct-I/O query latency, ACTUAL os.pread bytes
+    # (box + candidate + span), & equal-budget (256 tokens/head) quality!
+    k_budget = 256
+    total_groups = L_tot * n_kv  # 256 KV groups across Llama-3.1-8B (equal scaling across all methods!)
     with tempfile.TemporaryDirectory(prefix="hkv_h2h_real_") as td:
         arch = GroupL4Archive(D, disk_path=Path(td) / "g0", box_block_size=16, box_top_blocks=128)
         arch.append_evicted(ki_np, vi_np, ks_np, vs_np, pos_all)
@@ -457,45 +500,70 @@ def run_offload_h2h(model_id: str = "NousResearch/Meta-Llama-3.1-8B-Instruct") -
         ub_mat = q_pos_part @ kmax_f.T + q_neg_part @ kmin_f.T  # (64, 4096)
         exact_q_dot = q_all @ k_q_f32.T  # (64, 65536)
         blk_true_max = exact_q_dot.reshape(q_all.shape[0], arch._n_blocks, 16).max(axis=2)  # (64, 4096)
-        ub_violations = int(np.sum(blk_true_max > ub_mat + 1e-3))
+        ub_violations = int(np.sum(blk_true_max > ub_mat + 1e-5))
         total_pairs = int(ub_mat.size)
 
-        # Benchmark real Dual-Channel DC-Box NVMe Direct-I/O query latency, bytes read, & exact quality!
         rec_hits, mass_list, cos_list, lat_ms_list, cand_cnt_list = [], [], [], [], []
+        pread_box_list, pread_cand_list, pread_span_list, pread_total_list = [], [], [], []
+        union_tok_list: list[int] = []
         for q_idx in range(16):
             qg = q_all[q_idx * g_per_kv : (q_idx + 1) * g_per_kv]  # (4, 128)
             t0 = time.perf_counter()
-            cand_blks = arch._select_candidate_blocks_disk(qg, top_blocks_per_q=128)
             res = arch.query_per_head_topk_union(qg, k_per_q=64, expand_lo=-1, expand_hi=4)
             lat_ms_list.append((time.perf_counter() - t0) * 1000.0)
-            cand_cnt_list.append(int(cand_blks.size))
+            cand_cnt_list.append(int(arch.last_query_stats.get("blocks_visited", 0)))
+            pread_box_list.append(int(arch.last_pread_box_bytes))
+            pread_cand_list.append(int(arch.last_pread_cand_bytes))
+            pread_span_list.append(int(arch.last_pread_span_bytes))
+            pread_total_list.append(int(arch.last_pread_total_bytes))
             sel_pos = res[4].astype(np.int32)
             sel_k = res[0].astype(np.float32) * res[2].astype(np.float32)[:, None]
             sel_v = res[1].astype(np.float32) * res[3].astype(np.float32)[:, None]
+            union_tok_list.append(int(sel_pos.size))
             for hi in range(g_per_kv):
                 qi = q_idx * g_per_kv + hi
-                rec_hits.append(len(set(exact_top32[qi].tolist()) & set(sel_pos.tolist())) / 32.0)
-                mass_list.append(float(exact_probs[qi, sel_pos].sum()))
-                sc_i = (qg[hi] @ sel_k.T) * scale
+                sc_all_hi = (qg[hi] @ sel_k.T) * scale
+                # Enforce exact equal token budget (k_budget = 256 tokens/head, matching ShadowKV!)
+                if sel_pos.size > k_budget:
+                    top_loc = np.argpartition(-sc_all_hi, k_budget - 1)[:k_budget]
+                else:
+                    top_loc = np.arange(sel_pos.size, dtype=np.int32)
+                pos_hi = sel_pos[top_loc]
+                sc_i = sc_all_hi[top_loc]
+                v_hi = sel_v[top_loc]
+                rec_hits.append(len(set(exact_top32[qi].tolist()) & set(pos_hi.tolist())) / 32.0)
+                mass_list.append(float(exact_probs[qi, pos_hi].sum()))
                 p_i = np.exp(sc_i - sc_i.max())
                 p_i /= p_i.sum()
-                o_i = p_i @ sel_v
+                o_i = p_i @ v_hi
                 cos_i = float(np.dot(o_i, exact_out[qi]) / (np.linalg.norm(o_i) * np.linalg.norm(exact_out[qi]) + 1e-9))
                 cos_list.append(cos_i)
 
         mean_cand_blks = float(np.mean(cand_cnt_list))
-        box_read_b = arch._n_blocks * arch._box_bytes
-        blk_read_b = mean_cand_blks * arch._blk_bytes
-        # Scale across 128 active tomography groups (50% of Llama-3.1-8B)
-        hkv_read_bytes = int(round(128 * (box_read_b + blk_read_b)))
-        hkv_host_b = 128 * arch.host_bytes()
-        hkv_nvme_b = 128 * arch.disk_bytes()
+        mean_single_pread_box = float(np.mean(pread_box_list))
+        mean_single_pread_cand = float(np.mean(pread_cand_list))
+        mean_single_pread_span = float(np.mean(pread_span_list))
+        mean_single_pread_total = float(np.mean(pread_total_list))
+        # Equal 256-group linear extrapolation from measured single-group os.pread bytes (matching FlexGen/ShadowKV!)
+        hkv_read_bytes = int(round(total_groups * mean_single_pread_total))
+        hkv_host_b = total_groups * arch.host_bytes()
+        hkv_staging_b = total_groups * arch.staging_host_bytes()
+        hkv_nvme_b = total_groups * arch.disk_bytes()
         pruned_pct = 100.0 * (1.0 - mean_cand_blks / float(arch._n_blocks))
         arch.close()
 
     comp = {
+        "methodology": "single_group_simulation_equal_256_group_extrapolation",
+        "note": (
+            "Single KV-group (Layer 15, Group 0) real-tensor offload simulation; full-model memory and "
+            "per-query I/O figures are equal-group (256-group) linear extrapolations from measured single-group "
+            "bytes, and sparse attention quality is evaluated at an equal 256 tokens/head budget across methods."
+        ),
         "model": model_id,
         "layer": target_layer,
+        "simulated_groups": 1,
+        "extrapolated_total_groups": total_groups,
+        "token_budget_per_head": k_budget,
         "context_len": T,
         "num_real_queries": int(q_all.shape[0]),
         "zero_underestimation_theorem": {
@@ -515,22 +583,31 @@ def run_offload_h2h(model_id: str = "NousResearch/Meta-Llama-3.1-8B-Instruct") -
             "gpu_kv_mib": 56.6,
             "host_ram_mib": round(shadow_host_bytes / (1024**2), 1),
             "bytes_read_per_query_mib": round(shadow_read_bytes / (1024**2), 1),
+            "token_budget_per_head": k_budget,
             **svd_post_m,
         },
         "shadowkv_svd32_pre_rope": {
             "gpu_kv_mib": 56.6,
             "host_ram_mib": round(shadow_host_bytes / (1024**2), 1),
             "bytes_read_per_query_mib": round(shadow_read_bytes / (1024**2), 1),
+            "token_budget_per_head": k_budget,
             **svd_pre_m,
         },
         "horizonkv_nvme_box_bound_l4": {
             "gpu_kv_mib": 56.6,
             "host_ram_mib": round(hkv_host_b / (1024**2), 4),
+            "staging_host_ram_mib": round(hkv_staging_b / (1024**2), 4),
             "nvme_disk_mib": round(hkv_nvme_b / (1024**2), 1),
+            "single_group_pread_box_bytes": int(round(mean_single_pread_box)),
+            "single_group_pread_cand_bytes": int(round(mean_single_pread_cand)),
+            "single_group_pread_span_bytes": int(round(mean_single_pread_span)),
+            "single_group_pread_total_bytes": int(round(mean_single_pread_total)),
             "bytes_read_per_query_mib": round(hkv_read_bytes / (1024**2), 1),
             "io_reduction_vs_full_offload_x": round(flexgen_bytes / max(1, hkv_read_bytes), 1),
             "io_reduction_vs_shadowkv_x": round(shadow_read_bytes / max(1, hkv_read_bytes), 1),
             "nvme_blocks_pruned_pct": round(pruned_pct, 2),
+            "token_budget_per_head": k_budget,
+            "mean_retrieved_union_tokens": round(float(np.mean(union_tok_list)), 1),
             "top32_exact_recall_pct": round(100.0 * float(np.mean(rec_hits)), 2),
             "softmax_mass_captured_pct": round(100.0 * float(np.mean(mass_list)), 2),
             "attn_output_cosine": round(float(np.mean(cos_list)), 5),
@@ -551,6 +628,7 @@ def main():
 
     out_p = Path(args.out)
     payload = json.loads(out_p.read_text()) if out_p.exists() else {}
+    payload["provenance"] = _collect_provenance()
     if args.offload_h2h:
         payload["offload_head_to_head"] = run_offload_h2h()
         out_p.write_text(json.dumps(payload, indent=2))

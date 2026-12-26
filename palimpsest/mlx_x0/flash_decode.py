@@ -17,6 +17,7 @@ Architecture:
 
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 import mlx.core as mx
@@ -31,26 +32,26 @@ _FLASH_DECODE_INT8_SRC = r"""
     uint warp_id = tid >> 5u;
     uint g = h / N_REP;
 
-    int n_sk = meta[0];
-    int n_rg = meta[1];
-    int n_med = meta[2];
     int dedupe_cut = meta[3];
     int sink_min_pos = meta[4];
     int sink_stride = meta[5];
     int ring_stride = meta[6];
     int med_stride = meta[7];
+    int n_sk = clamp(meta[0], 0, sink_stride);
+    int n_rg = clamp(meta[1], 0, ring_stride);
+    int n_med = clamp(meta[2], 0, med_stride);
 
-    float inv_sqrt_d = rsqrt(float(DK));
+    float attn_scale = scale_buf[0];
     uint d_off = lane * VEC;
 
     float qv[VEC];
     float acc[VEC];
     for (uint k = 0u; k < VEC; ++k) {
-        qv[k] = q[h * DK + d_off + k] * inv_sqrt_d;
+        qv[k] = q[h * DK + d_off + k] * attn_scale;
         acc[k] = 0.0f;
     }
 
-    float m_i = -1e30f;
+    float m_i = -INFINITY;
     float l_i = 0.0f;
 
     // 1. Current token (always valid; handled by warp 0)
@@ -87,7 +88,7 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
                 m_i = score;
             } else {
-                float beta = exp(score - m_i);
+                float beta = (l_i > 0.0f) ? exp(score - m_i) : 0.0f;
                 l_i += beta;
                 for (uint k = 0u; k < VEC; ++k) {
                     acc[k] += float(sink_v[off + k]) * beta;
@@ -114,7 +115,7 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
                 m_i = score;
             } else {
-                float beta = exp(score - m_i);
+                float beta = (l_i > 0.0f) ? exp(score - m_i) : 0.0f;
                 l_i += beta;
                 for (uint k = 0u; k < VEC; ++k) {
                     acc[k] += float(ring_v[off + k]) * beta;
@@ -144,7 +145,7 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
                 m_i = score;
             } else {
-                float beta = exp(score - m_i);
+                float beta = (l_i > 0.0f) ? exp(score - m_i) : 0.0f;
                 l_i += beta;
                 float wb = vs * beta;
                 for (uint k = 0u; k < VEC; ++k) {
@@ -176,7 +177,7 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
                 m_i = score;
             } else {
-                float beta = exp(score - m_i);
+                float beta = (l_i > 0.0f) ? exp(score - m_i) : 0.0f;
                 l_i += beta;
                 float wb = vs * beta;
                 for (uint k = 0u; k < VEC; ++k) {
@@ -208,7 +209,7 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
                 m_i = score;
             } else {
-                float beta = exp(score - m_i);
+                float beta = (l_i > 0.0f) ? exp(score - m_i) : 0.0f;
                 l_i += beta;
                 float wb = vs * beta;
                 for (uint k = 0u; k < VEC; ++k) {
@@ -233,7 +234,7 @@ _FLASH_DECODE_INT8_SRC = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (warp_id == 0u) {
-        float m_glob = -1e30f;
+        float m_glob = -INFINITY;
         for (uint w = 0u; w < N_WARPS; ++w) {
             if (smem_l[w] > 0.0f && smem_m[w] > m_glob) {
                 m_glob = smem_m[w];
@@ -246,7 +247,7 @@ _FLASH_DECODE_INT8_SRC = r"""
         for (uint w = 0u; w < N_WARPS; ++w) {
             float lw = smem_l[w];
             if (lw > 0.0f) {
-                float ws = exp(smem_m[w] - m_glob);
+                float ws = (smem_m[w] == m_glob) ? 1.0f : exp(smem_m[w] - m_glob);
                 l_glob += lw * ws;
                 uint w_off = w * DK + d_off;
                 for (uint k = 0u; k < VEC; ++k) {
@@ -263,7 +264,7 @@ _FLASH_DECODE_INT8_SRC = r"""
 """
 
 _FLASH_DECODE_INT8_KERNEL = mx.fast.metal_kernel(
-    name="palimpsest_flash_decode_int8_v2",
+    name="palimpsest_flash_decode_int8_v3",
     input_names=(
         "q",
         "sink_k", "sink_v",
@@ -273,6 +274,7 @@ _FLASH_DECODE_INT8_KERNEL = mx.fast.metal_kernel(
         "l2_k", "l2_v", "l2_ks", "l2_vs", "l2_pos", "l2_off",
         "l4_k", "l4_v", "l4_ks", "l4_vs", "l4_pos", "l4_off",
         "meta",
+        "scale_buf",
     ),
     output_names=("out",),
     source=_FLASH_DECODE_INT8_SRC,
@@ -327,6 +329,7 @@ def flash_decode_int8_metal(
     l4_vs: Optional[mx.array] = None,
     l4_pos: Optional[mx.array] = None,
     l4_off: Optional[mx.array] = None,
+    scale: Optional[float] = None,
 ) -> mx.array:
     """Fused single-dispatch Metal FlashDecoding over bf16 L0/L1_hot + int8 L1_med/L2/L4.
 
@@ -335,8 +338,14 @@ def flash_decode_int8_metal(
     """
     H, DK = q.shape
     G = k_curr.shape[0]
+    assert DK > 0 and DK % 32 == 0 and DK <= 256, f"Unsupported head_dim={DK}"
+    assert G > 0 and H > 0 and H % G == 0, f"Incompatible heads H={H}, G={G}"
     N_REP = H // G
-    assert DK % 32 == 0 and DK <= 256, f"Unsupported head_dim={DK}"
+
+    # Clamp counts against true buffer lengths BEFORE replacing empty buffers with 1-slot dummies
+    n_sk_eff = max(0, min(int(n_sk), int(sink_k.shape[1])))
+    n_rg_eff = max(0, min(int(n_rg), int(ring_k.shape[1])))
+    n_med_eff = max(0, min(int(n_med), int(med_k.shape[1])))
 
     d_bf16, d_med_i8, d_med_s, d_l2_i8, d_l2_s, d_l2_pos, d_off = _get_dummies(G, DK)
     if sink_k.shape[1] == 0:
@@ -359,9 +368,9 @@ def flash_decode_int8_metal(
 
     meta = mx.array(
         [
-            int(n_sk),
-            int(n_rg),
-            int(n_med),
+            n_sk_eff,
+            n_rg_eff,
+            n_med_eff,
             int(dedupe_cut),
             int(sink_min_pos),
             int(sink_k.shape[1]),
@@ -370,6 +379,9 @@ def flash_decode_int8_metal(
         ],
         dtype=mx.int32,
     )
+
+    scale_val = (1.0 / math.sqrt(float(DK))) if scale is None else float(scale)
+    scale_buf = mx.array([scale_val], dtype=mx.float32)
 
     (out,) = _FLASH_DECODE_INT8_KERNEL(
         inputs=(
@@ -381,6 +393,7 @@ def flash_decode_int8_metal(
             l2_k, l2_v, l2_ks, l2_vs, l2_pos, l2_off,
             l4_k, l4_v, l4_ks, l4_vs, l4_pos, l4_off,
             meta,
+            scale_buf,
         ),
         template=(("DK", DK), ("N_REP", N_REP)),
         grid=(256, H, 1),

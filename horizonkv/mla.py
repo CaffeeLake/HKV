@@ -2,15 +2,20 @@
 
 Supports DeepSeek-V2, DeepSeek-V3, Kimi-K2, and any MLA model storing a single
 compressed latent stream `(c_KV, k_pe)` per layer:
-  - Strictly O(1) GPU VRAM: L0 attention sinks (`sink=16`) + L1_hot chronological
-    window (`hot_window=512`) in `bf16` (or configured dtype).
-  - Strictly O(1) Host RAM (< 8 KiB, typically 0 B): spills cold `(c_KV, k_pe)` tokens
-    into Darwin `F_NOCACHE` NVMe Direct-I/O packed `B=16` token blocks (`int8` `c_KV` +
+  - Strictly O(1) GPU VRAM: L0 attention sinks (`sink=16`, inspired by StreamingLLM,
+    Xiao et al., ICLR 2024) + L1_hot chronological window (`hot_window=512`) in
+    `bf16` (or configured dtype).
+  - Strictly O(1) Host RAM (< 8 KiB, typically 0 B) paired with O(T) NVMe storage:
+    spills cold `(c_KV, k_pe)` tokens into Darwin `F_NOCACHE` / Linux
+    `POSIX_FADV_DONTNEED` NVMe Direct-I/O packed `B=16` token blocks (`int8` `c_KV` +
     `int8` `k_pe` + `fp16` scales + `i32` pos) paired with a compact exact
-    `[floor(min), ceil(max)]` bounding-box index over `[c_KV, k_pe]`.
+    `[floor(min), ceil(max)]` bounding-box index over `[c_KV, k_pe]` (building on
+    min-max page bounding-box retrieval from Quest, Tang et al., ICML 2024, and
+    ArkVale, Chen et al., NeurIPS 2024).
   - Exact absorbed-space attention (`q_nope_abs @ c_KV^T + q_pe @ k_pe^T`):
-      1. Stage 1: Exact upper-bound box-bound pruning over `[c_KV, k_pe]` (zero
-         underestimation, zero RoPE phase loss).
+      1. Stage 1: Exact FP32 upper-bound box-bound pruning over `[c_KV, k_pe]` with
+         Higham Cauchy-Schwarz float32 rounding margin (zero underestimation, zero
+         RoPE phase loss).
       2. Coalesced (and QD=16 parallel) `os.pread` of selected `B=16` NVMe blocks.
       3. Stage 2: Exact `int8` top-K union in absorbed query space + `[-1..+4]`
          contiguous span expansion across block boundaries.
@@ -21,9 +26,13 @@ from __future__ import annotations
 import concurrent.futures
 import copy
 import fcntl
+import hashlib
+import json
 import math
 import os
 import resource
+import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -33,14 +42,151 @@ import mlx.nn as nn
 import numpy as np
 
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_IS_DARWIN = sys.platform == "darwin"
+_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 _NOFILE_BUMPED = False
 _NVME_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
+_NVME_POOL_LOCK = threading.Lock()
+_LINUX_SYNC_INTERVAL_BYTES = 16 * 1024 * 1024
+_FP16_MIN_POS = np.nextafter(np.float16(0.0), np.float16(1.0))  # 2^-24, exact normal float32
+_FP16_MIN_POS_F = float(_FP16_MIN_POS)
+_FP16_MAX_F = float(np.finfo(np.float16).max)
+
+_DTYPE_TO_NAME: dict[mx.Dtype, str] = {
+    mx.bfloat16: "bfloat16",
+    mx.float16: "float16",
+    mx.float32: "float32",
+}
+_NAME_TO_DTYPE: dict[str, mx.Dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
+
+
+def _dtype_to_str(dt: mx.Dtype) -> str:
+    if dt in _DTYPE_TO_NAME:
+        return _DTYPE_TO_NAME[dt]
+    return str(dt).replace("mlx.core.", "")
+
+
+def _str_to_dtype(name: str) -> mx.Dtype:
+    if name in _NAME_TO_DTYPE:
+        return _NAME_TO_DTYPE[name]
+    dt = getattr(mx, name, None)
+    if dt is not None:
+        return dt
+    raise ValueError(f"Unsupported MLX dtype name: {name!r}")
+
+
+def _mx_to_lossless_np(arr: mx.array) -> tuple[np.ndarray, str]:
+    """Serialize MLX array losslessly to numpy (storing bfloat16 as exact raw uint16 bits)."""
+    mx.eval(arr)
+    if arr.dtype == mx.bfloat16:
+        return np.array(arr.view(mx.uint16), dtype=np.uint16), "bfloat16_u16"
+    if arr.dtype == mx.float16:
+        return np.array(arr, dtype=np.float16), "float16"
+    if arr.dtype == mx.float32:
+        return np.array(arr, dtype=np.float32), "float32"
+    return np.array(arr.astype(mx.float32), dtype=np.float32), "float32"
+
+
+def _lossless_np_to_mx(arr: np.ndarray, target_dtype: mx.Dtype, encoding: Optional[str] = None) -> mx.array:
+    """Restore an MLX array from lossless numpy representation (supporting legacy float16 files too)."""
+    if encoding == "bfloat16_u16" or (arr.dtype == np.uint16 and target_dtype == mx.bfloat16):
+        return mx.array(arr, dtype=mx.uint16).view(mx.bfloat16)
+    return mx.array(arr, dtype=target_dtype)
+
+
+def _fsync_fd(fd: int) -> None:
+    if fd < 0:
+        return
+    try:
+        if hasattr(os, "fdatasync"):
+            os.fdatasync(fd)
+        else:
+            os.fsync(fd)
+    except Exception:
+        pass
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _copy_file_prefix_fsync(src: Path, dst: Path, n_bytes: int) -> None:
+    """Atomically copy exact `n_bytes` prefix from `src` to `dst` in bounded 4 MiB chunks
+    with F_NOCACHE (macOS) / aligned fdatasync + POSIX_FADV_DONTNEED (Linux)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.exists() and dst.exists() and src.resolve() == dst.resolve():
+        fd = os.open(str(dst), os.O_RDONLY)
+        try:
+            _fsync_fd(fd)
+            _drop_page_cache(fd, 0, 0)
+        finally:
+            os.close(fd)
+        return
+    chunk_sz = 4 * 1024 * 1024
+    rem = max(0, int(n_bytes))
+    tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    out_fd = os.open(str(tmp_dst), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    try:
+        _enable_nocache(out_fd)
+        out_off = 0
+        since_sync = 0
+        if rem > 0 and src.exists():
+            in_fd = os.open(str(src), os.O_RDONLY)
+            try:
+                _enable_nocache(in_fd)
+                in_off = 0
+                while rem > 0:
+                    take = min(chunk_sz, rem)
+                    buf = _pread_all(in_fd, take, in_off)
+                    if not buf:
+                        break
+                    _pwrite_all(out_fd, buf, out_off)
+                    n_got = len(buf)
+                    in_off += n_got
+                    out_off += n_got
+                    rem -= n_got
+                    since_sync += n_got
+                    if (not _IS_DARWIN) and since_sync >= _LINUX_SYNC_INTERVAL_BYTES:
+                        _fsync_fd(out_fd)
+                        _drop_page_cache(out_fd, 0, 0)
+                        since_sync = 0
+            finally:
+                _drop_page_cache(in_fd, 0, 0)
+                os.close(in_fd)
+        _fsync_fd(out_fd)
+        _drop_page_cache(out_fd, 0, 0)
+        os.close(out_fd)
+        out_fd = -1
+        os.replace(tmp_dst, dst)
+        _fsync_dir(dst.parent)
+    except Exception:
+        if out_fd >= 0:
+            try:
+                os.close(out_fd)
+            except Exception:
+                pass
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _get_nvme_pool() -> concurrent.futures.ThreadPoolExecutor:
     global _NVME_POOL
     if _NVME_POOL is None:
-        _NVME_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16)
+        with _NVME_POOL_LOCK:
+            if _NVME_POOL is None:
+                _NVME_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=16, thread_name_prefix="hkv-mlx-nvme"
+                )
     return _NVME_POOL
 
 
@@ -59,10 +205,19 @@ def _ensure_nofile(min_limit: int = 4096) -> None:
 
 
 def _enable_nocache(fd: int) -> None:
-    try:
-        fcntl.fcntl(fd, _F_NOCACHE, 1)
-    except Exception:
-        pass
+    if _IS_DARWIN:
+        try:
+            fcntl.fcntl(fd, _F_NOCACHE, 1)
+        except Exception:
+            pass
+
+
+def _drop_page_cache(fd: int, offset: int = 0, length: int = 0) -> None:
+    if (not _IS_DARWIN) and _HAS_FADVISE and fd >= 0:
+        try:
+            os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except Exception:
+            pass
 
 
 def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
@@ -74,6 +229,7 @@ def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
         if n <= 0:
             raise OSError(f"Short pwrite at offset {offset + written}")
         written += n
+    _drop_page_cache(fd, offset, total)
 
 
 def _pread_all(fd: int, size: int, offset: int) -> bytes:
@@ -87,26 +243,64 @@ def _pread_all(fd: int, size: int, offset: int) -> bytes:
             raise EOFError(f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})")
         chunks.append(chunk)
         got += len(chunk)
+    _drop_page_cache(fd, offset, size)
     return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def _quant_int8_rows(x: mx.array) -> tuple[np.ndarray, np.ndarray]:
     """Per-token symmetric int8 quantization on GPU: (M, D) -> (int8 (M, D), fp16 (M,))."""
     xf = x.astype(mx.float32)
-    amax = mx.maximum(mx.max(mx.abs(xf), axis=-1, keepdims=True), 1e-6)
-    scale = (amax / 127.0).astype(mx.float16)
+    amax = mx.max(mx.abs(xf), axis=-1, keepdims=True)
+    scale = mx.clip(amax / 127.0, _FP16_MIN_POS_F, _FP16_MAX_F).astype(mx.float16)
     q = mx.clip(mx.round(xf / scale.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
     mx.eval(q, scale)
     return np.array(q, dtype=np.int8), np.array(scale, dtype=np.float16).reshape(-1)
 
 
 def _fp16_scale_ceil(amax: np.ndarray) -> np.ndarray:
-    """Compute float16 scale s >= amax / 127.0 so 127 * float32(s) >= amax (exact upper bound)."""
-    raw = (np.maximum(amax, 1e-6) / 127.0).astype(np.float16)
-    under = (raw.astype(np.float32) * 127.0) < amax
-    if np.any(under):
+    """Compute positive float16 scale s so `127 * float32(s) >= amax` and `127 * float64(s) >= amax`."""
+    amax_f64 = np.maximum(np.asarray(amax, dtype=np.float64), 0.0)
+    amax_f32 = np.maximum(np.asarray(amax, dtype=np.float32), np.float32(0.0))
+    raw = np.maximum((amax_f64 / 127.0).astype(np.float16), _FP16_MIN_POS)
+    for _ in range(4):
+        under = (
+            ((raw.astype(np.float64) * 127.0) < amax_f64)
+            | ((raw.astype(np.float32) * np.float32(127.0)) < amax_f32)
+        ) & np.isfinite(raw)
+        if not np.any(under):
+            break
         raw = np.where(under, np.nextafter(raw, np.float16(np.inf)), raw)
     return raw
+
+
+def _compute_sound_box_bounds(
+    x_i8: np.ndarray,   # (nb, B, D) int8
+    s_f16: np.ndarray,  # (nb, B) float16
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute outward-rounded exact `[bmin, bmax, bscale]` guaranteeing `bmin*s <= xmin` & `bmax*s >= xmax`."""
+    x = x_i8.astype(np.float32) * s_f16.astype(np.float32)[:, :, None]
+    xmin = x.min(axis=1)
+    xmax = x.max(axis=1)
+    amax = np.maximum(np.abs(xmin), np.abs(xmax)).max(axis=1)
+    bscale = _fp16_scale_ceil(amax)
+
+    s64 = bscale.astype(np.float64)[:, None]
+    bmin = np.clip(np.floor(xmin.astype(np.float64) / s64), -127.0, 127.0).astype(np.int8)
+    bmax = np.clip(np.ceil(xmax.astype(np.float64) / s64), -127.0, 127.0).astype(np.int8)
+
+    # Explicit IEEE-754 float32 outward-rounding guard
+    s32 = bscale.astype(np.float32)[:, None]
+    for _ in range(2):
+        low_err = (bmin.astype(np.float32) * s32) > xmin
+        high_err = (bmax.astype(np.float32) * s32) < xmax
+        if not (np.any(low_err) or np.any(high_err)):
+            break
+        if np.any(low_err):
+            bmin = np.where(low_err, np.maximum(bmin.astype(np.int16) - 1, -127).astype(np.int8), bmin)
+        if np.any(high_err):
+            bmax = np.where(high_err, np.minimum(bmax.astype(np.int16) + 1, 127).astype(np.int8), bmax)
+
+    return bmin, bmax, bscale
 
 
 def mla_absorbed_attention(
@@ -239,6 +433,12 @@ class HorizonMLACache:
         self._dec_pe: Optional[mx.array] = None
         self._dec_age: int = 0
 
+        # Exact os.pread byte telemetry
+        self.last_pread_box_bytes: int = 0
+        self.last_pread_cand_bytes: int = 0
+        self.last_pread_span_bytes: int = 0
+        self.last_pread_total_bytes: int = 0
+
         # Cold L4 packed block + exact min-max bounding box dtypes
         B, dc, dpe = self.box_block_size, self.d_c, self.d_pe
         self._tok_bytes: int = dc + dpe + 8  # int8 c + int8 pe + fp16 cs + fp16 ps + i32 pos
@@ -368,16 +568,26 @@ class HorizonMLACache:
         clone.hot_c = mx.contiguous(self.hot_c)
         clone.hot_pe = mx.contiguous(self.hot_pe)
         clone.hot_pos = mx.contiguous(self.hot_pos)
+        clone._dec_c = mx.contiguous(self._dec_c) if self._dec_c is not None else None
+        clone._dec_pe = mx.contiguous(self._dec_pe) if self._dec_pe is not None else None
+        clone._dec_age = int(self._dec_age)
         clone._n_cold = self._n_cold
         clone._n_blocks = self._n_blocks
         clone._tail_n = self._tail_n
 
         if self.is_disk:
             if self._n_blocks > 0:
-                raw_blk = _pread_all(self._blk_fd, self._n_blocks * self._blk_bytes, 0)
-                raw_box = _pread_all(self._box_fd, self._n_blocks * self._box_bytes, 0)
-                _pwrite_all(clone._blk_fd, raw_blk, 0)
-                _pwrite_all(clone._box_fd, raw_box, 0)
+                chunk_sz = 4 * 1024 * 1024
+                for src_fd, dst_fd, total_bytes in (
+                    (self._blk_fd, clone._blk_fd, self._n_blocks * self._blk_bytes),
+                    (self._box_fd, clone._box_fd, self._n_blocks * self._box_bytes),
+                ):
+                    off = 0
+                    while off < total_bytes:
+                        take = min(chunk_sz, total_bytes - off)
+                        buf = _pread_all(src_fd, take, off)
+                        _pwrite_all(dst_fd, buf, off)
+                        off += len(buf)
             if self._tail_n > 0:
                 tn = self._tail_n
                 clone._tail_c[:tn] = self._tail_c[:tn]
@@ -402,9 +612,17 @@ class HorizonMLACache:
         N: int,
         return_array: bool = False,
         window_size: Optional[int] = None,
-    ) -> Optional[str]:
+    ) -> Optional[str | mx.array]:
+        if window_size is not None:
+            rinds = mx.arange(self.offset + N, dtype=mx.int32)
+            linds = mx.arange(self.offset, self.offset + N, dtype=mx.int32)[:, None]
+            return (linds >= rinds[None, :]) & (linds < rinds[None, :] + int(window_size))
         if N == 1:
             return None
+        if return_array:
+            rinds = mx.arange(self.offset + N, dtype=mx.int32)
+            linds = mx.arange(self.offset, self.offset + N, dtype=mx.int32)[:, None]
+            return linds >= rinds[None, :]
         return "causal"
 
     @property
@@ -447,16 +665,28 @@ class HorizonMLACache:
     def n_cold_tokens(self) -> int:
         return int(self._n_cold)
 
-    def gpu_kv_bytes(self) -> int:
+    def hot_kv_bytes(self) -> int:
         """Exact permanent GPU VRAM bytes held by L0 sinks + L1_hot window."""
-        tot = (
+        return int(
             int(self.sink_c.nbytes)
             + int(self.sink_pe.nbytes)
             + int(self.hot_c.nbytes)
             + int(self.hot_pe.nbytes)
             + int(self.hot_pos.nbytes)
         )
+
+    def working_set_bytes(self) -> int:
+        """Exact GPU VRAM bytes currently held by the paged-in L4 decode working set (`_dec_c`, `_dec_pe`)."""
+        tot = 0
+        if self._dec_c is not None:
+            tot += int(self._dec_c.nbytes)
+        if self._dec_pe is not None:
+            tot += int(self._dec_pe.nbytes)
         return tot
+
+    def gpu_kv_bytes(self) -> int:
+        """Exact total live GPU VRAM bytes held by L0 sinks + L1_hot window + active decode working set."""
+        return self.hot_kv_bytes() + self.working_set_bytes()
 
     def host_bytes(self) -> int:
         """Exact permanent host RAM bytes held by L4 (< 8 KiB / 0 B in NVMe Direct-I/O mode)."""
@@ -513,25 +743,9 @@ class HorizonMLACache:
         blks["ps"] = ps_b
         blks["pos"] = pos_b
 
-        # Exact [floor(min), ceil(max)] bounding boxes over c_KV and k_pe
-        xc = c_b.astype(np.float32) * cs_b.astype(np.float32)[:, :, None]     # (nb, B, d_c)
-        xpe = pe_b.astype(np.float32) * ps_b.astype(np.float32)[:, :, None]   # (nb, B, d_pe)
-
-        c_min_f = xc.min(axis=1)
-        c_max_f = xc.max(axis=1)
-        c_amax = np.maximum(np.abs(c_min_f), np.abs(c_max_f)).max(axis=1)
-        c_scale = _fp16_scale_ceil(c_amax)
-        c_inv = 1.0 / np.maximum(c_scale.astype(np.float32)[:, None], 1e-8)
-        c_min_q = np.clip(np.floor(c_min_f * c_inv), -127.0, 127.0).astype(np.int8)
-        c_max_q = np.clip(np.ceil(c_max_f * c_inv), -127.0, 127.0).astype(np.int8)
-
-        pe_min_f = xpe.min(axis=1)
-        pe_max_f = xpe.max(axis=1)
-        pe_amax = np.maximum(np.abs(pe_min_f), np.abs(pe_max_f)).max(axis=1)
-        pe_scale = _fp16_scale_ceil(pe_amax)
-        pe_inv = 1.0 / np.maximum(pe_scale.astype(np.float32)[:, None], 1e-8)
-        pe_min_q = np.clip(np.floor(pe_min_f * pe_inv), -127.0, 127.0).astype(np.int8)
-        pe_max_q = np.clip(np.ceil(pe_max_f * pe_inv), -127.0, 127.0).astype(np.int8)
+        # Exact sound outward-rounded [floor(min), ceil(max)] bounding boxes over c_KV and k_pe
+        c_min_q, c_max_q, c_scale = _compute_sound_box_bounds(c_b, cs_b)
+        pe_min_q, pe_max_q, pe_scale = _compute_sound_box_bounds(pe_b, ps_b)
 
         boxes = np.empty((nb,), dtype=self._box_dtype)
         boxes["c_min"] = c_min_q
@@ -545,11 +759,11 @@ class HorizonMLACache:
         _pwrite_all(self._box_fd, boxes.tobytes(), self._n_blocks * self._box_bytes)
         self._n_blocks += nb
 
-    def _read_blocks_disk(self, blk_ids: np.ndarray) -> np.ndarray:
-        """Coalesced (and QD=16 parallel for scattered runs) NVMe pread for sorted unique block IDs."""
+    def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
+        """Coalesced (and QD=16 parallel for scattered runs) NVMe pread returning `(blocks, bytes_read)`."""
         nb = int(blk_ids.shape[0])
         if nb == 0:
-            return np.empty((0,), dtype=self._blk_dtype)
+            return np.empty((0,), dtype=self._blk_dtype), 0
         runs: list[tuple[int, int, int, int]] = []
         s0 = 0
         for i in range(1, nb):
@@ -562,11 +776,13 @@ class HorizonMLACache:
         fd = self._blk_fd
         if len(runs) <= 4:
             out = np.empty((nb,), dtype=self._blk_dtype)
+            read_bytes = 0
             for os0, os1, bl, bh in runs:
                 cnt = bh - bl
                 raw = _pread_all(fd, cnt * bsz, bl * bsz)
+                read_bytes += len(raw)
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
-            return out
+            return out, read_bytes
 
         pool = _get_nvme_pool()
         n_w = min(16, len(runs))
@@ -576,8 +792,15 @@ class HorizonMLACache:
             return b"".join(_pread_all(fd, (bh - bl) * bsz, bl * bsz) for _, _, bl, bh in sub_runs)
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
+        # Wait for ALL workers before propagating any exception so fd is never closed mid-pread
+        concurrent.futures.wait(futs)
         raw_all = b"".join(f.result() for f in futs)
-        return np.frombuffer(raw_all, dtype=self._blk_dtype, count=nb).copy()
+        return np.frombuffer(raw_all, dtype=self._blk_dtype, count=nb).copy(), len(raw_all)
+
+    def _read_blocks_disk(self, blk_ids: np.ndarray) -> np.ndarray:
+        """Coalesced (and QD=16 parallel for scattered runs) NVMe pread for sorted unique block IDs."""
+        out, _ = self._read_blocks_disk_counted(blk_ids)
+        return out
 
     def _append_cold(
         self,
@@ -642,18 +865,19 @@ class HorizonMLACache:
         self._tail_n = rem
         self._n_cold = self._n_blocks * B + self._tail_n
 
-    def _gather_cold_indices(
+    def _gather_cold_indices_counted(
         self,
         sel_idx: np.ndarray,  # sorted unique indices in [0, _n_cold)
         cached_blks: Optional[dict[int, np.ndarray]] = None,
-    ) -> tuple[mx.array, mx.array]:
-        """Gather & dequantize cold `(c_KV, k_pe)` tokens into GPU `self.dtype`."""
+    ) -> tuple[tuple[mx.array, mx.array], int]:
+        """Gather & dequantize cold `(c_KV, k_pe)` tokens into GPU `self.dtype`, returning `(tensors, miss_bytes)`."""
         m = int(sel_idx.size)
         if m == 0:
             return (
                 mx.zeros((0, self.d_c), dtype=self.dtype),
                 mx.zeros((0, self.d_pe), dtype=self.dtype),
-            )
+            ), 0
+        miss_bytes = 0
         if not self.is_disk:
             c_i8 = self._ram_c[sel_idx]
             pe_i8 = self._ram_pe[sel_idx]
@@ -672,7 +896,7 @@ class HorizonMLACache:
                 cache = {} if cached_blks is None else cached_blks
                 miss = np.array([b for b in need_blks if int(b) not in cache], dtype=np.int32)
                 if miss.size > 0:
-                    fetched = self._read_blocks_disk(miss)
+                    fetched, miss_bytes = self._read_blocks_disk_counted(miss)
                     for i, b in enumerate(miss.tolist()):
                         cache[b] = fetched[i]
                 blk_ids = disk_idx // B
@@ -714,7 +938,129 @@ class HorizonMLACache:
 
         c_mx = (mx.array(c_i8).astype(mx.float32) * mx.array(cs).astype(mx.float32)[:, None]).astype(self.dtype)
         pe_mx = (mx.array(pe_i8).astype(mx.float32) * mx.array(ps).astype(mx.float32)[:, None]).astype(self.dtype)
-        return c_mx, pe_mx
+        return (c_mx, pe_mx), miss_bytes
+
+    def _gather_cold_indices(
+        self,
+        sel_idx: np.ndarray,
+        cached_blks: Optional[dict[int, np.ndarray]] = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Gather & dequantize cold `(c_KV, k_pe)` tokens into GPU `self.dtype`."""
+        res, _ = self._gather_cold_indices_counted(sel_idx, cached_blks=cached_blks)
+        return res
+
+    def _select_candidate_blocks_per_row_disk(
+        self,
+        qc_np: np.ndarray,   # (N_Q, d_c) float32
+        qpe_np: np.ndarray,  # (N_Q, d_pe) float32
+        top_blocks_per_q: int,
+        chunk_blocks: int = 16384,
+        q_batch: int = 256,
+    ) -> tuple[np.ndarray, Optional[np.ndarray], int]:
+        """Stage 1 in exact FP32: returns `(union_blocks, per_row_blocks_or_None, box_bytes_read)`."""
+        nb = self._n_blocks
+        nq = int(qc_np.shape[0])
+        if nb == 0:
+            return np.empty((0,), dtype=np.int32), np.empty((nq, 0), dtype=np.int32), 0
+        if top_blocks_per_q <= 0 or nb <= top_blocks_per_q:
+            return np.arange(nb, dtype=np.int32), None, 0
+
+        half = mx.array(0.5, dtype=mx.float32)
+        c_dc = mx.array(float((self.d_c + 4) * (2.0 ** -22)), dtype=mx.float32)
+        c_dpe = mx.array(float((self.d_pe + 4) * (2.0 ** -22)), dtype=mx.float32)
+        k_ub = max(1, top_blocks_per_q // 2)
+        k_mid = max(1, top_blocks_per_q - k_ub)
+        top_ub_v: list[np.ndarray] = []
+        top_ub_i: list[np.ndarray] = []
+        top_md_v: list[np.ndarray] = []
+        top_md_i: list[np.ndarray] = []
+        xsz = self._box_bytes
+        box_bytes_read = 0
+
+        for b0 in range(0, nb, chunk_blocks):
+            b1 = min(b0 + chunk_blocks, nb)
+            cnt = b1 - b0
+            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
+            box_bytes_read += len(raw)
+            boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
+
+            c_min = mx.array(boxes["c_min"]).astype(mx.float32)
+            c_max = mx.array(boxes["c_max"]).astype(mx.float32)
+            pe_min = mx.array(boxes["pe_min"]).astype(mx.float32)
+            pe_max = mx.array(boxes["pe_max"]).astype(mx.float32)
+            cs = mx.array(boxes["c_scale"]).astype(mx.float32)
+            ps = mx.array(boxes["pe_scale"]).astype(mx.float32)
+            c_mid = (c_min + c_max) * half
+            pe_mid = (pe_min + pe_max) * half
+            c_abs_b = mx.maximum(mx.abs(c_min), mx.abs(c_max))
+            pe_abs_b = mx.maximum(mx.abs(pe_min), mx.abs(pe_max))
+            c_abs_norm = mx.sqrt(mx.sum(c_abs_b * c_abs_b, axis=-1)) * cs
+            pe_abs_norm = mx.sqrt(mx.sum(pe_abs_b * pe_abs_b, axis=-1)) * ps
+
+            ku_c = min(k_ub, cnt)
+            km_c = min(k_mid, cnt)
+            chunk_ub_v, chunk_ub_i, chunk_md_v, chunk_md_i = [], [], [], []
+            for q0 in range(0, nq, q_batch):
+                q1 = min(q0 + q_batch, nq)
+                qc_mx = mx.array(qc_np[q0:q1], dtype=mx.float32)
+                qpe_mx = mx.array(qpe_np[q0:q1], dtype=mx.float32)
+                qc_pos, qc_neg = mx.maximum(qc_mx, 0.0), mx.minimum(qc_mx, 0.0)
+                qpe_pos, qpe_neg = mx.maximum(qpe_mx, 0.0), mx.minimum(qpe_mx, 0.0)
+                qc_norm = mx.sqrt(mx.sum(qc_mx * qc_mx, axis=-1))
+                qpe_norm = mx.sqrt(mx.sum(qpe_mx * qpe_mx, axis=-1))
+
+                # Channel A: Exact FP32 zero-underestimation upper bound + Higham rounding margin
+                ub_c = (mx.matmul(qc_pos, c_max.T) + mx.matmul(qc_neg, c_min.T)) * cs[None, :]
+                ub_pe = (mx.matmul(qpe_pos, pe_max.T) + mx.matmul(qpe_neg, pe_min.T)) * ps[None, :]
+                ub_margin = (
+                    c_dc * (qc_norm[:, None] * c_abs_norm[None, :])
+                    + c_dpe * (qpe_norm[:, None] * pe_abs_norm[None, :])
+                )
+                ub = ub_c + ub_pe + ub_margin
+
+                # Channel B: Box midpoint semantic centroid (zero extra NVMe bytes!)
+                mid = (
+                    mx.matmul(qc_mx, c_mid.T) * cs[None, :]
+                    + mx.matmul(qpe_mx, pe_mid.T) * ps[None, :]
+                )
+
+                if ku_c >= cnt:
+                    iu = mx.broadcast_to(mx.arange(cnt, dtype=mx.int32)[None, :], ub.shape)
+                    vu = ub
+                else:
+                    iu = mx.argpartition(-ub, ku_c - 1, axis=1)[:, :ku_c]
+                    vu = mx.take_along_axis(ub, iu, axis=1)
+                if km_c >= cnt:
+                    im = mx.broadcast_to(mx.arange(cnt, dtype=mx.int32)[None, :], mid.shape)
+                    vm = mid
+                else:
+                    im = mx.argpartition(-mid, km_c - 1, axis=1)[:, :km_c]
+                    vm = mx.take_along_axis(mid, im, axis=1)
+                mx.eval(iu, vu, im, vm)
+                chunk_ub_v.append(np.array(vu))
+                chunk_ub_i.append(np.array(iu, dtype=np.int32) + b0)
+                chunk_md_v.append(np.array(vm))
+                chunk_md_i.append(np.array(im, dtype=np.int32) + b0)
+
+            top_ub_v.append(chunk_ub_v[0] if len(chunk_ub_v) == 1 else np.concatenate(chunk_ub_v, axis=0))
+            top_ub_i.append(chunk_ub_i[0] if len(chunk_ub_i) == 1 else np.concatenate(chunk_ub_i, axis=0))
+            top_md_v.append(chunk_md_v[0] if len(chunk_md_v) == 1 else np.concatenate(chunk_md_v, axis=0))
+            top_md_i.append(chunk_md_i[0] if len(chunk_md_i) == 1 else np.concatenate(chunk_md_i, axis=0))
+
+        def _merge_2d(vs: list[np.ndarray], is_: list[np.ndarray], kf: int) -> np.ndarray:
+            if len(vs) == 1:
+                return is_[0]
+            av = np.concatenate(vs, axis=1)
+            ai = np.concatenate(is_, axis=1)
+            k_take = min(kf, av.shape[1])
+            part = np.argpartition(-av, k_take - 1, axis=1)[:, :k_take]
+            return np.take_along_axis(ai, part, axis=1)
+
+        cand_u = _merge_2d(top_ub_v, top_ub_i, k_ub)
+        cand_m = _merge_2d(top_md_v, top_md_i, k_mid)
+        per_row = np.concatenate([cand_u, cand_m], axis=1).astype(np.int32)
+        union_blks = np.unique(per_row).astype(np.int32)
+        return union_blks, per_row, box_bytes_read
 
     def _select_candidate_blocks_disk(
         self,
@@ -723,85 +1069,294 @@ class HorizonMLACache:
         top_blocks_per_q: int,
         chunk_blocks: int = 16384,
     ) -> np.ndarray:
-        """Stage 1: Dual-Channel Exact Box-Bound U Midpoint-Centroid pruning over NVMe `.mla.box`."""
-        nb = self._n_blocks
-        if nb == 0:
+        """Stage 1: Exact FP32 Dual-Channel Box-Bound U Midpoint-Centroid pruning over NVMe `.mla.box`."""
+        union_blks, _, box_bytes = self._select_candidate_blocks_per_row_disk(
+            qc_np, qpe_np, top_blocks_per_q=top_blocks_per_q, chunk_blocks=chunk_blocks
+        )
+        self.last_pread_box_bytes = box_bytes
+        return union_blks
+
+    def _select_seeds_and_expand(
+        self,
+        all_v: np.ndarray,  # (H, k) float32
+        all_i: np.ndarray,  # (H, k) int32
+        n: int,
+        ttok: int,
+        elo: int,
+        ehi: int,
+    ) -> np.ndarray:
+        """Rank unique seed hits for a single query position and expand by [elo..ehi] within max_l4_tokens."""
+        flat_i = all_i.reshape(-1)
+        flat_v = all_v.reshape(-1)
+        if flat_i.size == 0:
             return np.empty((0,), dtype=np.int32)
-        if top_blocks_per_q <= 0 or nb <= top_blocks_per_q:
-            return np.arange(nb, dtype=np.int32)
+        order = np.argsort(-flat_v)
+        flat_i = flat_i[order]
+        span_w = max(1, (ehi - elo + 1)) if (elo < 0 or ehi > 0) else 1
+        max_seeds = max(1, self.max_l4_tokens // span_w)
+        if ttok > 0:
+            max_seeds = min(ttok, max_seeds)
+        _, first_pos = np.unique(flat_i, return_index=True)
+        seeds = flat_i[np.sort(first_pos)][:max_seeds]
 
-        qc_mx = mx.array(qc_np, dtype=mx.bfloat16)
-        qpe_mx = mx.array(qpe_np, dtype=mx.bfloat16)
-        qc_pos, qc_neg = mx.maximum(qc_mx, 0.0), mx.minimum(qc_mx, 0.0)
-        qpe_pos, qpe_neg = mx.maximum(qpe_mx, 0.0), mx.minimum(qpe_mx, 0.0)
-        half = mx.array(0.5, dtype=mx.bfloat16)
+        if elo < 0 or ehi > 0:
+            offsets = np.arange(elo, ehi + 1, dtype=np.int32)[None, :]
+            sel = np.unique(np.clip(seeds[:, None] + offsets, 0, n - 1).reshape(-1)).astype(np.int32)
+        else:
+            sel = np.sort(seeds).astype(np.int32)
 
-        k_ub = max(1, top_blocks_per_q // 2)
-        k_mid = max(1, top_blocks_per_q - k_ub)
-        top_ub_v: list[np.ndarray] = []
-        top_ub_i: list[np.ndarray] = []
-        top_md_v: list[np.ndarray] = []
-        top_md_i: list[np.ndarray] = []
-        xsz = self._box_bytes
+        if sel.size > self.max_l4_tokens:
+            keep_seeds = seeds[: max(1, self.max_l4_tokens // span_w)]
+            if elo < 0 or ehi > 0:
+                offsets = np.arange(elo, ehi + 1, dtype=np.int32)[None, :]
+                sel = np.unique(np.clip(keep_seeds[:, None] + offsets, 0, n - 1).reshape(-1)).astype(np.int32)
+            else:
+                sel = np.sort(keep_seeds).astype(np.int32)
+        return sel
 
-        for b0 in range(0, nb, chunk_blocks):
-            b1 = min(b0 + chunk_blocks, nb)
-            cnt = b1 - b0
-            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
-            boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
+    def _score_stage2_f32(
+        self,
+        qc_np: np.ndarray,   # (N_Q, d_c) float32
+        qpe_np: np.ndarray,  # (N_Q, d_pe) float32
+        c_cand: np.ndarray,
+        pe_cand: np.ndarray,
+        cs_cand: np.ndarray,
+        ps_cand: np.ndarray,
+        gidx_cand: np.ndarray,
+        kpq: int,
+        chunk_toks: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact FP32 Stage-2 top-k scoring over candidate int8 latents (raw cross-chunk ranking, then global peak-shift)."""
+        nc = int(c_cand.shape[0])
+        qc_mx = mx.array(qc_np, dtype=mx.float32)
+        qpe_mx = mx.array(qpe_np, dtype=mx.float32)
+        top_vals: list[np.ndarray] = []
+        top_idxs: list[np.ndarray] = []
+        for s0 in range(0, nc, chunk_toks):
+            s1 = min(s0 + chunk_toks, nc)
+            c_blk = mx.array(c_cand[s0:s1]).astype(mx.float32)
+            pe_blk = mx.array(pe_cand[s0:s1]).astype(mx.float32)
+            cs_blk = mx.array(cs_cand[s0:s1]).astype(mx.float32)
+            ps_blk = mx.array(ps_cand[s0:s1]).astype(mx.float32)
 
-            c_min = mx.array(boxes["c_min"]).astype(mx.bfloat16)
-            c_max = mx.array(boxes["c_max"]).astype(mx.bfloat16)
-            pe_min = mx.array(boxes["pe_min"]).astype(mx.bfloat16)
-            pe_max = mx.array(boxes["pe_max"]).astype(mx.bfloat16)
-            cs = mx.array(boxes["c_scale"]).astype(mx.float32)
-            ps = mx.array(boxes["pe_scale"]).astype(mx.float32)
+            # Rank chunks using RAW un-normalized dot-product logits (never subtract per-chunk max!)
+            lg = (
+                mx.matmul(qc_mx, c_blk.T) * cs_blk[None, :]
+                + mx.matmul(qpe_mx, pe_blk.T) * ps_blk[None, :]
+            )
+            k_c = min(kpq, s1 - s0)
+            if k_c >= s1 - s0:
+                idx_c = mx.broadcast_to(mx.arange(s1 - s0, dtype=mx.int32)[None, :], lg.shape)
+                val_c = lg
+            else:
+                idx_c = mx.argpartition(-lg, k_c - 1, axis=1)[:, :k_c]
+                val_c = mx.take_along_axis(lg, idx_c, axis=1)
+            mx.eval(idx_c, val_c)
+            top_vals.append(np.array(val_c, dtype=np.float32))
+            top_idxs.append(gidx_cand[np.array(idx_c, dtype=np.int32) + s0])
 
-            # Channel A: Exact zero-underestimation upper bound
-            ub_c = (mx.matmul(qc_pos, c_max.T) + mx.matmul(qc_neg, c_min.T)).astype(mx.float32) * cs[None, :]
-            ub_pe = (mx.matmul(qpe_pos, pe_max.T) + mx.matmul(qpe_neg, pe_min.T)).astype(mx.float32) * ps[None, :]
-            ub = ub_c + ub_pe
+        if len(top_vals) == 1:
+            best_v, best_i = top_vals[0], top_idxs[0]
+        else:
+            all_v = np.concatenate(top_vals, axis=1)
+            all_i = np.concatenate(top_idxs, axis=1)
+            k_f = min(kpq, all_v.shape[1])
+            part = np.argpartition(-all_v, k_f - 1, axis=1)[:, :k_f]
+            best_v = np.take_along_axis(all_v, part, axis=1)
+            best_i = np.take_along_axis(all_i, part, axis=1)
 
-            # Channel B: Box midpoint semantic centroid (zero extra NVMe bytes!)
-            c_mid = (c_min + c_max) * half
-            pe_mid = (pe_min + pe_max) * half
-            mid = (
-                mx.matmul(qc_mx, c_mid.T).astype(mx.float32) * cs[None, :]
-                + mx.matmul(qpe_mx, pe_mid.T).astype(mx.float32) * ps[None, :]
+        # Normalize per query row using GLOBAL max across all chunks for cross-head seed union
+        if best_v.shape[1] > 0:
+            best_v = best_v - best_v.max(axis=1, keepdims=True)
+        return best_v, best_i
+
+    def query_cold_with_mask(
+        self,
+        q_nope_abs: mx.array,  # (H, S, d_c) or (N_Q, d_c)
+        q_pe: mx.array,        # (H, S, d_pe) or (N_Q, d_pe)
+        *,
+        k_per_q: Optional[int] = None,
+        top_tokens: Optional[int] = None,
+        expand_lo: Optional[int] = None,
+        expand_hi: Optional[int] = None,
+        chunk_toks: int = 16384,
+    ) -> tuple[mx.array, mx.array, np.ndarray]:
+        """Exact FP32 box-bound pruning + shared NVMe pread + strictly causal per-query `(S, K_cold)` mask."""
+        self.last_pread_box_bytes = 0
+        self.last_pread_cand_bytes = 0
+        self.last_pread_span_bytes = 0
+        self.last_pread_total_bytes = 0
+
+        is_3d = q_nope_abs.ndim == 3
+        H_q = int(q_nope_abs.shape[0])
+        S = int(q_nope_abs.shape[1]) if is_3d else 1
+
+        n = self._n_cold
+        if n == 0 or S == 0:
+            return (
+                mx.zeros((0, self.d_c), dtype=self.dtype),
+                mx.zeros((0, self.d_pe), dtype=self.dtype),
+                np.zeros((S, 0), dtype=bool),
             )
 
-            ku_c = min(k_ub, cnt)
-            km_c = min(k_mid, cnt)
-            if ku_c >= cnt:
-                iu = mx.broadcast_to(mx.arange(cnt, dtype=mx.int32)[None, :], ub.shape)
-                vu = ub
-            else:
-                iu = mx.argpartition(-ub, ku_c - 1, axis=1)[:, :ku_c]
-                vu = mx.take_along_axis(ub, iu, axis=1)
-            if km_c >= cnt:
-                im = mx.broadcast_to(mx.arange(cnt, dtype=mx.int32)[None, :], mid.shape)
-                vm = mid
-            else:
-                im = mx.argpartition(-mid, km_c - 1, axis=1)[:, :km_c]
-                vm = mx.take_along_axis(mid, im, axis=1)
-            mx.eval(iu, vu, im, vm)
-            top_ub_v.append(np.array(vu))
-            top_ub_i.append(np.array(iu, dtype=np.int32) + b0)
-            top_md_v.append(np.array(vm))
-            top_md_i.append(np.array(im, dtype=np.int32) + b0)
+        kpq = self.k_per_query if k_per_q is None else int(k_per_q)
+        ttok = self.top_tokens if top_tokens is None else int(top_tokens)
+        elo = self.expand_lo if expand_lo is None else int(expand_lo)
+        ehi = self.expand_hi if expand_hi is None else int(expand_hi)
 
-        def _merge(vs: list[np.ndarray], is_: list[np.ndarray], kf: int) -> np.ndarray:
-            if len(vs) == 1:
-                return is_[0].reshape(-1)
-            av = np.concatenate(vs, axis=1)
-            ai = np.concatenate(is_, axis=1)
-            k_take = min(kf, av.shape[1])
-            part = np.argpartition(-av, k_take - 1, axis=1)[:, :k_take]
-            return np.take_along_axis(ai, part, axis=1).reshape(-1)
+        eff_fast_budget = min(ttok if ttok > 0 else kpq, self.max_l4_tokens)
+        if n <= eff_fast_budget:
+            (lc, lpe), cand_b = self._gather_cold_indices_counted(np.arange(n, dtype=np.int32))
+            self.last_pread_cand_bytes = cand_b
+            self.last_pread_total_bytes = cand_b
+            return lc, lpe, np.ones((S, n), dtype=bool)
 
-        cand_u = _merge(top_ub_v, top_ub_i, k_ub)
-        cand_m = _merge(top_md_v, top_md_i, k_mid)
-        return np.unique(np.concatenate([cand_u, cand_m])).astype(np.int32)
+        qc_raw = np.array(q_nope_abs.astype(mx.float32))
+        qpe_raw = np.array(q_pe.astype(mx.float32))
+        qc_np = qc_raw.reshape(-1, self.d_c)
+        qpe_np = qpe_raw.reshape(-1, self.d_pe)
+
+        if S == 1:
+            blk_cache: Optional[dict[int, np.ndarray]] = None
+            box_bytes = cand_bytes = 0
+            if self.is_disk:
+                B = self.box_block_size
+                top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
+                cand_blks, _, box_bytes = self._select_candidate_blocks_per_row_disk(
+                    qc_np, qpe_np, top_blocks_per_q=top_b
+                )
+                blks_data, cand_bytes = self._read_blocks_disk_counted(cand_blks)
+                blk_cache = {int(b): blks_data[i] for i, b in enumerate(cand_blks.tolist())}
+
+                c_parts, pe_parts, cs_parts, ps_parts, gidx_parts = [], [], [], [], []
+                if cand_blks.size > 0:
+                    c_parts.append(blks_data["c"].reshape(-1, self.d_c))
+                    pe_parts.append(blks_data["pe"].reshape(-1, self.d_pe))
+                    cs_parts.append(blks_data["cs"].reshape(-1))
+                    ps_parts.append(blks_data["ps"].reshape(-1))
+                    gidx_parts.append((cand_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1))
+                if self._tail_n > 0:
+                    tn = self._tail_n
+                    c_parts.append(self._tail_c[:tn])
+                    pe_parts.append(self._tail_pe[:tn])
+                    cs_parts.append(self._tail_cs[:tn])
+                    ps_parts.append(self._tail_ps[:tn])
+                    gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
+                c_cand = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
+                pe_cand = pe_parts[0] if len(pe_parts) == 1 else np.concatenate(pe_parts, axis=0)
+                cs_cand = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
+                ps_cand = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
+                gidx_cand = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
+            else:
+                c_cand, pe_cand = self._ram_c[:n], self._ram_pe[:n]
+                cs_cand, ps_cand = self._ram_cs[:n], self._ram_ps[:n]
+                gidx_cand = np.arange(n, dtype=np.int32)
+
+            if int(c_cand.shape[0]) == 0:
+                self.last_pread_box_bytes = box_bytes
+                self.last_pread_cand_bytes = cand_bytes
+                self.last_pread_total_bytes = box_bytes + cand_bytes
+                return (
+                    mx.zeros((0, self.d_c), dtype=self.dtype),
+                    mx.zeros((0, self.d_pe), dtype=self.dtype),
+                    np.zeros((1, 0), dtype=bool),
+                )
+
+            all_v, all_i = self._score_stage2_f32(
+                qc_np, qpe_np, c_cand, pe_cand, cs_cand, ps_cand, gidx_cand, kpq, chunk_toks
+            )
+            sel = self._select_seeds_and_expand(all_v, all_i, n, ttok, elo, ehi)
+            (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel, cached_blks=blk_cache)
+            self.last_pread_box_bytes = box_bytes
+            self.last_pread_cand_bytes = cand_bytes
+            self.last_pread_span_bytes = span_bytes
+            self.last_pread_total_bytes = box_bytes + cand_bytes + span_bytes
+            return lc, lpe, np.ones((1, int(sel.size)), dtype=bool)
+
+        # Multi-query (S > 1): shared NVMe box scan + shared NVMe block pread,
+        # then strictly isolated per-query-token candidate selection + exact (S, K_union) boolean mask!
+        qc_3d = qc_raw.reshape(H_q, S, self.d_c)
+        qpe_3d = qpe_raw.reshape(H_q, S, self.d_pe)
+        blk_cache = None
+        box_bytes = cand_bytes = 0
+        sel_per_s: list[np.ndarray] = []
+
+        if self.is_disk:
+            B = self.box_block_size
+            top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
+            cand_blks, per_row_blks, box_bytes = self._select_candidate_blocks_per_row_disk(
+                qc_np, qpe_np, top_blocks_per_q=top_b
+            )
+            blks_data, cand_bytes = self._read_blocks_disk_counted(cand_blks)
+            blk_cache = {int(b): blks_data[i] for i, b in enumerate(cand_blks.tolist())}
+            per_s_blks_list: Optional[list[np.ndarray]] = None
+            if per_row_blks is not None:
+                pr3 = per_row_blks.reshape(H_q, S, -1)
+                per_s_blks_list = [np.unique(pr3[:, s, :]).astype(np.int32) for s in range(S)]
+
+            for s in range(S):
+                s_blks = cand_blks if per_s_blks_list is None else per_s_blks_list[s]
+                c_parts, pe_parts, cs_parts, ps_parts, gidx_parts = [], [], [], [], []
+                if s_blks.size > 0:
+                    b_pos = np.searchsorted(cand_blks, s_blks)
+                    sub_blks = blks_data[b_pos]
+                    c_parts.append(sub_blks["c"].reshape(-1, self.d_c))
+                    pe_parts.append(sub_blks["pe"].reshape(-1, self.d_pe))
+                    cs_parts.append(sub_blks["cs"].reshape(-1))
+                    ps_parts.append(sub_blks["ps"].reshape(-1))
+                    gidx_parts.append((s_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1))
+                if self._tail_n > 0:
+                    tn = self._tail_n
+                    c_parts.append(self._tail_c[:tn])
+                    pe_parts.append(self._tail_pe[:tn])
+                    cs_parts.append(self._tail_cs[:tn])
+                    ps_parts.append(self._tail_ps[:tn])
+                    gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
+                if not c_parts:
+                    sel_per_s.append(np.empty((0,), dtype=np.int32))
+                    continue
+                c_c = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
+                pe_c = pe_parts[0] if len(pe_parts) == 1 else np.concatenate(pe_parts, axis=0)
+                cs_c = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
+                ps_c = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
+                gi_c = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
+                sv, si = self._score_stage2_f32(
+                    qc_3d[:, s, :], qpe_3d[:, s, :], c_c, pe_c, cs_c, ps_c, gi_c, kpq, chunk_toks
+                )
+                sel_per_s.append(self._select_seeds_and_expand(sv, si, n, ttok, elo, ehi))
+        else:
+            all_v, all_i = self._score_stage2_f32(
+                qc_np, qpe_np, self._ram_c[:n], self._ram_pe[:n],
+                self._ram_cs[:n], self._ram_ps[:n], np.arange(n, dtype=np.int32), kpq, chunk_toks
+            )
+            av3 = all_v.reshape(H_q, S, -1)
+            ai3 = all_i.reshape(H_q, S, -1)
+            for s in range(S):
+                sel_per_s.append(self._select_seeds_and_expand(av3[:, s, :], ai3[:, s, :], n, ttok, elo, ehi))
+
+        non_empty = [ss for ss in sel_per_s if ss.size > 0]
+        if not non_empty:
+            self.last_pread_box_bytes = box_bytes
+            self.last_pread_cand_bytes = cand_bytes
+            self.last_pread_total_bytes = box_bytes + cand_bytes
+            return (
+                mx.zeros((0, self.d_c), dtype=self.dtype),
+                mx.zeros((0, self.d_pe), dtype=self.dtype),
+                np.zeros((S, 0), dtype=bool),
+            )
+
+        sel_union = np.unique(np.concatenate(non_empty)).astype(np.int32)
+        (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel_union, cached_blks=blk_cache)
+        cold_mask = np.zeros((S, int(sel_union.size)), dtype=bool)
+        for s, ss in enumerate(sel_per_s):
+            if ss.size > 0:
+                cold_mask[s, np.searchsorted(sel_union, ss)] = True
+
+        self.last_pread_box_bytes = box_bytes
+        self.last_pread_cand_bytes = cand_bytes
+        self.last_pread_span_bytes = span_bytes
+        self.last_pread_total_bytes = box_bytes + cand_bytes + span_bytes
+        return lc, lpe, cold_mask
 
     def query_cold(
         self,
@@ -814,150 +1369,28 @@ class HorizonMLACache:
         expand_hi: Optional[int] = None,
         chunk_toks: int = 16384,
     ) -> tuple[mx.array, mx.array]:
-        """Exact box-bound pruning + coalesced NVMe pread + exact int8 top-K union + [-1..+4] span expansion."""
-        n = self._n_cold
-        if n == 0:
-            return (
-                mx.zeros((0, self.d_c), dtype=self.dtype),
-                mx.zeros((0, self.d_pe), dtype=self.dtype),
-            )
-
-        kpq = self.k_per_query if k_per_q is None else int(k_per_q)
-        ttok = self.top_tokens if top_tokens is None else int(top_tokens)
-        elo = self.expand_lo if expand_lo is None else int(expand_lo)
-        ehi = self.expand_hi if expand_hi is None else int(expand_hi)
-
-        if n <= min(max(kpq, ttok), self.max_l4_tokens):
-            return self._gather_cold_indices(np.arange(n, dtype=np.int32))
-
-        qc_np = np.array(q_nope_abs.astype(mx.float32)).reshape(-1, self.d_c)
-        qpe_np = np.array(q_pe.astype(mx.float32)).reshape(-1, self.d_pe)
-
-        blk_cache: Optional[dict[int, np.ndarray]] = None
-        if self.is_disk:
-            B = self.box_block_size
-            top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
-            cand_blks = self._select_candidate_blocks_disk(qc_np, qpe_np, top_blocks_per_q=top_b)
-            blks_data = self._read_blocks_disk(cand_blks)
-            blk_cache = {int(b): blks_data[i] for i, b in enumerate(cand_blks.tolist())}
-
-            c_parts, pe_parts, cs_parts, ps_parts, gidx_parts = [], [], [], [], []
-            if cand_blks.size > 0:
-                c_parts.append(blks_data["c"].reshape(-1, self.d_c))
-                pe_parts.append(blks_data["pe"].reshape(-1, self.d_pe))
-                cs_parts.append(blks_data["cs"].reshape(-1))
-                ps_parts.append(blks_data["ps"].reshape(-1))
-                gidx_parts.append((cand_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1))
-            if self._tail_n > 0:
-                tn = self._tail_n
-                c_parts.append(self._tail_c[:tn])
-                pe_parts.append(self._tail_pe[:tn])
-                cs_parts.append(self._tail_cs[:tn])
-                ps_parts.append(self._tail_ps[:tn])
-                gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
-
-            c_cand = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
-            pe_cand = pe_parts[0] if len(pe_parts) == 1 else np.concatenate(pe_parts, axis=0)
-            cs_cand = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
-            ps_cand = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
-            gidx_cand = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
-        else:
-            c_cand = self._ram_c[:n]
-            pe_cand = self._ram_pe[:n]
-            cs_cand = self._ram_cs[:n]
-            ps_cand = self._ram_ps[:n]
-            gidx_cand = np.arange(n, dtype=np.int32)
-
-        nc = int(c_cand.shape[0])
-        if nc == 0:
-            return (
-                mx.zeros((0, self.d_c), dtype=self.dtype),
-                mx.zeros((0, self.d_pe), dtype=self.dtype),
-            )
-
-        qc_mx = mx.array(qc_np, dtype=mx.bfloat16)
-        qpe_mx = mx.array(qpe_np, dtype=mx.bfloat16)
-
-        # Stage 2: Exact int8 per-query top-K union in absorbed query space
-        top_vals: list[np.ndarray] = []
-        top_idxs: list[np.ndarray] = []
-        for s0 in range(0, nc, chunk_toks):
-            s1 = min(s0 + chunk_toks, nc)
-            c_blk = mx.array(c_cand[s0:s1]).astype(mx.bfloat16)
-            pe_blk = mx.array(pe_cand[s0:s1]).astype(mx.bfloat16)
-            cs_blk = mx.array(cs_cand[s0:s1]).astype(mx.float32)
-            ps_blk = mx.array(ps_cand[s0:s1]).astype(mx.float32)
-
-            lg = (
-                mx.matmul(qc_mx, c_blk.T).astype(mx.float32) * cs_blk[None, :]
-                + mx.matmul(qpe_mx, pe_blk.T).astype(mx.float32) * ps_blk[None, :]
-            )
-            # Peak-subtract per query vector so every head's top match scores 0.0
-            lg_norm = lg - mx.max(lg, axis=1, keepdims=True)
-            k_c = min(kpq, s1 - s0)
-            if k_c >= s1 - s0:
-                idx_c = mx.broadcast_to(mx.arange(s1 - s0, dtype=mx.int32)[None, :], lg_norm.shape)
-                val_c = lg_norm
-            else:
-                idx_c = mx.argpartition(-lg_norm, k_c - 1, axis=1)[:, :k_c]
-                val_c = mx.take_along_axis(lg_norm, idx_c, axis=1)
-            mx.eval(idx_c, val_c)
-            top_vals.append(np.array(val_c))
-            top_idxs.append(gidx_cand[np.array(idx_c, dtype=np.int32) + s0])
-
-        if len(top_vals) == 1:
-            all_v = top_vals[0]
-            all_i = top_idxs[0]
-        else:
-            all_v = np.concatenate(top_vals, axis=1)
-            all_i = np.concatenate(top_idxs, axis=1)
-            k_f = min(kpq, all_v.shape[1])
-            part = np.argpartition(-all_v, k_f - 1, axis=1)[:, :k_f]
-            all_v = np.take_along_axis(all_v, part, axis=1)
-            all_i = np.take_along_axis(all_i, part, axis=1)
-
-        # Rank unique seed hits by best peak-normalized score across all query vectors.
-        # When querying a multi-token prompt tail (H, L_q, D), prioritize the final token (L_q - 1)
-        # so generic prefix tokens never starve the answer-predicting token's retrieval heads!
-        if q_nope_abs.ndim == 3 and int(q_nope_abs.shape[1]) > 1:
-            H_q, L_q = int(q_nope_abs.shape[0]), int(q_nope_abs.shape[1])
-            row_is_last = np.zeros((H_q, L_q), dtype=np.float32)
-            row_is_last[:, -1] = 1.0
-            # Give final-token matches a strict tie-break bonus over earlier prompt tokens
-            all_v = all_v + row_is_last.reshape(-1, 1) * 0.5
-
-        flat_i = all_i.reshape(-1)
-        flat_v = all_v.reshape(-1)
-        order = np.argsort(-flat_v)
-        flat_i = flat_i[order]
-        # Keep top seeds before expansion so working set stays strictly O(1)
-        span_w = max(1, (ehi - elo + 1)) if (elo < 0 or ehi > 0) else 1
-        max_seeds = max(ttok, self.max_l4_tokens // span_w)
-        _, first_pos = np.unique(flat_i, return_index=True)
-        seeds_sorted_by_score = flat_i[np.sort(first_pos)]
-        seeds = seeds_sorted_by_score[:max_seeds]
-
-        if elo < 0 or ehi > 0:
-            offsets = np.arange(elo, ehi + 1, dtype=np.int32)[None, :]
-            expanded = np.clip(seeds[:, None] + offsets, 0, n - 1).reshape(-1)
-            sel = np.unique(expanded).astype(np.int32)
-        else:
-            sel = np.sort(seeds).astype(np.int32)
-
-        if sel.size > self.max_l4_tokens:
-            # Retain highest-priority seeds + their expansions within cap
-            keep_seeds = seeds[: max(1, self.max_l4_tokens // span_w)]
-            if elo < 0 or ehi > 0:
-                offsets = np.arange(elo, ehi + 1, dtype=np.int32)[None, :]
-                sel = np.unique(np.clip(keep_seeds[:, None] + offsets, 0, n - 1).reshape(-1)).astype(np.int32)
-            else:
-                sel = np.sort(keep_seeds).astype(np.int32)
-
-        return self._gather_cold_indices(sel, cached_blks=blk_cache)
+        """Exact FP32 box-bound pruning + coalesced NVMe pread + exact int8 top-K union + [-1..+4] span expansion."""
+        lc, lpe, _ = self.query_cold_with_mask(
+            q_nope_abs,
+            q_pe,
+            k_per_q=k_per_q,
+            top_tokens=top_tokens,
+            expand_lo=expand_lo,
+            expand_hi=expand_hi,
+            chunk_toks=chunk_toks,
+        )
+        return lc, lpe
 
     # --- Public update / attend / truncate ---
 
-    def _spill_overflow(self, comb_c: mx.array, comb_pe: mx.array, comb_pos: mx.array) -> None:
+    def _spill_overflow(
+        self,
+        comb_c: mx.array,
+        comb_pe: mx.array,
+        comb_pos: mx.array,
+        *,
+        clear_dec: bool = True,
+    ) -> None:
         """Keep L1_hot strictly O(1) and spill exiting tokens (>= sink) into L4 in clean B-blocks."""
         n_comb = int(comb_pos.shape[0])
         if n_comb <= self.hot_window:
@@ -998,9 +1431,10 @@ class HorizonMLACache:
                 comb_pe[n_sink_skip : n_sink_skip + n_cold_spill],
                 comb_pos[n_sink_skip : n_sink_skip + n_cold_spill],
             )
-            self._dec_c = None
-            self._dec_pe = None
-            self._dec_age = 0
+            if clear_dec:
+                self._dec_c = None
+                self._dec_pe = None
+                self._dec_age = 0
 
         self.hot_c = mx.contiguous(comb_c[n_exit:])
         self.hot_pe = mx.contiguous(comb_pe[n_exit:])
@@ -1054,7 +1488,13 @@ class HorizonMLACache:
             comb_c, comb_pe, comb_pos = c_s, pe_s, q_pos
 
         self.offset = t0 + L
-        self._spill_overflow(comb_c, comb_pe, comb_pos)
+        # Always invalidate cached single-token decode working set on multi-token turns
+        # even if L < B did not trigger a disk block spill!
+        if L > 1:
+            self._dec_c = None
+            self._dec_pe = None
+            self._dec_age = 0
+        self._spill_overflow(comb_c, comb_pe, comb_pos, clear_dec=(L > 1 or self.refresh_interval <= 1))
         mx.eval(self.sink_c, self.sink_pe, self.hot_c, self.hot_pe, self.hot_pos)
 
     def fetch_active_latents(
@@ -1065,15 +1505,18 @@ class HorizonMLACache:
         pe_cur: mx.array,       # (L, d_pe)
         *,
         query_l4: bool = True,
-    ) -> tuple[mx.array, mx.array]:
+        return_mask: bool = False,
+    ) -> Any:
         """Assemble compact disjoint `(K_c, K_pe)` over L0 U L4_paged U L1_hot U current.
 
-        `q_nope_abs_or_fn` is invoked lazily ONLY when an L4 cold lookup/refresh actually occurs,
-        avoiding any `W_UK` dequantization overhead during hot-window steps or cached decode steps.
+        When `return_mask=True`, returns `(K_c, K_pe, attn_mask)` where `attn_mask` is `None` for
+        `L == 1` and an exact `(1, 1, L, K_total)` boolean causal + per-query cold candidate mask
+        for `L > 1` (preventing any future-query leakage!).
         """
         L = int(c_cur.shape[0])
         c_parts: list[mx.array] = []
         pe_parts: list[mx.array] = []
+        mask_parts: list[mx.array] = []
 
         # 1. L0 sinks strictly older than L1_hot (100% disjoint)
         dedupe_cut = self.hot_start
@@ -1081,56 +1524,74 @@ class HorizonMLACache:
         if sk_lim > 0:
             c_parts.append(self.sink_c[:sk_lim])
             pe_parts.append(self.sink_pe[:sk_lim])
+            if return_mask and L > 1:
+                mask_parts.append(mx.ones((L, sk_lim), dtype=mx.bool_))
 
         # 2. L4 cold archive demand-paging (tokens strictly in [sink .. hot_start))
         if query_l4 and self._n_cold > 0:
             if L == 1:
                 if self._dec_c is None or self._dec_age >= self.refresh_interval:
                     q_abs = q_nope_abs_or_fn() if callable(q_nope_abs_or_fn) else q_nope_abs_or_fn
-                    lc, lpe = self.query_cold(q_abs[0], q_pe[0])
+                    lc, lpe, _ = self.query_cold_with_mask(q_abs[0], q_pe[0])
                     mx.eval(lc, lpe)
-                    self._dec_c = lc
-                    self._dec_pe = lpe
-                    self._dec_age = 0
-                if self._dec_c is not None and int(self._dec_c.shape[0]) > 0:
-                    c_parts.append(self._dec_c)
-                    pe_parts.append(self._dec_pe)
-                self._dec_age += 1
+                    if self.refresh_interval > 1:
+                        self._dec_c = lc
+                        self._dec_pe = lpe
+                        self._dec_age = 1
+                    else:
+                        self._dec_c = None
+                        self._dec_pe = None
+                        self._dec_age = 0
+                    c_l4, pe_l4 = lc, lpe
+                else:
+                    self._dec_age += 1
+                    c_l4, pe_l4 = self._dec_c, self._dec_pe
+                if c_l4 is not None and int(c_l4.shape[0]) > 0:
+                    c_parts.append(c_l4)
+                    pe_parts.append(pe_l4)
             else:
                 q_abs = q_nope_abs_or_fn() if callable(q_nope_abs_or_fn) else q_nope_abs_or_fn
-                # Query the final entity + answer-predicting tail (<= 12 tokens) with final-token priority
-                # so multi-token entity names stay intact while generic prefix words never starve heads!
-                q_tail_n = min(L, 12)
-                lc, lpe = self.query_cold(
-                    q_abs[0, :, L - q_tail_n :, :],
-                    q_pe[0, :, L - q_tail_n :, :],
-                )
+                lc, lpe, cold_mask_np = self.query_cold_with_mask(q_abs[0], q_pe[0])
                 mx.eval(lc, lpe)
                 if int(lc.shape[0]) > 0:
                     c_parts.append(lc)
                     pe_parts.append(lpe)
-                    # Warm decode working set for the very next L==1 token
-                    self._dec_c = lc
-                    self._dec_pe = lpe
-                    self._dec_age = 0
-                else:
-                    self._dec_c = None
-                    self._dec_pe = None
-                    self._dec_age = 0
+                    if return_mask:
+                        mask_parts.append(mx.array(cold_mask_np, dtype=mx.bool_))
+                # NEVER warm _dec_c on L > 1 (mirror torch_mla.py) so the next L == 1
+                # prompt[-1] step ALWAYS performs a fresh L4 lookup for its own query!
+                self._dec_c = None
+                self._dec_pe = None
+                self._dec_age = 0
+        elif L > 1:
+            self._dec_c = None
+            self._dec_pe = None
+            self._dec_age = 0
 
         # 3. L1_hot chronological window
         n_hot = int(self.hot_pos.shape[0])
         if n_hot > 0:
             c_parts.append(self.hot_c)
             pe_parts.append(self.hot_pe)
+            if return_mask and L > 1:
+                mask_parts.append(mx.ones((L, n_hot), dtype=mx.bool_))
 
-        # 4. Current incoming tokens
+        # 4. Current incoming tokens (strict lower-triangular causal mask for L > 1)
         c_parts.append(c_cur.astype(self.dtype))
         pe_parts.append(pe_cur.astype(self.dtype))
+        if return_mask and L > 1:
+            q_i = mx.arange(L, dtype=mx.int32)[:, None]
+            k_i = mx.arange(L, dtype=mx.int32)[None, :]
+            mask_parts.append(q_i >= k_i)
 
         K_c = c_parts[0] if len(c_parts) == 1 else mx.concatenate(c_parts, axis=0)
         K_pe = pe_parts[0] if len(pe_parts) == 1 else mx.concatenate(pe_parts, axis=0)
-        return K_c, K_pe
+        if not return_mask:
+            return K_c, K_pe
+        if L <= 1:
+            return K_c, K_pe, None
+        full_mask = mask_parts[0] if len(mask_parts) == 1 else mx.concatenate(mask_parts, axis=1)
+        return K_c, K_pe, full_mask[None, None, :, :]
 
     def update_and_attend(
         self,
@@ -1142,9 +1603,12 @@ class HorizonMLACache:
         *,
         query_l4: bool = True,
     ) -> mx.array:
-        """Attend over strictly disjoint L0 U L4_paged U L1_hot U current, then update cache."""
+        """Attend over strictly disjoint L0 U L4_paged U L1_hot U current with exact per-query causality, then update cache."""
         B, H, L, _ = q_nope_abs.shape
-        assert B == 1, "HorizonMLACache currently expects batch size B=1"
+        if B != 1:
+            raise NotImplementedError(
+                f"HorizonMLACache currently supports batch_size == 1 only; received batch_size={B}"
+            )
 
         if c_kv.ndim == 4:
             c_cur = c_kv[0, 0]
@@ -1156,8 +1620,8 @@ class HorizonMLACache:
             c_cur = c_kv
             pe_cur = k_pe
 
-        K_c, K_pe = self.fetch_active_latents(
-            q_nope_abs, q_pe, c_cur, pe_cur, query_l4=query_l4
+        K_c, K_pe, attn_mask = self.fetch_active_latents(
+            q_nope_abs, q_pe, c_cur, pe_cur, query_l4=query_l4, return_mask=True
         )
         out = mla_absorbed_attention(
             q_nope_abs,
@@ -1165,7 +1629,7 @@ class HorizonMLACache:
             K_c[None, None, :, :],
             K_pe[None, None, :, :],
             scale=scale,
-            mask="causal" if L > 1 else None,
+            mask=attn_mask,
         )
 
         # Update cache with incoming tokens
@@ -1318,7 +1782,10 @@ class HorizonMLAAttention(nn.Module):
 
         attn = self._orig
         B, L, _ = x.shape
-        assert B == 1, "HorizonMLAAttention currently expects batch size B=1"
+        if B != 1:
+            raise NotImplementedError(
+                f"HorizonMLAAttention currently supports batch_size == 1 only; received batch_size={B}"
+            )
 
         num_heads = int(getattr(attn, "num_heads", None) or getattr(attn, "n_heads"))
         q_head_dim = int(attn.q_head_dim)
@@ -1346,67 +1813,82 @@ class HorizonMLAAttention(nn.Module):
         k_pe = attn.rope(k_pe, offset=offset)
 
         # 3. Fetch compact active latents (L0 U L4_paged U L1_hot U current) and attend!
+        # Always query L4 once cold history exists (including L > 512 via bounded tiling)
+        # while enforcing exact per-query causal masks!
         c_cur = c_kv[0]      # (L, kv_lora_rank)
         pe_cur = k_pe[0, 0]  # (L, qk_rope_head_dim)
         act_dtype = x.dtype
+        use_l4 = (L == 1) or (cache._n_cold > 0)
+        is_v3_path = hasattr(attn, "embed_q") and hasattr(attn, "unembed_out")
 
-        if hasattr(attn, "embed_q") and hasattr(attn, "unembed_out"):
-            # DeepSeek-V3 / Kimi-K2 path (MultiLinear embed_q / unembed_out)
-            q_nope_abs_cache: list[mx.array] = []
+        def _attend_slice(qn_s: mx.array, qp_s: mx.array, cc_s: mx.array, cp_s: mx.array, q_l4: bool) -> mx.array:
+            Ls = int(cc_s.shape[0])
+            if is_v3_path:
+                q_abs_box: list[mx.array] = []
 
-            def _get_q_abs_v3() -> mx.array:
-                if not q_nope_abs_cache:
-                    q_nope_abs_cache.append(attn.embed_q(q_nope))
-                return q_nope_abs_cache[0]
+                def _get_q_abs_v3() -> mx.array:
+                    if not q_abs_box:
+                        q_abs_box.append(attn.embed_q(qn_s))
+                    return q_abs_box[0]
 
-            K_c, K_pe = cache.fetch_active_latents(
-                _get_q_abs_v3, q_pe, c_cur, pe_cur, query_l4=(L <= 64)
-            )
-            if L == 1:
-                q_abs = _get_q_abs_v3()
-                out_latent = mla_absorbed_attention(
-                    q_abs,
-                    q_pe,
-                    K_c[None, None, :, :],
-                    K_pe[None, None, :, :],
-                    scale=float(attn.scale),
-                    mask=None,
+                K_c, K_pe, attn_mask = cache.fetch_active_latents(
+                    _get_q_abs_v3, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
                 )
-                out = attn.unembed_out(out_latent.astype(act_dtype))
+                if Ls == 1:
+                    q_abs = _get_q_abs_v3()
+                    out_latent = mla_absorbed_attention(
+                        q_abs,
+                        qp_s,
+                        K_c[None, None, :, :],
+                        K_pe[None, None, :, :],
+                        scale=float(attn.scale),
+                        mask=None,
+                    )
+                    out_s = attn.unembed_out(out_latent.astype(act_dtype))
+                else:
+                    kc_4 = K_c.astype(act_dtype)[None, None, :, :]
+                    k_nope = attn.embed_q(kc_4, transpose=False)
+                    values = attn.unembed_out(kc_4)
+                    k_pe_exp = mx.repeat(K_pe.astype(act_dtype)[None, None, :, :], num_heads, axis=1)
+                    keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
+                    queries = mx.concatenate([qn_s, qp_s], axis=-1)
+                    out_s = mx.fast.scaled_dot_product_attention(
+                        queries, keys, values, scale=float(attn.scale), mask=attn_mask
+                    )
             else:
-                kc_4 = K_c.astype(act_dtype)[None, None, :, :]
-                k_nope = attn.embed_q(kc_4, transpose=False)
-                values = attn.unembed_out(kc_4)
+                def _get_q_abs_v2() -> mx.array:
+                    w_uk, _ = _extract_kv_b_weights(
+                        attn.kv_b_proj, num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank
+                    )
+                    return mx.matmul(qn_s.astype(w_uk.dtype), w_uk)
+
+                K_c, K_pe, attn_mask = cache.fetch_active_latents(
+                    _get_q_abs_v2, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
+                )
+                P = int(K_c.shape[0])
+                kv_exp = attn.kv_b_proj(K_c.astype(act_dtype))
+                kv_exp = kv_exp.reshape(1, P, num_heads, qk_nope_head_dim + v_head_dim).transpose(0, 2, 1, 3)
+                k_nope, values = mx.split(kv_exp, [qk_nope_head_dim], axis=-1)
                 k_pe_exp = mx.repeat(K_pe.astype(act_dtype)[None, None, :, :], num_heads, axis=1)
                 keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
-                queries = mx.concatenate([q_nope, q_pe], axis=-1)
-                out = mx.fast.scaled_dot_product_attention(
-                    queries, keys, values, scale=float(attn.scale), mask="causal"
+                queries = mx.concatenate([qn_s, qp_s], axis=-1)
+                out_s = mx.fast.scaled_dot_product_attention(
+                    queries, keys, values, scale=float(attn.scale), mask=attn_mask
                 )
+            cache.update(cc_s, cp_s)
+            return out_s
+
+        # Sub-chunk any L4-active follow-up prompt (L > 32, including L > 512!) so union KV stays bounded O(1)!
+        if use_l4 and L > 32 and cache._n_cold > 0:
+            out_parts = []
+            for s0 in range(0, L, 32):
+                s1 = min(s0 + 32, L)
+                out_parts.append(
+                    _attend_slice(q_nope[:, :, s0:s1, :], q_pe[:, :, s0:s1, :], c_cur[s0:s1], pe_cur[s0:s1], True)
+                )
+            out = mx.concatenate(out_parts, axis=2)
         else:
-            # DeepSeek-V2 / V2-Lite path (native kv_b_proj — zero permanent weight dequant on 4-bit!)
-            def _get_q_abs_v2() -> mx.array:
-                w_uk, _ = _extract_kv_b_weights(
-                    attn.kv_b_proj, num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank
-                )
-                return mx.matmul(q_nope.astype(w_uk.dtype), w_uk)
-
-            K_c, K_pe = cache.fetch_active_latents(
-                _get_q_abs_v2, q_pe, c_cur, pe_cur, query_l4=(L <= 64)
-            )
-            P = int(K_c.shape[0])
-            kv_exp = attn.kv_b_proj(K_c.astype(act_dtype))
-            kv_exp = kv_exp.reshape(1, P, num_heads, qk_nope_head_dim + v_head_dim).transpose(0, 2, 1, 3)
-            k_nope, values = mx.split(kv_exp, [qk_nope_head_dim], axis=-1)
-            k_pe_exp = mx.repeat(K_pe.astype(act_dtype)[None, None, :, :], num_heads, axis=1)
-            keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
-            queries = mx.concatenate([q_nope, q_pe], axis=-1)
-            out = mx.fast.scaled_dot_product_attention(
-                queries, keys, values, scale=float(attn.scale), mask="causal" if L > 1 else None
-            )
-
-        # 4. Update strictly O(1) GPU L0/L1_hot + NVMe L4 cold blocks
-        cache.update(c_cur, pe_cur)
+            out = _attend_slice(q_nope, q_pe, c_cur, pe_cur, use_l4)
 
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1).astype(act_dtype)
         return attn.o_proj(out)
@@ -1494,13 +1976,25 @@ def prefill_mla_layerwise_l4(
     cold blocks straight to `F_NOCACHE` NVMe Direct-I/O, and immediately frees the layer buffer
     before advancing to layer `l + 1`. Eliminates multi-layer sliding-window prefill drift.
     """
-    assert input_ids.ndim == 2 and input_ids.shape[0] == 1, "Expected input_ids of shape (1, T)"
+    if input_ids.ndim != 2:
+        raise ValueError(f"Expected 2D input_ids of shape (1, T), got shape {tuple(input_ids.shape)}")
+    if int(input_ids.shape[0]) != 1:
+        raise NotImplementedError(
+            f"prefill_mla_layerwise_l4 currently supports batch_size == 1 only; received batch_size={int(input_ids.shape[0])}"
+        )
+    layers = _get_layers(model)
+    if len(caches) != len(layers):
+        raise ValueError(f"Expected {len(layers)} caches for {len(layers)} layers, got {len(caches)}")
+    if any(c.offset != 0 for c in caches):
+        raise ValueError(
+            "prefill_mla_layerwise_l4 requires fresh empty caches (all c.offset == 0); "
+            "received non-empty cache."
+        )
     T = int(input_ids.shape[1])
     inner = getattr(model, "model", model)
     h = inner.embed_tokens(input_ids)
     mx.eval(h)
 
-    layers = _get_layers(model)
     for li, layer in enumerate(layers):
         raw_attn = layer.self_attn
         attn = raw_attn._orig if isinstance(raw_attn, HorizonMLAAttention) else raw_attn
@@ -1587,12 +2081,46 @@ def prefill_mla_layerwise_l4(
     return logits
 
 
-def save_mla_session(caches: list[HorizonMLACache], session_dir: Path) -> Path:
-    """Persist MLA NVMe L4 block/box files + tiny GPU L0/L1_hot state for instant cold resume."""
-    import json
+def _build_mla_config_fingerprint(
+    layers_meta: list[dict[str, Any]],
+    model_fingerprint: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Build deterministic structural config + optional model fingerprint for safe session resume."""
+    mla_layers = [lm for lm in layers_meta if lm.get("type") == "hkv_mla"]
+    struct = {
+        "n_layers": len(layers_meta),
+        "n_mla_layers": len(mla_layers),
+        "layer_shapes": [
+            {
+                "layer_idx": int(lm["layer_idx"]),
+                "d_c": int(lm["d_c"]),
+                "d_pe": int(lm["d_pe"]),
+                "sink": int(lm["sink"]),
+                "hot_window": int(lm["hot_window"]),
+                "box_block_size": int(lm["box_block_size"]),
+                "dtype": str(lm.get("dtype", "bfloat16")),
+            }
+            for lm in mla_layers
+        ],
+    }
+    if model_fingerprint is not None:
+        struct["model"] = model_fingerprint
+    canon = json.dumps(struct, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    struct["sha256"] = hashlib.sha256(canon).hexdigest()
+    return struct
 
+
+def save_mla_session(
+    caches: list[HorizonMLACache],
+    session_dir: Path,
+    *,
+    model_fingerprint: Optional[dict[str, Any]] = None,
+) -> Path:
+    """Persist self-contained MLA NVMe L4 block/box files + lossless GPU L0/L1_hot + decode working set."""
     sdir = Path(session_dir)
     sdir.mkdir(parents=True, exist_ok=True)
+    nvme_dir = sdir / "nvme"
+    nvme_dir.mkdir(parents=True, exist_ok=True)
     arrays: dict[str, np.ndarray] = {}
     layers_meta: list[dict[str, Any]] = []
 
@@ -1602,7 +2130,24 @@ def save_mla_session(caches: list[HorizonMLACache], session_dir: Path) -> Path:
             continue
         if not c.is_disk:
             raise ValueError("save_mla_session requires disk-backed HorizonMLACache (disk_dir != None)")
-        c._unlink_on_close = False
+
+        # Flush & copy exact active prefix of .mla.blk/.mla.box into session_dir (100% self-contained!)
+        _fsync_fd(c._blk_fd)
+        _fsync_fd(c._box_fd)
+        rel_stem = f"nvme/L{li:02d}"
+        dst_blk = sdir / f"{rel_stem}.mla.blk"
+        dst_box = sdir / f"{rel_stem}.mla.box"
+        blk_nbytes = int(c._n_blocks * c._blk_bytes)
+        box_nbytes = int(c._n_blocks * c._box_bytes)
+        _copy_file_prefix_fsync(c._blk_file, dst_blk, blk_nbytes)
+        _copy_file_prefix_fsync(c._box_file, dst_box, box_nbytes)
+
+        sink_c_np, enc_sc = _mx_to_lossless_np(c.sink_c)
+        sink_pe_np, _ = _mx_to_lossless_np(c.sink_pe)
+        hot_c_np, _ = _mx_to_lossless_np(c.hot_c)
+        hot_pe_np, _ = _mx_to_lossless_np(c.hot_pe)
+
+        has_dec = bool(c._dec_c is not None and c._dec_pe is not None)
         lm: dict[str, Any] = {
             "type": "hkv_mla",
             "layer_idx": li,
@@ -1618,19 +2163,31 @@ def save_mla_session(caches: list[HorizonMLACache], session_dir: Path) -> Path:
             "expand_hi": int(c.expand_hi),
             "max_l4_tokens": int(c.max_l4_tokens),
             "refresh_interval": int(c.refresh_interval),
+            "dtype": _dtype_to_str(c.dtype),
+            "tensor_encoding": enc_sc,
             "offset": int(c.offset),
             "n_sink": int(c.n_sink),
             "hot_start": int(c.hot_start),
             "n_cold": int(c._n_cold),
             "n_blocks": int(c._n_blocks),
             "tail_n": int(c._tail_n),
-            "disk_path": str(c.disk_path),
+            "has_dec": has_dec,
+            "dec_age": int(c._dec_age),
+            "disk_relpath": rel_stem,
+            "disk_path": str(sdir / rel_stem),
+            "blk_bytes": blk_nbytes,
+            "box_bytes": box_nbytes,
         }
-        arrays[f"L{li:02d}_sink_c"] = np.array(c.sink_c.astype(mx.float16))
-        arrays[f"L{li:02d}_sink_pe"] = np.array(c.sink_pe.astype(mx.float16))
-        arrays[f"L{li:02d}_hot_c"] = np.array(c.hot_c.astype(mx.float16))
-        arrays[f"L{li:02d}_hot_pe"] = np.array(c.hot_pe.astype(mx.float16))
+        arrays[f"L{li:02d}_sink_c"] = sink_c_np
+        arrays[f"L{li:02d}_sink_pe"] = sink_pe_np
+        arrays[f"L{li:02d}_hot_c"] = hot_c_np
+        arrays[f"L{li:02d}_hot_pe"] = hot_pe_np
         arrays[f"L{li:02d}_hot_pos"] = np.array(c.hot_pos, dtype=np.int32)
+        if has_dec:
+            dec_c_np, _ = _mx_to_lossless_np(c._dec_c)
+            dec_pe_np, _ = _mx_to_lossless_np(c._dec_pe)
+            arrays[f"L{li:02d}_dec_c"] = dec_c_np
+            arrays[f"L{li:02d}_dec_pe"] = dec_pe_np
         if c._tail_n > 0:
             tn = c._tail_n
             arrays[f"L{li:02d}_tail_c"] = c._tail_c[:tn].copy()
@@ -1640,77 +2197,170 @@ def save_mla_session(caches: list[HorizonMLACache], session_dir: Path) -> Path:
             arrays[f"L{li:02d}_tail_pos"] = c._tail_pos[:tn].copy()
         layers_meta.append(lm)
 
-    np.savez(sdir / "state.npz", **arrays)
-    (sdir / "meta.json").write_text(json.dumps({"version": 1, "family": "mla", "layers": layers_meta}, indent=2))
+    state_path = sdir / "state.npz"
+    tmp_state = sdir / f".state.npz.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp_state, "wb") as f_npz:
+            np.savez(f_npz, **arrays)
+            f_npz.flush()
+            os.fsync(f_npz.fileno())
+        os.replace(tmp_state, state_path)
+        _fsync_dir(sdir)
+    except Exception:
+        try:
+            tmp_state.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+    fingerprint = _build_mla_config_fingerprint(layers_meta, model_fingerprint=model_fingerprint)
+    meta_payload = {
+        "version": 2,
+        "family": "mla",
+        "self_contained": True,
+        "config_fingerprint": fingerprint,
+        "layers": layers_meta,
+    }
+    meta_path = sdir / "meta.json"
+    tmp_meta = sdir / f".meta.json.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp_meta, "w", encoding="utf-8") as f_meta:
+            json.dump(meta_payload, f_meta, indent=2)
+            f_meta.flush()
+            os.fsync(f_meta.fileno())
+        os.replace(tmp_meta, meta_path)
+        _fsync_dir(sdir)
+    except Exception:
+        try:
+            tmp_meta.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
     return sdir
 
 
-def load_mla_session(session_dir: Path, refresh_interval: Optional[int] = None) -> list[HorizonMLACache]:
-    """Re-open a persisted MLA NVMe L4 session with zero re-prefill and zero host RAM load."""
-    import json
-
+def load_mla_session(
+    session_dir: Path,
+    refresh_interval: Optional[int] = None,
+    *,
+    expected_fingerprint: Optional[dict[str, Any]] = None,
+) -> list[HorizonMLACache]:
+    """Re-open a persisted self-contained MLA NVMe L4 session with lossless state & mid-decode parity."""
     sdir = Path(session_dir)
-    meta = json.loads((sdir / "meta.json").read_text())
+    meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
+    if expected_fingerprint is not None:
+        saved_fp = meta.get("config_fingerprint", {})
+        if isinstance(expected_fingerprint, dict):
+            if "sha256" in expected_fingerprint:
+                if saved_fp.get("sha256") != expected_fingerprint["sha256"]:
+                    raise ValueError(
+                        f"MLA session fingerprint mismatch: expected {expected_fingerprint['sha256']!r}, "
+                        f"got {saved_fp.get('sha256')!r}"
+                    )
+            else:
+                saved_model = saved_fp.get("model", {})
+                for k, v in expected_fingerprint.items():
+                    actual = saved_fp.get(k, saved_model.get(k))
+                    if actual != v:
+                        raise ValueError(
+                            f"MLA session fingerprint mismatch on {k!r}: expected {v!r}, got {actual!r}"
+                        )
+
     npz = np.load(sdir / "state.npz")
     caches: list[HorizonMLACache] = []
 
-    for lm in meta["layers"]:
-        li = int(lm["layer_idx"])
-        if lm["type"] != "hkv_mla":
-            caches.append(None)  # type: ignore[arg-type]
-            continue
-        dp = Path(lm["disk_path"])
-        ri = int(lm["refresh_interval"]) if refresh_interval is None else int(refresh_interval)
-        c = HorizonMLACache(
-            kv_lora_rank=int(lm["d_c"]),
-            qk_rope_head_dim=int(lm["d_pe"]),
-            sink=int(lm["sink"]),
-            hot_window=int(lm["hot_window"]),
-            disk_path=None,  # attach existing fds without O_TRUNC
-            box_block_size=int(lm["box_block_size"]),
-            box_top_blocks=int(lm["box_top_blocks"]),
-            top_tokens=int(lm["top_tokens"]),
-            k_per_query=int(lm["k_per_query"]),
-            expand_lo=int(lm["expand_lo"]),
-            expand_hi=int(lm["expand_hi"]),
-            max_l4_tokens=int(lm["max_l4_tokens"]),
-            refresh_interval=ri,
-            unlink_on_close=False,
-        )
-        _ensure_nofile(4096)
-        c.disk_path = dp
-        c._blk_file = Path(f"{dp}.mla.blk")
-        c._box_file = Path(f"{dp}.mla.box")
-        c._blk_fd = os.open(str(c._blk_file), os.O_RDWR)
-        c._box_fd = os.open(str(c._box_file), os.O_RDWR)
-        _enable_nocache(c._blk_fd)
-        _enable_nocache(c._box_fd)
-        c._owns_fds = True
-        B, dc, dpe = c.box_block_size, c.d_c, c.d_pe
-        c._tail_c = np.empty((B, dc), dtype=np.int8)
-        c._tail_pe = np.empty((B, dpe), dtype=np.int8)
-        c._tail_cs = np.empty((B,), dtype=np.float16)
-        c._tail_ps = np.empty((B,), dtype=np.float16)
-        c._tail_pos = np.full((B,), -1, dtype=np.int32)
+    try:
+        for lm in meta["layers"]:
+            li = int(lm["layer_idx"])
+            if lm["type"] != "hkv_mla":
+                caches.append(None)  # type: ignore[arg-type]
+                continue
+            dp = (sdir / lm["disk_relpath"]) if "disk_relpath" in lm else Path(lm["disk_path"])
+            ri = int(lm["refresh_interval"]) if refresh_interval is None else int(refresh_interval)
+            dt = _str_to_dtype(str(lm.get("dtype", "bfloat16")))
+            enc = lm.get("tensor_encoding")
+            c = HorizonMLACache(
+                kv_lora_rank=int(lm["d_c"]),
+                qk_rope_head_dim=int(lm["d_pe"]),
+                sink=int(lm["sink"]),
+                hot_window=int(lm["hot_window"]),
+                disk_path=None,  # attach existing fds without O_TRUNC
+                box_block_size=int(lm["box_block_size"]),
+                box_top_blocks=int(lm["box_top_blocks"]),
+                top_tokens=int(lm["top_tokens"]),
+                k_per_query=int(lm["k_per_query"]),
+                expand_lo=int(lm["expand_lo"]),
+                expand_hi=int(lm["expand_hi"]),
+                max_l4_tokens=int(lm["max_l4_tokens"]),
+                refresh_interval=ri,
+                dtype=dt,
+                unlink_on_close=False,
+            )
+            _ensure_nofile(4096)
+            c.disk_path = dp
+            c._blk_file = Path(f"{dp}.mla.blk")
+            c._box_file = Path(f"{dp}.mla.box")
+            n_blks = int(lm["n_blocks"])
+            need_blk_bytes = n_blks * c._blk_bytes
+            need_box_bytes = n_blks * c._box_bytes
+            if not c._blk_file.exists() or not c._box_file.exists():
+                raise FileNotFoundError(f"Missing persisted MLA NVMe files for layer {li} at {dp}")
+            if c._blk_file.stat().st_size < need_blk_bytes or c._box_file.stat().st_size < need_box_bytes:
+                raise ValueError(
+                    f"Corrupt/truncated MLA NVMe files for layer {li}: "
+                    f"blk={c._blk_file.stat().st_size} (need {need_blk_bytes}), "
+                    f"box={c._box_file.stat().st_size} (need {need_box_bytes})"
+                )
+            c._blk_fd = os.open(str(c._blk_file), os.O_RDWR)
+            c._box_fd = os.open(str(c._box_file), os.O_RDWR)
+            _enable_nocache(c._blk_fd)
+            _enable_nocache(c._box_fd)
+            c._owns_fds = True
+            B, dc, dpe = c.box_block_size, c.d_c, c.d_pe
+            c._tail_c = np.empty((B, dc), dtype=np.int8)
+            c._tail_pe = np.empty((B, dpe), dtype=np.int8)
+            c._tail_cs = np.empty((B,), dtype=np.float16)
+            c._tail_ps = np.empty((B,), dtype=np.float16)
+            c._tail_pos = np.full((B,), -1, dtype=np.int32)
 
-        c.offset = int(lm["offset"])
-        c.n_sink = int(lm["n_sink"])
-        c.hot_start = int(lm["hot_start"])
-        c._n_cold = int(lm["n_cold"])
-        c._n_blocks = int(lm["n_blocks"])
-        c._tail_n = int(lm["tail_n"])
+            c.offset = int(lm["offset"])
+            c.n_sink = int(lm["n_sink"])
+            c.hot_start = int(lm["hot_start"])
+            c._n_cold = int(lm["n_cold"])
+            c._n_blocks = n_blks
+            c._tail_n = int(lm["tail_n"])
 
-        c.sink_c = mx.array(npz[f"L{li:02d}_sink_c"], dtype=c.dtype)
-        c.sink_pe = mx.array(npz[f"L{li:02d}_sink_pe"], dtype=c.dtype)
-        c.hot_c = mx.array(npz[f"L{li:02d}_hot_c"], dtype=c.dtype)
-        c.hot_pe = mx.array(npz[f"L{li:02d}_hot_pe"], dtype=c.dtype)
-        c.hot_pos = mx.array(npz[f"L{li:02d}_hot_pos"], dtype=mx.int32)
-        if c._tail_n > 0:
-            tn = c._tail_n
-            c._tail_c[:tn] = npz[f"L{li:02d}_tail_c"]
-            c._tail_pe[:tn] = npz[f"L{li:02d}_tail_pe"]
-            c._tail_cs[:tn] = npz[f"L{li:02d}_tail_cs"]
-            c._tail_ps[:tn] = npz[f"L{li:02d}_tail_ps"]
-            c._tail_pos[:tn] = npz[f"L{li:02d}_tail_pos"]
-        caches.append(c)
+            c.sink_c = _lossless_np_to_mx(npz[f"L{li:02d}_sink_c"], c.dtype, enc)
+            c.sink_pe = _lossless_np_to_mx(npz[f"L{li:02d}_sink_pe"], c.dtype, enc)
+            c.hot_c = _lossless_np_to_mx(npz[f"L{li:02d}_hot_c"], c.dtype, enc)
+            c.hot_pe = _lossless_np_to_mx(npz[f"L{li:02d}_hot_pe"], c.dtype, enc)
+            c.hot_pos = mx.array(npz[f"L{li:02d}_hot_pos"], dtype=mx.int32)
+
+            if bool(lm.get("has_dec", False)) and f"L{li:02d}_dec_c" in npz:
+                c._dec_c = _lossless_np_to_mx(npz[f"L{li:02d}_dec_c"], c.dtype, enc)
+                c._dec_pe = _lossless_np_to_mx(npz[f"L{li:02d}_dec_pe"], c.dtype, enc)
+                c._dec_age = int(lm.get("dec_age", 0))
+            else:
+                c._dec_c = None
+                c._dec_pe = None
+                c._dec_age = 0
+
+            if c._tail_n > 0:
+                tn = c._tail_n
+                c._tail_c[:tn] = npz[f"L{li:02d}_tail_c"]
+                c._tail_pe[:tn] = npz[f"L{li:02d}_tail_pe"]
+                c._tail_cs[:tn] = npz[f"L{li:02d}_tail_cs"]
+                c._tail_ps[:tn] = npz[f"L{li:02d}_tail_ps"]
+                c._tail_pos[:tn] = npz[f"L{li:02d}_tail_pos"]
+            caches.append(c)
+    except Exception:
+        for opened in caches:
+            if opened is not None:
+                try:
+                    opened.close()
+                except Exception:
+                    pass
+        raise
+    finally:
+        npz.close()
     return caches

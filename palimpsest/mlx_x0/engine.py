@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence, Union
 
@@ -183,40 +184,40 @@ def load_delta_x2_npz(
     layers that do not benefit from L3 GatedDelta are compiled with `delta_scale = 0.0`
     so they allocate zero L3 state and skip the Metal scan.
     """
-    data = np.load(path)
     out: list[X0LayerParams] = []
-    for li in range(n_layers):
-        p = f"L{li:02d}."
-        b_scale = float(data[p + "beta_scale"][0]) if (p + "beta_scale") in data else 2.0
-        w_k = mx.array(data[p + "w_k"])
-        b_g = mx.array(data[p + "b_gamma"])
-        w_g = mx.array(data[p + "w_gamma"])
-        b_b = mx.array(data[p + "b_beta"])
-        w_b = mx.array(data[p + "w_beta"])
-        d_scale = 1.0
-        if active_layers is not None and li not in active_layers:
-            d_scale = 0.0
-        elif min_rel_reduction > 0.0 and (p + "init_rel") in data and (p + "final_rel") in data:
-            ir = float(data[p + "init_rel"][0])
-            fr = float(data[p + "final_rel"][0])
-            if ir <= 1e-6 or (ir - fr) / ir < min_rel_reduction:
+    with np.load(path) as data:
+        for li in range(n_layers):
+            p = f"L{li:02d}."
+            b_scale = float(data[p + "beta_scale"][0]) if (p + "beta_scale") in data else 2.0
+            w_k = mx.array(data[p + "w_k"])
+            b_g = mx.array(data[p + "b_gamma"])
+            w_g = mx.array(data[p + "w_gamma"])
+            b_b = mx.array(data[p + "b_beta"])
+            w_b = mx.array(data[p + "w_beta"])
+            d_scale = 1.0
+            if active_layers is not None and li not in active_layers:
                 d_scale = 0.0
-        out.append(
-            X0LayerParams(
-                r_wk=w_k,
-                r_wq=mx.array(data[p + "w_q"]),
-                r_wv=mx.array(data[p + "w_v"]) if (p + "w_v") in data else None,
-                r_bgamma=b_g,
-                r_wgamma=w_g,
-                r_bbeta=b_b,
-                r_wbeta=w_b,
-                r_gain=mx.array(data[p + "gain"]),
-                r_beta_scale=b_scale,
-                a_wk=w_k, a_bgamma=b_g, a_wgamma=w_g, a_bbeta=b_b, a_wbeta=w_b, a_beta_scale=b_scale,
-                delta_scale=d_scale,
-                adm_gate=adm_gates[li] if adm_gates is not None else None,
+            elif min_rel_reduction > 0.0 and (p + "init_rel") in data and (p + "final_rel") in data:
+                ir = float(data[p + "init_rel"][0])
+                fr = float(data[p + "final_rel"][0])
+                if ir <= 1e-6 or (ir - fr) / ir < min_rel_reduction:
+                    d_scale = 0.0
+            out.append(
+                X0LayerParams(
+                    r_wk=w_k,
+                    r_wq=mx.array(data[p + "w_q"]),
+                    r_wv=mx.array(data[p + "w_v"]) if (p + "w_v") in data else None,
+                    r_bgamma=b_g,
+                    r_wgamma=w_g,
+                    r_bbeta=b_b,
+                    r_wbeta=w_b,
+                    r_gain=mx.array(data[p + "gain"]),
+                    r_beta_scale=b_scale,
+                    a_wk=w_k, a_bgamma=b_g, a_wgamma=w_g, a_bbeta=b_b, a_wbeta=w_b, a_beta_scale=b_scale,
+                    delta_scale=d_scale,
+                    adm_gate=adm_gates[li] if adm_gates is not None else None,
+                )
             )
-        )
     return out
 
 
@@ -304,8 +305,8 @@ def _span_max_pool_1d(x: mx.array, k: int, right_decay: float = 0.05) -> mx.arra
 
 def _quant_int8_tok(x: mx.array) -> tuple[mx.array, mx.array]:
     """Per-token symmetric int8 quantization. x: (M, d) float32 -> (int8 (M, d), fp16 scale (M, 1))."""
-    amax = mx.maximum(mx.max(mx.abs(x), axis=-1, keepdims=True), 1e-6)
-    scale = (amax / 127.0).astype(mx.float16)
+    amax = mx.max(mx.abs(x), axis=-1, keepdims=True)
+    scale = mx.clip(amax / 127.0, 6e-8, 65504.0).astype(mx.float16)
     q = mx.clip(mx.round(x / scale.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
     return q, scale
 
@@ -322,8 +323,8 @@ def _quant_int4_g32(x: mx.array) -> tuple[mx.array, mx.array]:
     """Real bit-packed symmetric int4 (group_size=32). x: (M, d) -> (uint8 (M, d//2), fp16 (M, d//32))."""
     M, d = x.shape
     xg = x.reshape(M, d // 32, 32)
-    amax = mx.maximum(mx.max(mx.abs(xg), axis=-1, keepdims=True), 1e-6)
-    scale = (amax / 7.0).astype(mx.float16)  # (M, d//32, 1)
+    amax = mx.max(mx.abs(xg), axis=-1, keepdims=True)
+    scale = mx.clip(amax / 7.0, 6e-8, 65504.0).astype(mx.float16)  # (M, d//32, 1)
     q = mx.clip(mx.round(xg / scale.astype(mx.float32)), -7.0, 7.0).astype(mx.int32) + 8  # in [1..15]
     q_flat = q.reshape(M, d // 2, 2).astype(mx.uint8)
     packed = q_flat[:, :, 0] | (q_flat[:, :, 1] << _U8_4)  # (M, d//2) uint8!
@@ -438,6 +439,7 @@ class X0LayerState:
         ]
         self.has_l4 = any(a is not None for a in self.l4_archives)
         self._l4_cache = None
+        self._l4_cache_pos_sets: list[set[int]] = [set() for _ in range(n_kv)]
         self._l4_cache_age: int = 0
 
         # L3: recurrent delta states (stored in delta_state_dtype; Metal kernel computes fp32 in registers)
@@ -512,8 +514,14 @@ class X0LayerState:
         )
         self.t = 0
 
-    def state_bytes(self) -> int:
-        """Exact honest byte count of every persistent state tensor in this layer."""
+    def working_set_bytes(self) -> int:
+        """Exact GPU VRAM bytes currently held by the paged-in L4 decode working set (`_l4_cache`)."""
+        if self._l4_cache is None:
+            return 0
+        return int(sum(int(arr.nbytes) for arr in self._l4_cache if arr is not None))
+
+    def base_state_bytes(self) -> int:
+        """Exact honest byte count of every fixed persistent state tensor (excluding transient `_l4_cache`)."""
         total = 0
         if self.use_delta:
             total += self.S.size * self.S.dtype.size
@@ -552,6 +560,10 @@ class X0LayerState:
         if self.params.adm_gate is not None:
             total += self.n_kv * (self.d_h + 2) * 4
         return int(total)
+
+    def state_bytes(self) -> int:
+        """Exact honest byte count of every live GPU state tensor in this layer (including `_l4_cache`)."""
+        return self.base_state_bytes() + self.working_set_bytes()
 
     def l4_host_bytes(self) -> int:
         """Exact honest byte count of L4 cold archive resident in host RAM."""
@@ -623,7 +635,13 @@ class X0LayerState:
         if not any_toks:
             return None
         q_np = np.array(q_rot.astype(mx.float32))
+        l4_cfg = self.cfg.l4_cfg
+        elo = int(l4_cfg.expand_lo) if l4_cfg is not None else 0
+        ehi = int(l4_cfg.expand_hi) if l4_cfg is not None else 0
+        span_w = max(1, ehi - elo + 1)
+        cfg_kpq = int(l4_cfg.k_per_query) if l4_cfg is not None else int(top_tokens)
         k_l, v_l, ks_l, vs_l, pos_l = [], [], [], [], []
+        pos_sets: list[set[int]] = [set() for _ in range(G)]
         offs = [0]
         for g in range(G):
             arch = self.l4_archives[g]
@@ -631,13 +649,17 @@ class X0LayerState:
                 offs.append(offs[-1])
                 continue
             qg = q_np[g * N_REP : (g + 1) * N_REP].reshape(-1, self.d_h)
-            res = arch.query_top_tokens(qg, top_tokens=top_tokens)
+            n_rows = max(1, int(qg.shape[0]))
+            k_pq = max(1, min(cfg_kpq, max(1, int(top_tokens) // (n_rows * span_w))))
+            res = arch.query_per_head_topk_union(qg, k_per_q=k_pq, expand_lo=elo, expand_hi=ehi)
             if res is None:
                 offs.append(offs[-1])
                 continue
             pk, pv, pks, pvs, ppos = res
             k_l.append(pk); v_l.append(pv); ks_l.append(pks); vs_l.append(pvs); pos_l.append(ppos)
+            pos_sets[g] = set(ppos.tolist())
             offs.append(offs[-1] + int(pk.shape[0]))
+        self._l4_cache_pos_sets = pos_sets
         if offs[-1] == 0:
             return None
         return (
@@ -714,10 +736,12 @@ class X0LayerState:
         k_rot: mx.array,  # (G, C, d) float32 or bfloat16
         v: mx.array,      # (G, C, d) float32 or bfloat16
         query_l4: bool = False,
+        scale: Optional[float] = None,
     ) -> mx.array:
         H, C, d = q_raw.shape
         G, N_REP = self.n_kv, self.n_rep
         p = self.params
+        attn_scale = float(d ** -0.5) if scale is None else float(scale)
 
         # 1. L3: Gated-Delta read track
         if self.use_delta:
@@ -786,6 +810,10 @@ class X0LayerState:
             and self.l2_bits == 8
             and self.sdtype == mx.bfloat16
             and not use_sharp
+            and (not self.any_hh)
+            and (0 < self.d_h <= 256)
+            and (self.d_h % 32 == 0)
+            and (self.n_q % self.n_kv == 0)
         )
         if can_flash:
             dedupe_cut_int = max(0, t0 - n_rg - n_med)
@@ -822,6 +850,7 @@ class X0LayerState:
                 l4_vs=l4_pack[3] if l4_pack is not None else None,
                 l4_pos=l4_pack[4] if l4_pack is not None else None,
                 l4_off=l4_pack[5] if l4_pack is not None else None,
+                scale=attn_scale,
             )
             chunk_hh = mx.zeros((G, 1), dtype=mx.float32)
         else:
@@ -839,8 +868,10 @@ class X0LayerState:
             k_rot_f = k_rot.astype(mx.float32)
             v_f = v.astype(mx.float32)
 
-            # Optional L4 demand-paging on tail query prefill chunks OR L4-guided streaming prefill!
+            # Optional L4 demand-paging on query prefill chunks OR L4-guided streaming prefill,
+            # with exact per-query causal candidate masks (zero future-token leakage!)
             l4_chunk_pages: list[Optional[tuple]] = [None] * G
+            l4_chunk_masks: list[Optional[np.ndarray]] = [None] * G
             l4_guide = bool(
                 (not query_l4)
                 and self.has_l4
@@ -849,28 +880,38 @@ class X0LayerState:
                 and C > 1
             )
             if query_l4 and self.has_l4 and self.cfg.l4_cfg is not None:
-                q_tail_n = min(C, 64)
-                q_tail_np = np.array(q_rot_f[:, C - q_tail_n :, :])
+                q_all_np = np.array(q_rot_f)  # (H, C, d)
                 k_pq = int(self.cfg.l4_cfg.k_per_query)
                 elo = int(self.cfg.l4_cfg.expand_lo)
                 ehi = int(self.cfg.l4_cfg.expand_hi)
                 for g in range(G):
                     arch = self.l4_archives[g]
                     if arch is not None and arch.n_tokens() > 0:
-                        qg_full = q_tail_np[g * N_REP : (g + 1) * N_REP].reshape(-1, d)
-                        l4_chunk_pages[g] = arch.query_per_head_topk_union(
-                            qg_full, k_per_q=k_pq, expand_lo=elo, expand_hi=ehi
+                        qg_3d = q_all_np[g * N_REP : (g + 1) * N_REP]  # (N_REP, C, d)
+                        res_c = arch.query_per_token_causal(
+                            qg_3d, k_per_q=k_pq, expand_lo=elo, expand_hi=ehi
                         )
+                        if res_c is not None:
+                            l4_chunk_pages[g] = res_c[:5]
+                            l4_chunk_masks[g] = res_c[5]
             elif l4_guide:
-                # Sample up to 4 un-pooled representative query positions across the chunk (preserves RoPE phase!)
+                # Sample causal anchor positions across the chunk; token i only attends to latest anchor <= i!
                 stride_q = max(1, C // 4)
-                q_rep_np = np.array(q_rot_f[:, ::stride_q, :])
+                anchor_idxs = list(range(0, C, stride_q))
+                q_rep_np = np.array(q_rot_f[:, anchor_idxs, :])  # (H, n_anchors, d)
                 top_g = int(self.cfg.l4_cfg.l4_guide_tokens)
+                k_guide = max(1, top_g // max(1, N_REP))
+                tok_to_anchor = np.arange(C, dtype=np.int32) // stride_q
                 for g in range(G):
                     arch = self.l4_archives[g]
                     if arch is not None and arch.n_tokens() > 0:
-                        qg_rep = q_rep_np[g * N_REP : (g + 1) * N_REP].reshape(-1, d)
-                        l4_chunk_pages[g] = arch.query_top_tokens(qg_rep, top_tokens=top_g)
+                        qg_rep = q_rep_np[g * N_REP : (g + 1) * N_REP]  # (N_REP, n_anchors, d)
+                        res_c = arch.query_per_token_causal(
+                            qg_rep, k_per_q=k_guide, expand_lo=0, expand_hi=0
+                        )
+                        if res_c is not None:
+                            l4_chunk_pages[g] = res_c[:5]
+                            l4_chunk_masks[g] = res_c[5][tok_to_anchor]
 
             sub_parts = []
             med_hh_new = []
@@ -918,7 +959,10 @@ class X0LayerState:
                     kp_l.append(_dequant_int8_tok(mx.array(pk4), mx.array(pks4)[:, None]))
                     vp_l.append(_dequant_int8_tok(mx.array(pv4), mx.array(pvs4)[:, None]))
                     ppos4_mx = mx.array(ppos4)
-                    mp_l.append((ppos4_mx[None, :] >= self.SINK) & (ppos4_mx[None, :] < dedupe_cut[:, None]))
+                    l4_valid = (ppos4_mx[None, :] >= self.SINK) & (ppos4_mx[None, :] < dedupe_cut[:, None])
+                    if l4_chunk_masks[g] is not None:
+                        l4_valid = l4_valid & mx.array(l4_chunk_masks[g], dtype=mx.bool_)
+                    mp_l.append(l4_valid)
                 if n_med > 0:
                     if self.l2_bits == 4:
                         kp_l.append(_dequant_int4_g32(self.med_k[g], self.med_ks[g]))
@@ -949,7 +993,7 @@ class X0LayerState:
                         qg[None].astype(mx.bfloat16),
                         Kg[None, None].astype(mx.bfloat16),
                         Vg[None, None].astype(mx.bfloat16),
-                        scale=float(d ** -0.5),
+                        scale=attn_scale,
                         mask=mask_sdpa,
                     )[0].astype(mx.float32)
                     sub_parts.append(og)
@@ -959,9 +1003,9 @@ class X0LayerState:
                     continue
 
                 if fast_bf16_attn:
-                    logits = mx.matmul(qg.astype(mx.bfloat16), Kg.astype(mx.bfloat16).T).astype(mx.float32) * (d ** -0.5)
+                    logits = mx.matmul(qg.astype(mx.bfloat16), Kg.astype(mx.bfloat16).T).astype(mx.float32) * attn_scale
                 else:
-                    logits = mx.matmul(qg, Kg.T) * (d ** -0.5)  # (N_REP, C, P)
+                    logits = mx.matmul(qg, Kg.T) * attn_scale  # (N_REP, C, P)
                 if use_sharp:
                     logits = logits * p.eta[hs][:, None, None]
                     b_l = []
@@ -1139,16 +1183,24 @@ class X0LayerState:
             if do_promote:
                 prom_valid = prom_pos >= self.SINK
                 self._l2_dirty = True
-                self._l4_cache = None
+                ref_int = max(1, int(self.cfg.l4_cfg.refresh_interval)) if (self.cfg.l4_cfg is not None) else 1
+                l4_invalidated = bool(self._l4_cache is not None and ref_int <= 1)
                 for g in range(G):
                     n_ep = self.K_ep_g[g]
                     n_hh = self.K_hh_g[g]
-                    if n_ep == 0 and n_hh == 0:
+                    arch = self.l4_archives[g]
+                    if n_ep == 0 and n_hh == 0 and arch is None:
                         continue
                     ex_k_s, ex_ks = prom_k[g], prom_ks[g]
                     ex_v_s, ex_vs = prom_v[g], prom_vs[g]
-                    arch = self.l4_archives[g]
                     ev_ep_k = ev_ep_v = ev_ep_ks = ev_ep_vs = ev_ep_pos = None
+
+                    if n_ep == 0 and n_hh == 0 and arch is not None:
+                        ev_ep_k = ex_k_s
+                        ev_ep_v = ex_v_s
+                        ev_ep_ks = ex_ks
+                        ev_ep_vs = ex_vs
+                        ev_ep_pos = prom_pos
 
                     if n_ep > 0:
                         ex_ep_g = mx.where(prom_valid, prom_ep[g], -1e30)
@@ -1171,7 +1223,17 @@ class X0LayerState:
                             is_dup = mx.max(sim_ep, axis=-1) > self.cfg.dedup_thresh
                             ex_ep_g = mx.where(is_dup, -1e30, ex_ep_g)
                         if self.cfg.ep_decay < 1.0:
-                            self.ep_score[g] = mx.where(self.ep_pos[g] >= self.SINK, self.ep_score[g] * (self.cfg.ep_decay ** (C / 128.0)), -1e30)
+                            if self.cfg.ep_score_mode == "gate":
+                                decay_log = float((C / 128.0) * math.log(max(self.cfg.ep_decay, 1e-12)))
+                                decayed = mx.maximum(self.ep_score[g] + decay_log, -1e29)
+                            else:
+                                decay_f = float(self.cfg.ep_decay ** (C / 128.0))
+                                decayed = mx.where(
+                                    self.ep_score[g] >= 0.0,
+                                    self.ep_score[g] * decay_f,
+                                    mx.maximum(self.ep_score[g] / max(decay_f, 1e-12), -1e29),
+                                )
+                            self.ep_score[g] = mx.where(self.ep_pos[g] >= self.SINK, decayed, -1e30)
                         cand_k = mx.concatenate([self.ep_k[g], ex_k_s], axis=0)
                         cand_v = mx.concatenate([self.ep_v[g], ex_v_s], axis=0)
                         cand_pos = mx.concatenate([self.ep_pos[g], prom_pos], axis=0)
@@ -1198,14 +1260,17 @@ class X0LayerState:
                     ev_hh_k = ev_hh_v = ev_hh_ks = ev_hh_vs = ev_hh_pos = None
                     if n_hh > 0:
                         ex_hh_g = mx.where(prom_valid, prom_hh[g], -1e30)
+                        ex_hh_pos = mx.where(prom_valid, prom_pos, mx.array(-1, dtype=mx.int32))
                         if n_ep > 0:
                             in_ep = mx.any(prom_pos[:, None] == self.ep_pos[g][None, :], axis=-1)
                             ex_hh_g = mx.where(in_ep, -1e30, ex_hh_g)
+                            ex_hh_pos = mx.where(in_ep, mx.array(-1, dtype=mx.int32), ex_hh_pos)
                             hh_dup = mx.any((self.hh_pos[g][:, None] == self.ep_pos[g][None, :]) & (self.hh_pos[g][:, None] >= 0), axis=-1)
                             self.hh_score[g] = mx.where(hh_dup, -1e30, self.hh_score[g])
+                            self.hh_pos[g] = mx.where(hh_dup, mx.array(-1, dtype=mx.int32), self.hh_pos[g])
                         cand_k = mx.concatenate([self.hh_k[g], ex_k_s], axis=0)
                         cand_v = mx.concatenate([self.hh_v[g], ex_v_s], axis=0)
-                        cand_pos = mx.concatenate([self.hh_pos[g], prom_pos], axis=0)
+                        cand_pos = mx.concatenate([self.hh_pos[g], ex_hh_pos], axis=0)
                         cand_sc = mx.concatenate([self.hh_score[g], ex_hh_g], axis=0)
                         part_h = mx.argpartition(-cand_sc, n_hh)
                         order = part_h[:n_hh]
@@ -1233,6 +1298,9 @@ class X0LayerState:
                             live_l2.update(int(x) for x in np.array(self.ep_pos[g]).tolist() if x >= self.SINK)
                         if n_hh > 0:
                             live_l2.update(int(x) for x in np.array(self.hh_pos[g]).tolist() if x >= self.SINK)
+                        if (not l4_invalidated) and self._l4_cache is not None and self._l4_cache_pos_sets[g]:
+                            if self._l4_cache_pos_sets[g] & live_l2:
+                                l4_invalidated = True
                         sp_k, sp_v, sp_ks, sp_vs, sp_p = [], [], [], [], []
                         seen_sp: set[int] = set()
                         for ek, ev, eks, evs, ep in (
@@ -1261,6 +1329,10 @@ class X0LayerState:
                                 np.concatenate(sp_vs, axis=0) if len(sp_vs) > 1 else sp_vs[0],
                                 np.concatenate(sp_p, axis=0) if len(sp_p) > 1 else sp_p[0],
                             )
+                if l4_invalidated:
+                    self._l4_cache = None
+                    self._l4_cache_pos_sets = [set() for _ in range(G)]
+                    self._l4_cache_age = 0
 
             self.ring_k = comb_k[:, n_exit:, :]
             self.ring_v = comb_v[:, n_exit:, :]
@@ -1289,28 +1361,54 @@ class X0LayerState:
                 tail = mx.concatenate([prev[:, head_sz:, :], kn], axis=1)[:, -tail_sz:, :]
                 self._bank_raw_k = mx.concatenate([head, tail], axis=1)
 
-        # Cache query-prefill L4 working set for subsequent C==1 FlashDecode steps (0 L4 re-scans during decode!)
-        if (not can_flash) and query_l4 and self.has_l4 and any(p4 is not None for p4 in l4_chunk_pages):
-            k_l, v_l, ks_l, vs_l, pos_l = [], [], [], [], []
-            offs = [0]
-            for g in range(G):
-                p4 = l4_chunk_pages[g]
-                if p4 is None or int(p4[0].shape[0]) == 0:
-                    offs.append(offs[-1])
-                    continue
-                pk4, pv4, pks4, pvs4, ppos4 = p4
-                k_l.append(pk4); v_l.append(pv4); ks_l.append(pks4); vs_l.append(pvs4); pos_l.append(ppos4)
-                offs.append(offs[-1] + int(pk4.shape[0]))
-            if offs[-1] > 0:
-                self._l4_cache = (
-                    mx.array(np.concatenate(k_l, axis=0)),
-                    mx.array(np.concatenate(v_l, axis=0)),
-                    mx.array(np.concatenate(ks_l, axis=0)),
-                    mx.array(np.concatenate(vs_l, axis=0)),
-                    mx.array(np.concatenate(pos_l, axis=0)),
-                    mx.array(offs, dtype=mx.int32),
-                )
+        # Cache query-prefill final-token L4 working set for subsequent C==1 FlashDecode steps;
+        # invalidate any stale _l4_cache when a multi-token non-query chunk (C > 1, query_l4=False) runs.
+        if (not can_flash) and query_l4 and self.has_l4:
+            if any(p4 is not None for p4 in l4_chunk_pages):
+                k_l, v_l, ks_l, vs_l, pos_l = [], [], [], [], []
+                pos_sets: list[set[int]] = [set() for _ in range(G)]
+                offs = [0]
+                for g in range(G):
+                    p4 = l4_chunk_pages[g]
+                    if p4 is None or int(p4[0].shape[0]) == 0:
+                        offs.append(offs[-1])
+                        continue
+                    pk4, pv4, pks4, pvs4, ppos4 = p4
+                    if l4_chunk_masks[g] is not None:
+                        last_keep = np.flatnonzero(l4_chunk_masks[g][-1])
+                        if last_keep.size == 0:
+                            offs.append(offs[-1])
+                            continue
+                        pk4 = pk4[last_keep]
+                        pv4 = pv4[last_keep]
+                        pks4 = pks4[last_keep]
+                        pvs4 = pvs4[last_keep]
+                        ppos4 = ppos4[last_keep]
+                    k_l.append(pk4); v_l.append(pv4); ks_l.append(pks4); vs_l.append(pvs4); pos_l.append(ppos4)
+                    pos_sets[g] = set(ppos4.tolist())
+                    offs.append(offs[-1] + int(pk4.shape[0]))
+                self._l4_cache_pos_sets = pos_sets
+                if offs[-1] > 0:
+                    self._l4_cache = (
+                        mx.array(np.concatenate(k_l, axis=0)),
+                        mx.array(np.concatenate(v_l, axis=0)),
+                        mx.array(np.concatenate(ks_l, axis=0)),
+                        mx.array(np.concatenate(vs_l, axis=0)),
+                        mx.array(np.concatenate(pos_l, axis=0)),
+                        mx.array(offs, dtype=mx.int32),
+                    )
+                    self._l4_cache_age = 0
+                else:
+                    self._l4_cache = None
+                    self._l4_cache_age = 0
+            else:
+                self._l4_cache = None
+                self._l4_cache_pos_sets = [set() for _ in range(G)]
                 self._l4_cache_age = 0
+        elif C > 1 and not query_l4 and self._l4_cache is not None:
+            self._l4_cache = None
+            self._l4_cache_pos_sets = [set() for _ in range(G)]
+            self._l4_cache_age = 0
 
         if delta_out is not None:
             if self.cfg.delta_rel_cap > 0.0:
@@ -1402,6 +1500,9 @@ class PalimpsestMLXModel:
     def total_state_bytes(self, states: list[X0LayerState]) -> int:
         return sum(s.state_bytes() for s in states)
 
+    def total_working_set_bytes(self, states: list[X0LayerState]) -> int:
+        return sum(s.working_set_bytes() for s in states)
+
     def total_l4_host_bytes(self, states: list[X0LayerState]) -> int:
         return sum(s.l4_host_bytes() for s in states)
 
@@ -1425,6 +1526,13 @@ class PalimpsestMLXModel:
         return_logits: bool = True,
         logits_from: int = 0,
     ) -> Optional[mx.array]:
+        eff_l2_bits = 8 if (self.cfg.l2_int8 and self.cfg.l2_bits == 16) else int(self.cfg.l2_bits)
+        if eff_l2_bits != 8:
+            raise ValueError(
+                f"prefill_layerwise_l4 requires 8-bit L2/L4 quantization (l2_bits=8 or l2_int8=True), got l2_bits={eff_l2_bits}"
+            )
+        if self.cfg.l4_cfg is None or not self.cfg.l4_cfg.enabled:
+            raise ValueError("prefill_layerwise_l4 requires cfg.l4_cfg.enabled=True")
         m = self.model.model
         B, C = token_ids.shape
         assert B == 1
@@ -1448,7 +1556,8 @@ class PalimpsestMLXModel:
                 v = attn.v_proj(x).reshape(1, C, self.n_kv, self.d_h).transpose(0, 2, 1, 3)
                 q_rot = attn.rope(q_raw, offset=offset)
                 k_rot = attn.rope(k_raw, offset=offset)
-                o = states[li].forward_chunk(q_raw[0], k_raw[0], q_rot[0], k_rot[0], v[0], query_l4=return_logits)
+                attn_scale = float(getattr(attn, "scale", self.d_h ** -0.5))
+                o = states[li].forward_chunk(q_raw[0], k_raw[0], q_rot[0], k_rot[0], v[0], query_l4=return_logits, scale=attn_scale)
                 o_flat = o.transpose(1, 0, 2).reshape(1, C, -1).astype(cd)
                 h = h + attn.o_proj(o_flat)
                 xn = mx.fast.rms_norm(h, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps)
@@ -1476,7 +1585,8 @@ class PalimpsestMLXModel:
             v = attn.v_proj(x).astype(mx.float32).reshape(1, C, self.n_kv, self.d_h).transpose(0, 2, 1, 3)
             q_rot = attn.rope(q_raw, offset=offset)
             k_rot = attn.rope(k_raw, offset=offset)
-            o = states[li].forward_chunk(q_raw[0], k_raw[0], q_rot[0], k_rot[0], v[0], query_l4=return_logits)
+            attn_scale = float(getattr(attn, "scale", self.d_h ** -0.5))
+            o = states[li].forward_chunk(q_raw[0], k_raw[0], q_rot[0], k_rot[0], v[0], query_l4=return_logits, scale=attn_scale)
             o_flat = o.transpose(1, 0, 2).reshape(1, C, -1).astype(self.compute_dtype)
             h = h + attn.o_proj(o_flat).astype(mx.float32)
             xn = mx.fast.rms_norm(h, layer.post_attention_layernorm.weight.astype(mx.float32), layer.post_attention_layernorm.eps).astype(self.compute_dtype)
@@ -1502,6 +1612,13 @@ class PalimpsestMLXModel:
         streams evicted int8 K/V into Host RAM L4 archives on tomography-selected retrieval groups,
         then frees the layer's transient KV buffer before advancing to the next layer.
         """
+        eff_l2_bits = 8 if (self.cfg.l2_int8 and self.cfg.l2_bits == 16) else int(self.cfg.l2_bits)
+        if eff_l2_bits != 8:
+            raise ValueError(
+                f"prefill_layerwise_l4 requires 8-bit L2/L4 quantization (l2_bits=8 or l2_int8=True), got l2_bits={eff_l2_bits}"
+            )
+        if self.cfg.l4_cfg is None or not self.cfg.l4_cfg.enabled:
+            raise ValueError("prefill_layerwise_l4 requires cfg.l4_cfg.enabled=True")
         m = self.model.model
         B, T = token_ids.shape
         assert B == 1
@@ -1580,9 +1697,9 @@ class PalimpsestMLXModel:
                     b1 = min(b0 + 8192, mid_hi)
                     kf = K_l[0, :, b0:b1, :].astype(mx.float32)
                     vf = V_l[0, :, b0:b1, :].astype(mx.float32)
-                    ks_c = (mx.maximum(mx.max(mx.abs(kf), axis=-1, keepdims=True), 1e-6) / 127.0).astype(mx.float16)
+                    ks_c = mx.clip(mx.max(mx.abs(kf), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
                     ki_c = mx.clip(mx.round(kf / ks_c.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
-                    vs_c = (mx.maximum(mx.max(mx.abs(vf), axis=-1, keepdims=True), 1e-6) / 127.0).astype(mx.float16)
+                    vs_c = mx.clip(mx.max(mx.abs(vf), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
                     vi_c = mx.clip(mx.round(vf / vs_c.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
                     mx.eval(ki_c, ks_c, vi_c, vs_c)
                     pos_blk = np.arange(b0, b1, dtype=np.int32)
@@ -1633,7 +1750,8 @@ class PalimpsestMLXModel:
                     if getattr(attn, "q_norm", None) is not None:
                         qc_raw = attn.q_norm(qc_raw)
                     qc = attn.rope(qc_raw.transpose(0, 2, 1, 3), offset=c0)
-                    o = mx.fast.scaled_dot_product_attention(qc, K_l[:, :, :c1, :], V_l[:, :, :c1, :], scale=inv_sq, mask="causal")
+                    layer_scale = float(getattr(attn, "scale", inv_sq))
+                    o = mx.fast.scaled_dot_product_attention(qc, K_l[:, :, :c1, :], V_l[:, :, :c1, :], scale=layer_scale, mask="causal")
                     hc = hc + attn.o_proj(o.transpose(0, 2, 1, 3).reshape(1, c1 - c0, -1))
                     xn = mx.fast.rms_norm(hc, layer.post_attention_layernorm.weight, layer.post_attention_layernorm.eps)
                     hc = hc + layer.mlp(xn)
@@ -1657,12 +1775,15 @@ class PalimpsestMLXModel:
         states: Optional[list[X0LayerState]] = None,
     ) -> tuple[mx.array, list[X0LayerState]]:
         T = token_ids.shape[1]
+        eff_l2_bits = 8 if (self.cfg.l2_int8 and self.cfg.l2_bits == 16) else int(self.cfg.l2_bits)
         if (
             states is None
             and self.cfg.l4_cfg is not None
             and self.cfg.l4_cfg.enabled
             and self.cfg.l4_cfg.layer_prefill
             and T > 1024
+            and eval_start >= 512
+            and eff_l2_bits == 8
         ):
             tail_n = min(64, max(1, T - eval_start + 48))
             split = max(512, min(eval_start, T - tail_n))
@@ -1708,9 +1829,15 @@ class PalimpsestMLXModel:
                 mx.eval(*ev)
         T = token_ids.shape[1]
         lgs = []
-        for p in range(eval_start, T):
+        for step, p in enumerate(range(eval_start, T)):
             lg = self.forward_chunk(token_ids[:, p : p + 1], states, return_logits=True, logits_from=0)
-            mx.eval(lg)
+            if (step + 1) % 16 == 0:
+                ev = [lg]
+                for s in states:
+                    ev.extend(s.eval_tensors())
+                mx.eval(*ev)
+            else:
+                mx.eval(lg)
             lgs.append(lg[0, 0])
         return mx.stack(lgs, axis=0)[None], states
 
@@ -1727,9 +1854,15 @@ class PalimpsestMLXModel:
         out = [nxt]
         if stop_token_ids and nxt in stop_token_ids:
             return out, states
-        for _ in range(max_new_tokens - 1):
+        for step in range(max_new_tokens - 1):
             logits = self.forward_chunk(mx.array([[nxt]], dtype=mx.int32), states, return_logits=True, logits_from=0)
-            mx.eval(logits)
+            if (step + 1) % 16 == 0:
+                ev = [logits]
+                for s in states:
+                    ev.extend(s.eval_tensors())
+                mx.eval(*ev)
+            else:
+                mx.eval(logits)
             nxt = int(mx.argmax(logits[0, -1]).item())
             out.append(nxt)
             if stop_token_ids and nxt in stop_token_ids:
