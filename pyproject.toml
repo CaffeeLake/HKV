@@ -4,16 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "horizonkv"
-version = "0.1.0"
-description = "Constant-VRAM and Constant-Host-RAM attention for frozen Transformers and MoEs via tomography-compiled tiered KV, fused Metal int8 FlashDecoding, and NVMe Direct-I/O L4 virtual attention."
+version = "0.2.0"
+description = "Constant-VRAM and Constant-Host-RAM attention for frozen Transformers, MoEs, and MLAs via tomography-compiled tiered KV, fused Metal int8 FlashDecoding, and NVMe Direct-I/O L4 virtual attention."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-    "mlx>=0.24.0",
-    "mlx-lm>=0.24.0",
+    "mlx>=0.24.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "mlx-lm>=0.24.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "numpy>=1.26.0",
-    "torch>=2.2.0",
     "transformers>=4.45.0",
     "datasets>=2.18.0",
     "huggingface-hub>=0.24.0",
@@ -23,11 +22,23 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+cuda = [
+    "torch>=2.2.0",
+]
+legacy-torch = [
+    "torch>=2.2.0",
+]
+
+[project.scripts]
+hkv = "horizonkv.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["palimpsest*"]
+include = ["horizonkv*", "palimpsest*"]
 exclude = ["tests*", "scripts*", "reports*", "runs*", "data*"]
+
+[tool.setuptools.package-data]
+"horizonkv.sitehook" = ["*.py"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

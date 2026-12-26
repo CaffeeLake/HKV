@@ -21,7 +21,6 @@ from typing import Any, Literal, Optional, Sequence, Union
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-import torch
 
 from palimpsest.mlx_x0.admission_gate import (
     LayerAdmissionGate,
@@ -104,7 +103,7 @@ class X0Config:
     l4_cfg: Optional[L4Config] = None  # optional L4 tomography-filtered demand-paged cold archive
 
 
-def _t2mx(t: torch.Tensor) -> mx.array:
+def _t2mx(t: Any) -> mx.array:
     return mx.array(t.detach().float().cpu().numpy())
 
 
@@ -116,6 +115,8 @@ def load_stageH_layer_params(
     adm_suffix: str = "delta_localsink",
 ) -> list[X0LayerParams]:
     """Load PyTorch Stage-H fitter & SharpParams checkpoints directly into MLX."""
+    import torch
+
     out: list[X0LayerParams] = []
     for li in range(n_layers):
         rf = torch.load(fits_dir / f"L{li:02d}_{read_suffix}.pt", weights_only=True, map_location="cpu")
@@ -221,6 +222,8 @@ def load_delta_x2_npz(
 
 def apply_torch_backbone_patch_to_mlx(mlx_model: Any, patch_path: Path) -> None:
     """Fold a Stage-H PyTorch LoRA + RMSNorm backbone patch directly into an MLX Qwen2 model."""
+    import torch
+
     payload = torch.load(patch_path, weights_only=True, map_location="cpu")
     alpha = float(payload["alpha"])
     r = int(payload["r"])
@@ -836,8 +839,15 @@ class X0LayerState:
             k_rot_f = k_rot.astype(mx.float32)
             v_f = v.astype(mx.float32)
 
-            # Optional L4 demand-paging on tail query prefill chunks (un-pooled Per-Query-Head Top-K Union!)
+            # Optional L4 demand-paging on tail query prefill chunks OR L4-guided streaming prefill!
             l4_chunk_pages: list[Optional[tuple]] = [None] * G
+            l4_guide = bool(
+                (not query_l4)
+                and self.has_l4
+                and self.cfg.l4_cfg is not None
+                and self.cfg.l4_cfg.l4_prefill_guide
+                and C > 1
+            )
             if query_l4 and self.has_l4 and self.cfg.l4_cfg is not None:
                 q_tail_n = min(C, 64)
                 q_tail_np = np.array(q_rot_f[:, C - q_tail_n :, :])
@@ -851,6 +861,16 @@ class X0LayerState:
                         l4_chunk_pages[g] = arch.query_per_head_topk_union(
                             qg_full, k_per_q=k_pq, expand_lo=elo, expand_hi=ehi
                         )
+            elif l4_guide:
+                # Sample up to 4 un-pooled representative query positions across the chunk (preserves RoPE phase!)
+                stride_q = max(1, C // 4)
+                q_rep_np = np.array(q_rot_f[:, ::stride_q, :])
+                top_g = int(self.cfg.l4_cfg.l4_guide_tokens)
+                for g in range(G):
+                    arch = self.l4_archives[g]
+                    if arch is not None and arch.n_tokens() > 0:
+                        qg_rep = q_rep_np[g * N_REP : (g + 1) * N_REP].reshape(-1, d)
+                        l4_chunk_pages[g] = arch.query_top_tokens(qg_rep, top_tokens=top_g)
 
             sub_parts = []
             med_hh_new = []

@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from palimpsest.common import REPORTS
+REPORTS = Path(__file__).resolve().parent.parent.parent / "reports"
 
 DEFAULT_BUDGET = 28 * 128  # 3,584 slots -> exact same 14.2 MiB state as uniform K=128
 

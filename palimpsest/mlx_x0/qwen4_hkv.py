@@ -118,9 +118,7 @@ class HorizonQwen4LayerCache:
         )
         self._idx_dtype = np.dtype(
             [
-                ("bk", np.int8, (Di,)),
-                ("bs", np.float16),
-                ("pad", np.uint16),
+                ("bk", np.float16, (Di,)),
             ],
             align=False,
         )
@@ -252,11 +250,9 @@ class HorizonQwen4LayerCache:
         vs = (mx.maximum(mx.max(mx.abs(vf), axis=-1, keepdims=True), 1e-6) / 127.0).astype(mx.float16)
         vi = mx.clip(mx.round(vf / vs.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
 
-        # Per-block symmetric int8 quantization of compressed QSAIndexer keys
-        bf = idx_blk[0].astype(mx.float32)  # (nb, Di)
-        bs = (mx.maximum(mx.max(mx.abs(bf), axis=-1, keepdims=True), 1e-6) / 127.0).astype(mx.float16)
-        bi = mx.clip(mx.round(bf / bs.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
-        mx.eval(ki, ks, vi, vs, bi, bs)
+        # Exact fp16 storage of compressed QSAIndexer keys (zero rank drift across 262,144 blocks at 1M!)
+        bf = idx_blk[0].astype(mx.float16)  # (nb, Di)
+        mx.eval(ki, ks, vi, vs, bf)
 
         kv_rec = np.empty((nb,), dtype=self._kv_dtype)
         kv_rec["k"] = np.array(ki)
@@ -265,9 +261,7 @@ class HorizonQwen4LayerCache:
         kv_rec["vs"] = np.array(vs)[..., 0]
 
         idx_rec = np.empty((nb,), dtype=self._idx_dtype)
-        idx_rec["bk"] = np.array(bi)
-        idx_rec["bs"] = np.array(bs)[:, 0]
-        idx_rec["pad"] = 0
+        idx_rec["bk"] = np.array(bf)
 
         if self.is_disk:
             os.pwrite(self._kv_fd, kv_rec.tobytes(), self.n_blocks * self._kv_bytes)
@@ -368,41 +362,49 @@ class HorizonQwen4Attention(nn.Module):
         offset: int,
         S: int,
         chunk_blocks: int = 32768,
+        q_chunk: int = 128,
     ) -> tuple[mx.array, mx.array]:
-        """Exact bit-faithful QSAIndexer scoring streamed directly from NVMe idx.blk!"""
+        """Exact bit-faithful QSAIndexer scoring streamed directly from NVMe idx.blk in O(1) GPU RAM!"""
         r = indexer.compress_ratio
         n_blocks = cache.n_blocks
-        n_complete = (offset + 1 + mx.arange(S)) // r  # (S,)
-        all_visible = (offset + 1) >= (n_blocks * r)
-        n_complete_2d = mx.broadcast_to(n_complete[None, :], (1, S))
-
         k_top = min(indexer.block_topk, n_blocks)
         inv_sq = 1.0 / math.sqrt(indexer.head_dim)
-        best = ids = None
+
+        # Keep transient score tensor strictly O(1) (~32 MiB) by chunking S along q_chunk=128
+        best_parts: list[mx.array | None] = [None] * ((S + q_chunk - 1) // q_chunk)
+        ids_parts: list[mx.array | None] = [None] * len(best_parts)
+
         for b0 in range(0, n_blocks, chunk_blocks):
             b1 = min(b0 + chunk_blocks, n_blocks)
             recs = cache.read_idx_range(b0, b1)
-            bk_i8 = mx.array(recs["bk"])
-            bs_f16 = mx.array(recs["bs"])[:, None]
-            kb = (bk_i8.astype(mx.float32) * bs_f16.astype(mx.float32))  # (cnt, Di)
-            scores = mx.matmul(q_i, kb[None, None].swapaxes(-1, -2))     # (1, H_idx, S, cnt)
-            scores = mx.maximum(scores, 0.0).sum(axis=1) * inv_sq        # (1, S, cnt)
-            cols = mx.arange(b0, b1, dtype=mx.int32)
-            if not all_visible:
-                scores = mx.where(cols < n_complete_2d[..., None], scores, -mx.inf)
-            cols = mx.broadcast_to(cols, scores.shape)
-            if best is not None:
-                scores = mx.concatenate([best, scores], axis=-1)
-                cols = mx.concatenate([ids, cols], axis=-1)
-            k_c = min(k_top, int(scores.shape[-1]))
-            if k_c >= int(scores.shape[-1]):
-                best, ids = scores, cols
-            else:
-                top = mx.argpartition(-scores, k_c - 1, axis=-1)[..., :k_c]
-                best = mx.take_along_axis(scores, top, axis=-1)
-                ids = mx.take_along_axis(cols, top, axis=-1)
-            mx.eval(best, ids)
-        return ids, best  # (1, S, k_top)
+            kb = mx.array(recs["bk"]).astype(mx.float32)                  # (cnt, Di) exact fp16->fp32
+            kb_t = kb[None, None].swapaxes(-1, -2)                        # (1, 1, Di, cnt)
+            cols_1d = mx.arange(b0, b1, dtype=mx.int32)
+
+            for qi_idx, s0 in enumerate(range(0, S, q_chunk)):
+                s1 = min(s0 + q_chunk, S)
+                q_sl = q_i[:, :, s0:s1, :]
+                sc = mx.matmul(q_sl, kb_t)
+                sc = mx.maximum(sc, 0.0).sum(axis=1) * inv_sq             # (1, qs, cnt)
+                n_comp_sl = (offset + 1 + mx.arange(s0, s1, dtype=mx.int32)) // r
+                if (offset + s0 + 1) < (b1 * r):
+                    sc = mx.where(cols_1d[None, None, :] < n_comp_sl[None, :, None], sc, -mx.inf)
+                cols = mx.broadcast_to(cols_1d[None, None, :], sc.shape)
+                if best_parts[qi_idx] is not None:
+                    sc = mx.concatenate([best_parts[qi_idx], sc], axis=-1)
+                    cols = mx.concatenate([ids_parts[qi_idx], cols], axis=-1)
+                k_c = min(k_top, int(sc.shape[-1]))
+                if k_c >= int(sc.shape[-1]):
+                    best_parts[qi_idx], ids_parts[qi_idx] = sc, cols
+                else:
+                    top = mx.argpartition(-sc, k_c - 1, axis=-1)[..., :k_c]
+                    best_parts[qi_idx] = mx.take_along_axis(sc, top, axis=-1)
+                    ids_parts[qi_idx] = mx.take_along_axis(cols, top, axis=-1)
+                mx.eval(best_parts[qi_idx], ids_parts[qi_idx])
+
+        ids_out = ids_parts[0] if len(ids_parts) == 1 else mx.concatenate(ids_parts, axis=1)
+        best_out = best_parts[0] if len(best_parts) == 1 else mx.concatenate(best_parts, axis=1)
+        return ids_out, best_out  # (1, S, k_top)
 
     def __call__(
         self,
@@ -482,10 +484,12 @@ class HorizonQwen4Attention(nn.Module):
             if cache._dec_k is None or cache._dec_age >= cache.refresh_interval:
                 q_i = indexer.rope(indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3), offset=offset).astype(mx.float32)
                 ids, best = self._score_indexer_streaming(indexer, q_i, cache, offset, S=1)
-                # Filter valid picked blocks (best > -inf)
+                # Filter valid picked blocks (best > -inf) + ensure recent local context blocks are always present
                 ids_np = np.array(ids[0, 0], dtype=np.int32)
                 best_np = np.array(best[0, 0], dtype=np.float32)
-                u_blks = np.unique(ids_np[np.isfinite(best_np)]).astype(np.int32)
+                picked_blks = ids_np[np.isfinite(best_np) & (ids_np >= 0) & (ids_np < cache.n_blocks)]
+                loc_blks = np.arange(max(0, cache.n_blocks - 16), cache.n_blocks, dtype=np.int32)
+                u_blks = np.unique(np.concatenate([picked_blks, loc_blks])).astype(np.int32)
                 k_pg, v_pg = cache.read_kv_blocks(u_blks)
                 # Include any trailing partial block up to current token
                 if cache.kv_tail_k is not None:
@@ -510,124 +514,69 @@ class HorizonQwen4Attention(nn.Module):
             return attn.o_proj(out * mx.sigmoid(gate))
 
         # Case C: Chunked prefill (S > 1, kv_len > token_budget):
-        # Exact streaming QSAIndexer -> bounded O(1) QD=16 NVMe pread -> compact sparse SDPA!
+        # 100% exact unaveraged per-token QSAIndexer scoring (ZERO post-RoPE query averaging!)
+        # followed by bounded O(1) QD=16 NVMe pread -> compact sparse SDPA!
         cache._dec_k = None
         cache._dec_v = None
         q_i = indexer.rope(indexer.q_layernorm(q_idx).transpose(0, 2, 1, 3), offset=offset).astype(mx.float32)
-
-        # For long streaming prefill chunks (S > 64), bound unique cold blocks fetched per chunk to <= 2,048
-        # (8,192 tokens = 4x wider than token_budget!) while ALWAYS keeping 100% of local intra-chunk blocks
-        # exact — guarantees O(1) transient GPU RAM & O(1) ~15ms NVMe I/O even at 1,048,576 tokens!
-        # For query prefills (S <= 64), run 100% exact per-token QSAIndexer selection!
-        if S > 64:
-            # Score chunk-pooled query groups (8 groups across S) + exact intra-chunk blocks -> <= 2048 unique blocks!
-            n_grp = min(8, S)
-            g_sz = S // n_grp
-            q_grp = q_i[:, :, : n_grp * g_sz, :].reshape(1, indexer.n_heads, n_grp, g_sz, indexer.head_dim).mean(axis=3)
-            # Pick top 256 cold blocks per query group -> union <= 2,048 blocks, then re-score EXACTLY per token!
-            n_blocks = cache.n_blocks
-            inv_sq = 1.0 / math.sqrt(indexer.head_dim)
-            k_grp = min(256, n_blocks)
-            best_g = ids_g = None
-            max_vis_blk = (offset + S) // r
-            for b0 in range(0, n_blocks, 32768):
-                b1 = min(b0 + 32768, n_blocks)
-                recs = cache.read_idx_range(b0, b1)
-                kb = mx.array(recs["bk"]).astype(mx.float32) * mx.array(recs["bs"])[:, None].astype(mx.float32)
-                sc_g = mx.maximum(mx.matmul(q_grp, kb[None, None].swapaxes(-1, -2)), 0.0).sum(axis=1) * inv_sq  # (1, n_grp, cnt)
-                cols = mx.arange(b0, b1, dtype=mx.int32)
-                sc_g = mx.where(cols[None, None, :] < max_vis_blk, sc_g, -mx.inf)
-                cols_b = mx.broadcast_to(cols[None, None, :], sc_g.shape)
-                if best_g is not None:
-                    sc_g = mx.concatenate([best_g, sc_g], axis=-1)
-                    cols_b = mx.concatenate([ids_g, cols_b], axis=-1)
-                kc = min(k_grp, int(sc_g.shape[-1]))
-                if kc >= int(sc_g.shape[-1]):
-                    best_g, ids_g = sc_g, cols_b
-                else:
-                    top = mx.argpartition(-sc_g, kc - 1, axis=-1)[..., :kc]
-                    best_g = mx.take_along_axis(sc_g, top, axis=-1)
-                    ids_g = mx.take_along_axis(cols_b, top, axis=-1)
-                mx.eval(best_g, ids_g)
-            # Always include all local blocks in [max(0, offset//r - 64) .. n_blocks) so local window is 100% exact!
-            loc_lo = max(0, (offset // r) - 64)
-            loc_blks = np.arange(loc_lo, n_blocks, dtype=np.int32)
-            cand_np = np.array(ids_g[0], dtype=np.int32).reshape(-1)
-            cand_np = cand_np[(cand_np >= 0) & (cand_np < n_blocks)]
-            u_blks = np.unique(np.concatenate([cand_np, loc_blks])).astype(np.int32)
-
-            # Exact per-token QSAIndexer top-512 over this bounded O(1) candidate set!
-            if u_blks.size > 0:
-                if not cache.is_disk:
-                    u_idx_recs = cache._ram_idx[u_blks]
-                else:
-                    # Coalesced read of u_blks from idx.blk (tiny: 2048 * 132 B = 270 KiB!)
-                    u_idx_recs = np.empty((u_blks.size,), dtype=cache._idx_dtype)
-                    isz = cache._idx_bytes
-                    s0_i = 0
-                    for i_u in range(1, u_blks.size):
-                        if int(u_blks[i_u]) > int(u_blks[i_u - 1]) + 1:
-                            cnt_i = int(u_blks[i_u - 1]) - int(u_blks[s0_i]) + 1
-                            raw_i = os.pread(cache._idx_fd, cnt_i * isz, int(u_blks[s0_i]) * isz)
-                            u_idx_recs[s0_i:i_u] = np.frombuffer(raw_i, dtype=cache._idx_dtype, count=cnt_i)
-                            s0_i = i_u
-                    cnt_i = int(u_blks[-1]) - int(u_blks[s0_i]) + 1
-                    raw_i = os.pread(cache._idx_fd, cnt_i * isz, int(u_blks[s0_i]) * isz)
-                    u_idx_recs[s0_i:] = np.frombuffer(raw_i, dtype=cache._idx_dtype, count=cnt_i)
-                kb_u = mx.array(u_idx_recs["bk"]).astype(mx.float32) * mx.array(u_idx_recs["bs"])[:, None].astype(mx.float32)
-                sc_u = mx.maximum(mx.matmul(q_i, kb_u[None, None].swapaxes(-1, -2)), 0.0).sum(axis=1) * inv_sq  # (1, S, U)
-                u_mx = mx.array(u_blks, dtype=mx.int32)
-                n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
-                sc_u = mx.where(u_mx[None, None, :] < n_complete[None, :, None], sc_u, -mx.inf)
-                k_top = min(indexer.block_topk, int(u_blks.size))
-                if k_top >= int(u_blks.size):
-                    best = sc_u
-                    ids = mx.broadcast_to(u_mx[None, None, :], sc_u.shape)
-                else:
-                    top = mx.argpartition(-sc_u, k_top - 1, axis=-1)[..., :k_top]
-                    best = mx.take_along_axis(sc_u, top, axis=-1)
-                    ids = mx.take_along_axis(mx.broadcast_to(u_mx[None, None, :], sc_u.shape), top, axis=-1)
-            else:
-                n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
-                ids = mx.zeros((1, S, 0), dtype=mx.int32)
-                best = mx.zeros((1, S, 0), dtype=mx.float32)
-        else:
-            ids, best = self._score_indexer_streaming(indexer, q_i, cache, offset, S=S)
-            n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
+        ids, best = self._score_indexer_streaming(indexer, q_i, cache, offset, S=S)
+        n_complete = (offset + 1 + mx.arange(S, dtype=mx.int32)) // r
 
         ids_full = mx.concatenate([ids, n_complete[None, :, None]], axis=-1)  # (1, S, k_top + 1)
         picked = mx.concatenate([best > -mx.inf, mx.ones((1, S, 1), dtype=mx.bool_)], axis=-1)
-        mx.eval(ids_full, picked)
+        mx.eval(ids_full, picked, best)
 
         ids_np = np.array(ids_full[0], dtype=np.int32)    # (S, k_top + 1)
         pick_np = np.array(picked[0], dtype=np.bool_)     # (S, k_top + 1)
+        best_np = np.array(best[0], dtype=np.float32)     # (S, k_top)
         valid_complete = pick_np & (ids_np >= 0) & (ids_np < cache.n_blocks)
         u_blks = np.unique(ids_np[valid_complete]).astype(np.int32)
 
-        # For query prefills (S <= 64): also include [-1..+1] adjacent 4-token blocks around
-        # the top-64 entity-matched blocks of the last 12 query tokens so multi-token keys/values
-        # spanning a 4-token block boundary are NEVER split across NVMe pages!
-        q_union_blks: Optional[np.ndarray] = None
-        if S <= 64 and cache.n_blocks > 0:
-            tail_q = min(S, 12)
-            top_e = min(64, ids_np.shape[1])
-            ent_blks = ids_np[S - tail_q :, :top_e]
-            ent_mask = pick_np[S - tail_q :, :top_e] & (ent_blks >= 0) & (ent_blks < cache.n_blocks)
-            ent_ids = ent_blks[ent_mask]
-            last_mask = valid_complete[-1]
-            last_ids = ids_np[-1][last_mask]
-            if ent_ids.size > 0:
-                exp_ent = np.clip(ent_ids[:, None] + np.array([-1, 0, 1], dtype=np.int32)[None, :], 0, cache.n_blocks - 1).reshape(-1)
-                q_union_blks = np.unique(np.concatenate([last_ids, exp_ent])).astype(np.int32)
+        # For huge streaming prefill chunks (S > 64) at very long contexts (128K..1M), bound the
+        # unique NVMe KV block fetch union to <= 2,560 blocks (~10 MiB transient) by keeping 100%
+        # of local blocks + the highest-frequency / highest-scoring cold blocks across the chunk.
+        # (At <= 2,560 unique blocks and for ALL query prefills S <= 64, 100% exact zero-cap!)
+        if S > 64 and u_blks.size > 2560:
+            loc_lo = max(0, (offset // r) - 64)
+            loc_mask = u_blks >= loc_lo
+            loc_u = u_blks[loc_mask]
+            # Count exact votes across all S tokens' top-512 exact selections
+            flat_ids = ids_np[valid_complete]
+            cold_ids = flat_ids[flat_ids < loc_lo]
+            rem_budget = max(512, 2560 - int(loc_u.size))
+            if cold_ids.size > 0:
+                uniq_c, cnts = np.unique(cold_ids, return_counts=True)
+                if uniq_c.size > rem_budget:
+                    top_c = np.argpartition(-cnts, rem_budget - 1)[:rem_budget]
+                    kept_cold = uniq_c[top_c]
+                else:
+                    kept_cold = uniq_c
+                u_blks = np.unique(np.concatenate([kept_cold, loc_u])).astype(np.int32)
             else:
-                q_union_blks = np.unique(last_ids).astype(np.int32)
-            # Cap query working set cleanly at <= 1,024 blocks (4,096 tokens = 16 MiB transient)
-            if q_union_blks.size > 1024:
-                # Prioritize last token's exact blocks + entity-expanded blocks
-                exp_u = np.unique(exp_ent) if ent_ids.size > 0 else np.empty((0,), dtype=np.int32)
-                keep_last = last_ids[: max(0, 1024 - int(exp_u.size))]
-                q_union_blks = np.unique(np.concatenate([exp_u[:1024], keep_last])).astype(np.int32)
-            u_blks = np.unique(np.concatenate([u_blks, q_union_blks])).astype(np.int32)
+                u_blks = loc_u
+            # Mask out any dropped cold block selections so _sparse_attention never reads wrong slots
+            in_u = np.isin(ids_np, u_blks)
+            pick_np = pick_np & (in_u | (ids_np == cache.n_blocks))
+
+        # For query prefills (S <= 64): keep 100% exact stock QSAIndexer per-token top-512 attention
+        # (zero cross-token dilution!) and warm the S==1 decode working set with ONLY token -1's
+        # exact top-512 blocks + local prompt blocks [n_blocks-16..n_blocks) + kv_tail!
+        dec_prime_blks: Optional[np.ndarray] = None
+        if S <= 64 and cache.n_blocks > 0:
+            last_ids = ids_np[-1][valid_complete[-1]]
+            loc_blks = np.arange(max(0, cache.n_blocks - 16), cache.n_blocks, dtype=np.int32)
+            # Include +1 right-neighbor of token -1's top-32 highest-scored blocks so cross-block
+            # multi-token answers stay intact across cached S==1 decode steps (zero cross-token dilution!)
+            row_sc = best_np[-1]
+            row_id = ids_np[-1, : best_np.shape[1]]
+            vr = np.isfinite(row_sc) & (row_id >= 0) & (row_id < cache.n_blocks)
+            if np.any(vr):
+                top32 = row_id[vr][np.argsort(-row_sc[vr])[:32]]
+                next_blks = np.clip(top32 + 1, 0, cache.n_blocks - 1).astype(np.int32)
+                dec_prime_blks = np.unique(np.concatenate([last_ids, next_blks, loc_blks])).astype(np.int32)
+            else:
+                dec_prime_blks = np.unique(np.concatenate([last_ids, loc_blks])).astype(np.int32)
+            u_blks = np.unique(np.concatenate([u_blks, dec_prime_blks])).astype(np.int32)
 
         k_cmp, v_cmp = cache.read_kv_blocks(u_blks)
         if cache.kv_tail_k is not None:
@@ -653,11 +602,9 @@ class HorizonQwen4Attention(nn.Module):
         val_mx = mx.array(valid_tok[None])
         out = attn._sparse_attention(q, k_cmp, v_cmp, tok_mx, val_mx)
 
-        # For query prefills (S <= 64): upgrade the final answer-predicting token + S==1 decode cache
-        # to attend over the entity-expanded query working set (k_dec, v_dec) so cross-block passkeys
-        # and entity-keyed values are 100% present on the first AND all subsequent decode tokens!
-        if S <= 64 and cmp_len > 0 and q_union_blks is not None and q_union_blks.size > 0:
-            q_loc_b = np.searchsorted(u_blks, q_union_blks)
+        # Prime the S==1 decode working set with token -1's EXACT top-512 blocks (zero cross-token dilution!)
+        if S <= 64 and cmp_len > 0 and dec_prime_blks is not None and dec_prime_blks.size > 0:
+            q_loc_b = np.searchsorted(u_blks, dec_prime_blks)
             q_loc_t = (q_loc_b[:, None] * r + np.arange(r, dtype=np.int32)[None, :]).reshape(-1)
             q_loc_t = q_loc_t[q_loc_t < u_len * r]
             if cache.kv_tail_k is not None:
@@ -671,8 +618,6 @@ class HorizonQwen4Attention(nn.Module):
             cache._dec_v = v_dec
             cache._dec_max_pos = kv_len - 1
             cache._dec_age = 0
-            out_last = mx.fast.scaled_dot_product_attention(q[:, :, -1:, :], k_dec, v_dec, scale=attn.scale, mask=None)
-            out = mx.concatenate([out[:, :, :-1, :], out_last], axis=2) if S > 1 else out_last
 
         out = out.transpose(0, 2, 1, 3).reshape(1, S, -1)
         return attn.o_proj(out * mx.sigmoid(gate))
@@ -772,6 +717,114 @@ def qwen4_cache_stats(caches: list[Any]) -> dict[str, float]:
         "l4_host_mib": round(l4_host / (1024**2), 4),
         "l4_nvme_mib": round(l4_disk / (1024**2), 2),
     }
+
+
+def save_qwen4_session(caches: list[Any], session_dir: Path) -> Path:
+    """Persist Qwen4 linear SSM states + HorizonKV NVMe L4 metadata for instant cold-session resume.
+
+    Keeps the `.kv` and `.idx` NVMe direct-I/O files on disk (`_unlink_on_close = False`) and saves
+    tiny GPU hot windows, tails, and linear `ArraysCache` states into `session_dir/state.npz` + `meta.json`.
+    """
+    import json
+
+    sdir = Path(session_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {}
+    layers_meta: list[dict[str, Any]] = []
+
+    for li, c in enumerate(caches):
+        if isinstance(c, HorizonQwen4LayerCache):
+            if not c.is_disk:
+                raise ValueError("save_qwen4_session requires disk-backed HorizonQwen4LayerCache (disk_dir != None)")
+            # Preserve NVMe block files across close()
+            c._unlink_on_close = False
+            meta_l: dict[str, Any] = {
+                "type": "hkv_full_attn",
+                "layer_idx": li,
+                "offset": int(c.offset),
+                "n_blocks": int(c.n_blocks),
+                "hot_start": int(c.hot_start),
+                "n_kv_heads": int(c.n_kv_heads),
+                "head_dim": int(c.head_dim),
+                "idx_dim": int(c.idx_dim),
+                "compress_ratio": int(c.r),
+                "hot_window": int(c.hot_window),
+                "refresh_interval": int(c.refresh_interval),
+                "disk_path": str(c.disk_path),
+            }
+            for attr in ("hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail"):
+                arr = getattr(c, attr)
+                if arr is not None:
+                    arrays[f"L{li:02d}_{attr}"] = np.array(arr.astype(mx.float16))
+                    meta_l[f"has_{attr}"] = True
+            layers_meta.append(meta_l)
+        elif hasattr(c, "cache"):
+            meta_l = {"type": "linear_arrays", "layer_idx": li, "n_slots": len(c.cache)}
+            for si, x in enumerate(c.cache):
+                if x is not None:
+                    arrays[f"L{li:02d}_s{si}"] = np.array(x.astype(mx.float32) if x.dtype == mx.bfloat16 else x)
+                    meta_l[f"slot_{si}_dtype"] = str(x.dtype)
+            layers_meta.append(meta_l)
+        else:
+            layers_meta.append({"type": "other", "layer_idx": li})
+
+    np.savez(sdir / "state.npz", **arrays)
+    (sdir / "meta.json").write_text(json.dumps({"version": 1, "layers": layers_meta}, indent=2))
+    return sdir
+
+
+def load_qwen4_session(session_dir: Path, refresh_interval: int = 32) -> list[Any]:
+    """Re-open a persisted Qwen4 + HorizonKV NVMe L4 session with zero re-prefill!"""
+    import json
+    from mlx_lm.models.cache import ArraysCache
+
+    sdir = Path(session_dir)
+    meta = json.loads((sdir / "meta.json").read_text())
+    npz = np.load(sdir / "state.npz")
+    caches: list[Any] = []
+
+    for lm in meta["layers"]:
+        li = int(lm["layer_idx"])
+        if lm["type"] == "hkv_full_attn":
+            dp = Path(lm["disk_path"])
+            c = HorizonQwen4LayerCache(
+                n_kv_heads=int(lm["n_kv_heads"]),
+                head_dim=int(lm["head_dim"]),
+                idx_dim=int(lm["idx_dim"]),
+                compress_ratio=int(lm["compress_ratio"]),
+                disk_path=None,  # attach existing fds without O_TRUNC!
+                hot_window=int(lm["hot_window"]),
+                refresh_interval=refresh_interval,
+                unlink_on_close=False,
+            )
+            _ensure_nofile(4096)
+            c.disk_path = dp
+            c._kv_file = Path(f"{dp}.kv")
+            c._idx_file = Path(f"{dp}.idx")
+            c._kv_fd = os.open(str(c._kv_file), os.O_RDWR)
+            c._idx_fd = os.open(str(c._idx_file), os.O_RDWR)
+            _enable_nocache(c._kv_fd)
+            _enable_nocache(c._idx_fd)
+            c.offset = int(lm["offset"])
+            c.n_blocks = int(lm["n_blocks"])
+            c.hot_start = int(lm["hot_start"])
+            for attr in ("hot_k", "hot_v", "kv_tail_k", "kv_tail_v", "idx_tail"):
+                if lm.get(f"has_{attr}"):
+                    setattr(c, attr, mx.array(npz[f"L{li:02d}_{attr}"], dtype=c.dtype))
+            caches.append(c)
+        elif lm["type"] == "linear_arrays":
+            ac = ArraysCache(int(lm["n_slots"]))
+            for si in range(int(lm["n_slots"])):
+                k = f"L{li:02d}_s{si}"
+                if k in npz:
+                    dt_s = lm.get(f"slot_{si}_dtype", "")
+                    dt = mx.bfloat16 if "bfloat16" in dt_s else (mx.float16 if "float16" in dt_s else None)
+                    arr = mx.array(npz[k])
+                    ac.cache[si] = arr.astype(dt) if dt is not None else arr
+            caches.append(ac)
+        else:
+            caches.append(None)
+    return caches
 
 
 def close_qwen4_cache(caches: list[Any]) -> None:
