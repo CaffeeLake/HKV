@@ -1,11 +1,12 @@
 """Automated Receipt & README Integrity Checker (`scripts/verify_receipts.py`).
 
 Uses Python's standard library only. Strictly validates:
-  - Exact table count (14), column headers (including units), row count, and column count per row.
-  - Every cell in all 14 benchmark tables (v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning, v0.3.0 1M /
-    Decode A/B, KL/PPL, Coding Agent, DeepSeek MLX MLA, Community GPU/CPU Synthetic MLA across
-    Apple CPU / AMD ROCm 7.2 / NVIDIA CUDA T4 / Windows RTX 5070, Offload H2H, Qwen3-30B,
-    Dense GQA, Anti-Saturation, and LongBench) via exact normalized string equality against values
+  - Exact table count (17), column headers (including units), row count, and column count per row.
+  - Every cell in all 17 benchmark tables (v0.5.0 Zero-Drift Layerwise MLA/GQA, 3-Tier Host-RAM/NVMe
+    Pareto, HF DeepseekV3 + vLLM MPS E2E; v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning; v0.3.0 1M /
+    Decode A/B; KL/PPL; Coding Agent; DeepSeek MLX MLA; Community GPU/CPU Synthetic MLA across
+    Apple CPU / AMD ROCm 7.2 / NVIDIA CUDA T4 / Windows RTX 5070; Offload H2H; Qwen3-30B;
+    Dense GQA; Anti-Saturation; and LongBench) via exact normalized string equality against values
     derived directly from `reports/*.json` (no global token stripping).
   - Uniqueness (`count == 1`) and full normalized text of all receipt-backed prose bullets and the
     `v0.3.0` thermal-drift repeat `Receipt:` line.
@@ -44,7 +45,7 @@ class MarkdownTable(NamedTuple):
 CheckFn = Callable[[bool, str], None]
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_EXPECTED_TABLE_COUNT = 14
+_EXPECTED_TABLE_COUNT = 17
 
 
 def _load(reports_dir: Path, name: str) -> dict:
@@ -220,6 +221,155 @@ def _validated_crypto_mismatches(check: CheckFn, vc: dict, label: str) -> int | 
         f"{label} decode_token_mismatches_per_round_of_128 must be a list of {repeats!r} zero ints, got {mismatches!r}",
     )
     return 0 if ok else None
+
+
+def _verify_table_v050_layerwise(check: CheckFn, t: MarkdownTable, lw: dict) -> None:
+    headers = [
+        "Model & mode (zero calibration, 8 depths)",
+        "Recall",
+        "Prefill (tok/s)",
+        "GPU KV",
+        "L4 Host RAM",
+        "L4 NVMe",
+        "Dropped KV",
+        "Peak GPU",
+    ]
+    if not _check_table_shape(check, "V050_T1", t, headers, 6):
+        return
+    specs = (
+        ("deepseek_mla_16k", "stock", "DeepSeek-Coder-V2-Lite-4bit (16K MLA) · Stock", False),
+        ("deepseek_mla_16k", "streaming", "DeepSeek-Coder-V2-Lite-4bit (16K MLA) · Streaming", False),
+        ("deepseek_mla_16k", "layerwise", "DeepSeek-Coder-V2-Lite-4bit (16K MLA) · Layerwise", True),
+        ("qwen25_7b_1m_gqa_32k", "stock", "Qwen2.5-7B-Instruct-1M-4bit (32K GQA) · Stock", False),
+        ("qwen25_7b_1m_gqa_32k", "streaming", "Qwen2.5-7B-Instruct-1M-4bit (32K GQA) · Streaming", False),
+        ("qwen25_7b_1m_gqa_32k", "layerwise", "Qwen2.5-7B-Instruct-1M-4bit (32K GQA) · Layerwise", True),
+    )
+    cols = ("mode", "recall", "prefill", "kv", "host", "nvme", "dropped", "peak")
+    for ri, (fam, arm, label, is_lw) in enumerate(specs):
+        d = lw[fam][arm]
+        st = lw[fam]["stock"]
+        sm = lw[fam]["streaming"]
+        pf_s = f"{_fmt_comma(float(d['prefill_tok_s']), 1)}"
+        kv_s = f"{_fmt_comma(float(d['gpu_kv_mib']), 2)} MiB"
+        if is_lw:
+            pf_s += f" ({float(d['prefill_tok_s']) / float(sm['prefill_tok_s']):.1f}× vs stream)"
+            kv_s += f" ({float(st['gpu_kv_mib']) / float(d['gpu_kv_mib']):.1f}×)"
+        exp = [
+            label,
+            f"{int(d['hits'])}/{int(d['total_probes'])} ({float(d['recall_pct']):.1f}%)",
+            pf_s,
+            kv_s,
+            f"{float(d['l4_host_mib']):.2f} MiB",
+            f"{float(d['l4_nvme_mib']):.2f} MiB",
+            f"{int(d['dropped_kv_tokens'])}",
+            f"{float(d['peak_gpu_post_probes_gib']):.2f} GiB",
+        ]
+        for ci, e in enumerate(exp):
+            _expect_exact(check, f"V050_T1.{fam}_{arm}.{cols[ci]}", t.rows[ri][ci], e)
+
+
+def _verify_table_v050_tier_pareto(check: CheckFn, t: MarkdownTable, tp: dict) -> None:
+    tiers = tp["tiers"]
+    base = tiers["nvme_disk_0ram"]
+    headers = [
+        f"Tier policy ({int(base['layers'])}L × {int(base['tokens']):,} tok, SBOX-{int(base['sbox_size'])})",
+        "Active tier",
+        "Cold open (ms)",
+        "First / later query (ms)",
+        "Host RAM (MiB)",
+        "NVMe index read (MiB)",
+        "Pruned",
+        "Needles / spans",
+        "Speedup vs NVMe",
+    ]
+    if not _check_table_shape(check, "V050_T2", t, headers, 3):
+        return
+    base_idx = float(base["mean_nvme_box_read_mib_all_layers"])
+    base_later = float(base["later_queries_mean_ms"])
+    specs = (
+        ("nvme_disk_0ram", False),
+        ("hybrid_ram_sbox", True),
+        ("ram_first_full", False),
+    )
+    cols = ("policy", "tier", "open", "query", "ram", "idx", "pruned", "needles", "speedup")
+    for ri, (tk, show_io_ratio) in enumerate(specs):
+        d = tiers[tk]
+        bud = int(round(float(d["host_ram_budget_mib"])))
+        pol_s = f'tier_policy="{d["tier_policy"]}" ({bud:,} MiB budget)'
+        idx_v = float(d["mean_nvme_box_read_mib_all_layers"])
+        idx_s = f"{idx_v:.2f}" + (f" ({base_idx / idx_v:.2f}×)" if show_io_ratio else "")
+        sp_s = f"{base_later / float(d['later_queries_mean_ms']):.2f}×"
+        exp = [
+            pol_s,
+            str(d["active_tier"]),
+            f"{_fmt_comma(float(d['resume_open_ms']), 1)}",
+            f"{float(d['cold_first_query_ms']):.1f} / {float(d['later_queries_mean_ms']):.1f}",
+            f"{_fmt_comma(float(d['host_ram_mib']), 2)}",
+            idx_s,
+            f"{float(d['mean_box_prune_ratio']) * 100.0:.2f}%",
+            f"{d['needle_hits']} / {d['cross_block_span_hits']}",
+            sp_s,
+        ]
+        for ci, e in enumerate(exp):
+            _expect_exact(check, f"V050_T2.{tk}.{cols[ci]}", t.rows[ri][ci], e)
+
+
+def _verify_table_v050_hf_mps(check: CheckFn, t: MarkdownTable, hf: dict) -> None:
+    prov = hf["provenance"]
+    mdl = hf["model"]
+    headers = [
+        f"Check ({mdl['model_class']}, {int(mdl['num_layers'])}L, {prov['device']}/{prov['dtype']})",
+        "Scope",
+        "Measured result",
+        "Status",
+    ]
+    if not _check_table_shape(check, "V050_T3", t, headers, 4):
+        return
+    c1 = hf["check_1_short_context_parity"]
+    c2 = hf["check_2_long_context_compression"]
+    c3 = hf["check_3_cold_session_resume"]
+    c4 = hf["check_4_vllm_connector_roundtrip"]
+    rows_spec = (
+        (
+            "c1",
+            [
+                "1. Short-context parity vs Stock DynamicCache",
+                f"T={int(c1['short_len'])}, {int(c1['gen_steps'])} gen tok",
+                f"prefill diff={float(c1['prefill_max_abs_logit_diff']):.2e}, decode diff={float(c1['decode_max_abs_logit_diff']):.2e}, {int(c1['exact_tokens_matched'])}/{int(c1['gen_steps'])} tokens",
+                "PASS" if c1["passed"] else "FAIL",
+            ],
+        ),
+        (
+            "c2",
+            [
+                f"2. Long-context NVMe L4 compression (SBOX-{int(c2['sbox_size'])})",
+                f"T={int(c2['long_len']):,}, hot={int(c2['hot_window'])}",
+                f"{float(c2['hkv_gpu_kv_mib']):.3f} MiB vs {float(c2['stock_kv_mib']):.3f} MiB ({float(c2['kv_compression_x']):.2f}×), {int(c2['hkv_host_ram_bytes'])} B Host RAM, {float(c2['hkv_disk_mib']):.2f} MiB NVMe ({float(c2['hkv_decode_tok_per_sec']):.1f} vs {float(c2['stock_decode_tok_per_sec']):.1f} tok/s)",
+                "PASS" if c2["passed"] else "FAIL",
+            ],
+        ),
+        (
+            "c3",
+            [
+                "3. Cold save_session() / load_session()",
+                f"T={int(c3['resumed_seq_len']):,}",
+                f"save={float(c3['save_ms']):.2f} ms, cold_open={float(c3['cold_open_ms']):.2f} ms, logit diff={float(c3['cold_resume_max_logit_diff']):.6f}, top1_match={c3['cold_resume_top1_match']}",
+                "PASS" if c3["passed"] else "FAIL",
+            ],
+        ),
+        (
+            "c4",
+            [
+                "4. vLLM v1 HorizonKVConnector (vllm_config=...)",
+                f"{int(c4['num_layers'])}L × {int(c4['tokens']):,} on {c4['device']}",
+                f"full_restore={float(c4['full_restore_ms']):.2f} ms (cos={float(c4['full_restore_min_cosine']):.5f}), dc_box={float(c4['dc_box_demand_ms']):.2f} ms ({c4['dc_box_needle_hits']} needles, {float(c4['dc_box_mean_prune_ratio']) * 100.0:.1f}% pruned, cos={float(c4['dc_box_min_attn_cosine']):.5f})",
+                "PASS" if c4["passed"] else "FAIL",
+            ],
+        ),
+    )
+    for ri, (tag, exp_row) in enumerate(rows_spec):
+        for ci, val in enumerate(exp_row):
+            _expect_exact(check, f"V050_T3.{tag}[{ci}]", t.rows[ri][ci], val)
 
 
 def _verify_table_v040_sbox(check: CheckFn, t: MarkdownTable, sb: dict) -> None:
@@ -962,6 +1112,8 @@ def _verify_prose_bullets(
     check: CheckFn,
     readme: str,
     reports: Path,
+    lw: dict,
+    tp: dict,
     mla: dict,
     q3: dict,
     l8: dict,
@@ -972,7 +1124,39 @@ def _verify_prose_bullets(
 ) -> None:
     lines = readme.splitlines()
 
-    # v0.4.0 Section 1d bullets (20-turn encrypted soak + live Qwen3.5 hybrid persistence)
+    # v0.5.0 Section 1a & 1b bullets (layerwise cold resume + live lazy RAM->NVMe spill)
+    qw_lw = lw["qwen25_7b_1m_gqa_32k"]["layerwise"]
+    qw_st = lw["qwen25_7b_1m_gqa_32k"]["stock"]
+    qw_cr = qw_lw["cold_resume"]
+    ds_lw = lw["deepseek_mla_16k"]["layerwise"]
+    ds_cr = ds_lw["cold_resume"]
+    _expect_unique_bullet(
+        check,
+        "Bullet.V050.LayerwiseColdResume",
+        lines,
+        "- Cold `save_session()` / `load_session()` on the layerwise caches:",
+        f"- Cold save_session() / load_session() on the layerwise caches: Qwen2.5-7B-Instruct-1M-4bit ({int(qw_lw['tokens']):,} tok) "
+        f"saved in {float(qw_cr['save_session_ms']):.2f} ms, reopened cold in {float(qw_cr['cold_open_ms']):.2f} ms, "
+        f"and recalled {qw_cr['expected']} (hit={qw_cr['hit']}) at {float(qw_lw['mean_probe_decode_tok_s']):.1f} tok/s mean probe decode "
+        f"({float(qw_st['mean_probe_decode_tok_s']):.1f} tok/s Stock); DeepSeek-Coder-V2-Lite-4bit ({int(ds_lw['tokens']):,} tok) "
+        f"saved in {float(ds_cr['save_session_ms']):.2f} ms, reopened cold in {float(ds_cr['cold_open_ms']):.2f} ms, "
+        f"and reproduced the live layerwise prediction byte-for-byte on probe #3 ({ds_cr['probe_key']}, missed by both Stock and layerwise on the 16B base model).",
+    )
+
+    ls = tp["lazy_spill_verification"]
+    _expect_unique_bullet(
+        check,
+        "Bullet.V050.LazySpill",
+        lines,
+        "- Live lazy RAM-to-NVMe spill",
+        f"- Live lazy RAM-to-NVMe spill (1L × {int(ls['tokens_after_spill']):,} tok, {float(ls['host_ram_budget_mib']):.1f} MiB RAM cap): "
+        f"started in {ls['tier_before_spill']} at {int(ls['tokens_before_spill']):,} tokens ({float(ls['host_mib_before_spill']):.3f} MiB RAM, "
+        f"{float(ls['disk_mib_before_spill']):.3f} MiB NVMe), spilled automatically to {ls['tier_after_spill']} past the cap "
+        f"({float(ls['host_mib_after_spill']):.3f} MiB RAM, {float(ls['disk_mib_after_spill']):.3f} MiB NVMe at {int(ls['tokens_after_spill']):,} tokens), "
+        f"and recalled the pre-spill needle (needle_recalled_post_spill={ls['needle_recalled_post_spill']}).",
+    )
+
+    # v0.4.0 Section 2d bullets (20-turn encrypted soak + live Qwen3.5 hybrid persistence)
     pa = sk["part_a_qwen4_multiturn_soak"]
     pb = sk["part_b_qwen35_hybrid_persistence"]
     _expect_unique_bullet(
@@ -1146,6 +1330,9 @@ def verify_all(repo_root: Path) -> list[str]:
         if not cond:
             errors.append(msg)
 
+    v5_lw = _load(reports, "phase12_v050_layerwise_gqa_mla_receipt.json")
+    v5_tp = _load(reports, "phase12_v050_tier_pareto_receipt.json")
+    v5_hf = _load(reports, "phase12_v050_hf_torch_mla_mps_e2e_receipt.json")
     stock_1m = _load(reports, "phase8_qwen4_35b_stock_1m_receipt.json")
     hkv_1m = _load(reports, "phase8_qwen4_35b_1m_receipt.json")
     v3 = _load(reports, "phase10_v030_1m_receipt.json")
@@ -1272,27 +1459,79 @@ def verify_all(repo_root: Path) -> list[str]:
         for pk in ("torch_hip", "gpu_name", "torch_version", "gpu_arch"):
             check(bool(prov.get(pk)), f"{r_lbl} receipt missing provenance.{pk}")
 
-    # 2. Exact structural & cell-by-cell validation for all 14 benchmark tables
+    # v0.5.0 receipt internal integrity & probe recomputation checks
+    for fam in ("deepseek_mla_16k", "qwen25_7b_1m_gqa_32k"):
+        for arm in ("stock", "streaming", "layerwise"):
+            _verify_probes(check, v5_lw[fam][arm], f"phase12_v050_layerwise_gqa_mla_receipt.json[{fam}.{arm}]")
+    check(
+        v5_lw["qwen25_7b_1m_gqa_32k"]["layerwise"]["cold_resume"]["hit"] is True,
+        "v0.5.0 Qwen2.5-7B-1M layerwise cold_resume.hit is not True",
+    )
+    check(
+        v5_lw["deepseek_mla_16k"]["layerwise"]["cold_resume"]["pred"]
+        == v5_lw["deepseek_mla_16k"]["layerwise"]["probes"][3]["pred"],
+        "v0.5.0 DeepSeek MLA cold_resume prediction does not match live layerwise probe #3",
+    )
+    for tk, exp_tier in (
+        ("nvme_disk_0ram", "nvme_disk"),
+        ("hybrid_ram_sbox", "nvme_ram_index"),
+        ("ram_first_full", "ram"),
+    ):
+        td = v5_tp["tiers"][tk]
+        check(td.get("active_tier") == exp_tier, f"v0.5.0 tier_pareto {tk}.active_tier != {exp_tier!r}")
+        check(td.get("needle_hits") == "256/256", f"v0.5.0 tier_pareto {tk}.needle_hits != 256/256")
+        check(td.get("cross_block_span_hits") == "256/256", f"v0.5.0 tier_pareto {tk}.cross_block_span_hits != 256/256")
+    check(
+        v5_tp["lazy_spill_verification"]["needle_recalled_post_spill"] is True,
+        "v0.5.0 tier_pareto lazy_spill_verification.needle_recalled_post_spill is not True",
+    )
+    check(v5_hf.get("all_passed") is True, "v0.5.0 HF MPS E2E receipt all_passed is not True")
+    check(
+        v5_hf["check_1_short_context_parity"]["stock_tokens"]
+        == v5_hf["check_1_short_context_parity"]["hkv_tokens"]
+        and len(v5_hf["check_1_short_context_parity"]["stock_tokens"])
+        == int(v5_hf["check_1_short_context_parity"]["exact_tokens_matched"]),
+        "v0.5.0 HF MPS E2E check_1 token arrays disagree with exact_tokens_matched",
+    )
+    check(
+        int(v5_hf["check_2_long_context_compression"]["hkv_host_ram_bytes"]) == 0,
+        "v0.5.0 HF MPS E2E check_2 host_ram_bytes != 0",
+    )
+    check(
+        float(v5_hf["check_3_cold_session_resume"]["cold_resume_max_logit_diff"]) == 0.0
+        and v5_hf["check_3_cold_session_resume"]["cold_resume_top1_match"] is True,
+        "v0.5.0 HF MPS E2E check_3 cold resume failed exact match",
+    )
+    check(
+        v5_hf["check_4_vllm_connector_roundtrip"]["keyword_vllm_config_api"] is True
+        and v5_hf["check_4_vllm_connector_roundtrip"]["dc_box_needle_hits"] == "8/8",
+        "v0.5.0 HF MPS E2E check_4 vLLM connector failed",
+    )
+
+    # 2. Exact structural & cell-by-cell validation for all 17 benchmark tables
     tables = parse_markdown_tables(readme)
     check(len(tables) == _EXPECTED_TABLE_COUNT, f"Expected {_EXPECTED_TABLE_COUNT} README benchmark tables, found {len(tables)}")
     if len(tables) == _EXPECTED_TABLE_COUNT:
-        _verify_table_v040_sbox(check, tables[0], sb)
-        _verify_table_v040_crypto(check, tables[1], vc, zc, v3_mm, v4_mm)
-        _verify_table_v040_dense(check, tables[2], dn)
-        _verify_table1_qwen4_1m(check, tables[3], stock_1m, hkv_1m, v3)
-        _verify_table2_v030_decode_ab(check, tables[4], v3)
-        _verify_table_qwen4_kl(check, tables[5], p9)
-        _verify_table_coding_agent(check, tables[6], ca)
-        _verify_table4_mla(check, tables[7], mla)
-        _verify_table_gpu_mla(check, tables[8], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
-        _verify_table5_offload(check, tables[9], p9)
-        _verify_table6_qwen3(check, tables[10], q3, p9)
-        _verify_table7_gqa(check, tables[11], l8, q7)
-        _verify_table8_antisat(check, tables[12], anti, nvme500)
-        _verify_table9_longbench(check, tables[13], l8)
+        _verify_table_v050_layerwise(check, tables[0], v5_lw)
+        _verify_table_v050_tier_pareto(check, tables[1], v5_tp)
+        _verify_table_v050_hf_mps(check, tables[2], v5_hf)
+        _verify_table_v040_sbox(check, tables[3], sb)
+        _verify_table_v040_crypto(check, tables[4], vc, zc, v3_mm, v4_mm)
+        _verify_table_v040_dense(check, tables[5], dn)
+        _verify_table1_qwen4_1m(check, tables[6], stock_1m, hkv_1m, v3)
+        _verify_table2_v030_decode_ab(check, tables[7], v3)
+        _verify_table_qwen4_kl(check, tables[8], p9)
+        _verify_table_coding_agent(check, tables[9], ca)
+        _verify_table4_mla(check, tables[10], mla)
+        _verify_table_gpu_mla(check, tables[11], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
+        _verify_table5_offload(check, tables[12], p9)
+        _verify_table6_qwen3(check, tables[13], q3, p9)
+        _verify_table7_gqa(check, tables[14], l8, q7)
+        _verify_table8_antisat(check, tables[15], anti, nvme500)
+        _verify_table9_longbench(check, tables[16], l8)
 
     # 3. Exact unique validation for receipt-backed prose bullets
-    _verify_prose_bullets(check, readme, reports, mla, q3, l8, p9, sk, qb, t4_32_mla)
+    _verify_prose_bullets(check, readme, reports, v5_lw, v5_tp, mla, q3, l8, p9, sk, qb, t4_32_mla)
     lines = readme.splitlines()
     ab = v3["async_prefetch_decode_ab"]
     ar32, sr32, rep32 = ab["async_staggered_ri32"], ab["sync_unstaggered_ri32"], ab["sync_unstaggered_ri32_repeat"]
@@ -1340,6 +1579,9 @@ def verify_all(repo_root: Path) -> list[str]:
         f"p99 {float(sr32['p99_ms']):.2f} -> {float(rep32['p99_ms']):.2f} ms):",
     )
     for req_link in (
+        "reports/phase12_v050_layerwise_gqa_mla_receipt.json",
+        "reports/phase12_v050_tier_pareto_receipt.json",
+        "reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json",
         "reports/phase10_v030_crypto_receipt.json",
         "reports/phase11_v040_zig_crypto_receipt.json",
         "reports/phase11_v040_torch_mla_sbox_receipt.json",

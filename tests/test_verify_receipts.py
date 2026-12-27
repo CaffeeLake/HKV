@@ -142,7 +142,7 @@ class TestVerifyReceipts(unittest.TestCase):
             "T4.rows",
         )
         extra_table = "\n| Col | Val |\n|---|---:|\n| Foo | `123` |\n"
-        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 14 README benchmark tables")
+        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 17 README benchmark tables")
 
     def test_adversarial_prose_bullets_extra_text_and_duplicates(self) -> None:
         ruler_prefix = "- Custom synthetic RULER-style subset"
@@ -179,6 +179,48 @@ class TestVerifyReceipts(unittest.TestCase):
         self._assert_readme_fails("`117.89 ms`", "`17.89 ms`", "T_GPU_MLA.win_5070.open")
         self._assert_readme_fails("`145.23 ms` save", "`140.73 ms` save", "Bullet.V040.Qwen35")
         self._assert_readme_fails("`10.48×` (`3,089.06 -> 294.63 ms`", "`10.48×` (`3,089.06 -> 194.63 ms`", "Bullet.T4Sustained")
+
+    def test_v050_tables_and_receipts_catch_mutations(self) -> None:
+        self._assert_readme_fails(
+            "**`2,301.7`** (`114.5×` vs stream)",
+            "**`2,999.9`** (`114.5×` vs stream)",
+            "V050_T1.qwen25_7b_1m_gqa_32k_layerwise.prefill",
+        )
+        self._assert_readme_fails(
+            "**`195.1 / 195.6`**",
+            "**`105.1 / 195.6`**",
+            "V050_T2.ram_first_full.query",
+        )
+        self._assert_readme_fails(
+            "`full_restore=55.38 ms` (`cos=0.99998`)",
+            "`full_restore=15.38 ms` (`cos=0.99998`)",
+            "V050_T3.c4[2]",
+        )
+        self._assert_readme_fails(
+            "saved in `577.33 ms`, reopened cold in `69.21 ms`",
+            "saved in `577.33 ms`, reopened cold in `19.21 ms`",
+            "Bullet.V050.LayerwiseColdResume",
+        )
+        self._assert_readme_fails(
+            "`20.698 MiB` NVMe at `32,768` tokens",
+            "`10.698 MiB` NVMe at `32,768` tokens",
+            "Bullet.V050.LazySpill",
+        )
+
+        def mut_lw_probe(d):
+            d["qwen25_7b_1m_gqa_32k"]["layerwise"]["probes"][0]["hit"] = False
+
+        self._assert_receipt_fails("phase12_v050_layerwise_gqa_mla_receipt.json", mut_lw_probe, "probe[0]: hit=False disagrees")
+
+        def mut_spill(d):
+            d["lazy_spill_verification"]["needle_recalled_post_spill"] = False
+
+        self._assert_receipt_fails("phase12_v050_tier_pareto_receipt.json", mut_spill, "needle_recalled_post_spill is not True")
+
+        def mut_hf(d):
+            d["check_1_short_context_parity"]["hkv_tokens"][0] = 0
+
+        self._assert_receipt_fails("phase12_v050_hf_torch_mla_mps_e2e_receipt.json", mut_hf, "check_1 token arrays disagree")
 
     # --- Receipt-side mutation tests (README untouched) ---
 

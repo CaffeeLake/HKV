@@ -1,33 +1,31 @@
 # HorizonKV (HKV)
 
-![HorizonKV v0.4.1](assets/horizonkv_v040_banner.png)
+![HorizonKV v0.5.0](assets/horizonkv_v040_banner.png)
 
-**Tiered NVMe KV cache offloading for frozen Transformers, Sparse MoEs, Hybrid QSA and Gated-DeltaNet models, and Multi-Head Latent Attention (MLA): bounded `O(1)` active GPU KV working set and bounded Host RAM staging, backed by `O(T)` cold `int8` blocks on NVMe SSD, a shared pure-Zig native SIMD + AES-256-GCM engine, Level-2 MLA Super-Box indexing, staggered async NVMe decode prefetch, and optional per-session AEAD encryption with crypto-shredding.**
+**Adaptive tiered KV cache offloading for frozen Transformers, Sparse MoEs, Hybrid QSA and Gated-DeltaNet models, and Multi-Head Latent Attention (MLA): bounded `O(1)` active GPU KV working set, adaptive Host-RAM / NVMe auto-tiering (`tier_policy="nvme"|"ram_first"|"auto"`), universal zero-drift layerwise Flash L4 prefill (`horizonkv.prefill()`), a shared pure-Zig native SIMD + AES-256-GCM engine, Level-2 MLA Super-Box indexing, staggered async NVMe decode prefetch, and optional per-session AEAD encryption with crypto-shredding.**
 
-HorizonKV (`v0.4.1`, MIT) attaches to frozen pretrained models with zero weight retraining. It keeps GPU KV memory flat (for example `51.83 MiB` active full-attention GPU KV at `1,048,576` tokens on `Qwen4-35B-A3B` vs `25.00 GiB` stock), spills evicted `int8` blocks to NVMe with OS page-cache bypass (`F_NOCACHE` on macOS, page-aligned `fdatasync` + `POSIX_FADV_DONTNEED` on Linux), hides `83 ms` NVMe decode refresh stalls behind staggered 1-step-ahead async prefetch (`p99 = 15.60 ms`, `82.98 tok/s` sustained at `1M`), accelerates cold 32-layer 610K MLA queries `4.81×` with `5.59×` less NVMe index I/O via Level-2 `.mla.sbox` Super-Boxes + Zig 16-thread `pread`, and encrypts every cold NVMe block and manifest with per-session AES-256-GCM AEAD ([`SECURITY.md`](SECURITY.md)). Persistent cold Host RAM stays `0 B` on chronological NVMe streams including resumed sessions (`<32 KiB/layer` live tail off block boundaries; unordered GQA `L2->L4` eviction allocates an `8 B/tok` `O(T)` position map).
+HorizonKV (`v0.5.0`, MIT) attaches to frozen pretrained models with zero weight retraining. It keeps GPU KV memory flat (for example `51.83 MiB` active full-attention GPU KV at `1,048,576` tokens on `Qwen4-35B-A3B` vs `25.00 GiB` stock), runs zero-drift layer-by-layer Flash L4 prefill across GQA, Qwen3.5 hybrid, DeepSeek MLA, and Qwen4 (`2,301.7 tok/s`, `8/8` recall, `0` dropped tokens on `Qwen2.5-7B-Instruct-1M-4bit` at `32K`), adapts cold storage smoothly across Host RAM and NVMe SSD (`0 B` Host RAM in `nvme` mode up to `195.6 ms` 0-SSD-I/O RAM-tier `SBOX-8` queries in `ram_first` mode with live lazy RAM-to-NVMe spill), hides `83 ms` NVMe decode refresh stalls behind staggered 1-step-ahead async prefetch (`p99 = 15.60 ms`, `82.98 tok/s` sustained at `1M`), and encrypts every cold NVMe block and manifest with per-session AES-256-GCM AEAD ([`SECURITY.md`](SECURITY.md)). Persistent cold Host RAM stays `0 B` on chronological NVMe streams including resumed sessions (`<32 KiB/layer` live tail off block boundaries; unordered streaming GQA `L2->L4` eviction allocates an `8 B/tok` `O(T)` position map, eliminated by chronological `prefill(mode="layerwise")`).
 
-## What is new in `v0.4.1`
+## What is new in `v0.5.0`
 
-Community engineering release integrating cross-platform GPU receipts, Windows 11 support, HIP/CUDA FlashDecode, Linux `O_DIRECT`, GQA eviction-loss accounting, and strict cell-by-cell receipt verification:
+Closes the three remaining architectural gaps from `v0.4.1` with verified hardware receipts across MLX, PyTorch/MPS, and vLLM v1:
 
-1. **Verified community GPU MLA receipts (AMD ROCm, Linux CUDA, Windows 11 CUDA):** Added in-repo synthetic absorbed-MLA GPU receipts for AMD Radeon RX 9070 XT `gfx1201` (ROCm 7.2, `610K × 1L` and `610K × 60L`, `#4`), NVIDIA Tesla T4 (Kaggle/Colab CUDA 13.0, `610K × 1L` and `128K × 32L` sustained decode, `#16`), and NVIDIA RTX 5070 12 GB on Windows 11 (CUDA 12.8, `610K × 60L`, `#15`, `#17`), plus GPU/HIP/CUDA provenance capture in [`scripts/bench_cuda_mla.py`](scripts/bench_cuda_mla.py).
-2. **Windows 11 portability and developer guides:** Guarded POSIX-only `fcntl`/`resource` imports, routed all NVMe opens/closes (including `v0.4.0` `.mla.sbox` and delta files) through `O_BINARY` and thread-safe path-based Windows `pread`/`pwrite` emulation in [`horizonkv/torch_mla.py`](horizonkv/torch_mla.py), and added [`WINDOWS.md`](WINDOWS.md) (`#15`, `#17`) and [`CONTRIBUTING.md`](CONTRIBUTING.md) (`#18`).
-3. **Portable HIP/CUDA INT8 FlashDecode and Linux `O_DIRECT` primitives:** Added the vectorized wave32/warp32 Split-K INT8 GQA FlashDecode and shared-memory KV-reuse CUDA/HIP kernel ([`horizonkv/csrc/flash_decode_int8.cu`](horizonkv/csrc/flash_decode_int8.cu), [`horizonkv/flash_decode_cuda.py`](horizonkv/flash_decode_cuda.py), `#6`, `#13`), standalone Linux page-aligned `DirectIOFile` + `AsyncDirectPrefetcher` + A/B benchmark ([`horizonkv/direct_io.py`](horizonkv/direct_io.py), [`scripts/bench_direct_io_ab.py`](scripts/bench_direct_io_ab.py), `#5`, `#12`), and multi-token absorbed-MLA QBox chunk selector `select_candidate_mla_sboxes_chunk` ([`horizonkv/qbox.py`](horizonkv/qbox.py), `#14`).
-4. **Honest GQA dropped-KV accounting and cell-by-cell receipt verification:** Added zero-hot-path-overhead `dropped_kv_tokens` and `unarchived_kv_groups` counters to `X0LayerState`, `HorizonGQACache`, `cache_stats()`, and `hkv` CLI telemetry while documenting GQA `l4_frac=0.50` default vs `l4_frac=1.0` (`#3`, `#9`). Upgraded [`scripts/verify_receipts.py`](scripts/verify_receipts.py) and added [`tests/test_verify_receipts.py`](tests/test_verify_receipts.py) (`#2`, `#8`) to verify every cell of all 14 README benchmark tables and receipt-backed bullets mechanically.
-5. **Cross-platform reliability fixes:** Validated `HKV_L4_KEY_ENV` before importing `horizonkv.attach` in `sitecustomize.py` so missing `mlx` on Linux/Windows never masks fail-closed key errors (`#16`), normalized Hugging Face `cache` vs `past_key_values` across `transformers 4.x/5.15/5.20/5.24+` (`#11`, `#16`), and added x86_64 BLAS float32 tolerance in `test_qbox_torch_numpy_parity` (`#7`).
+1. Universal zero-drift `horizonkv.prefill()` now covers GQA, Qwen3.5 Hybrid, MLA, and Qwen4 via [`prefill_gqa_layerwise_l4()`](horizonkv/gqa_cache.py), [`horizonkv.prefill(model, input_ids, cache, mode="auto"|"layerwise"|"streaming")`](horizonkv/attach.py), and `--prefill-mode` across `hkv run|chat|serve|wrap` ([`horizonkv/cli.py`](horizonkv/cli.py)). Layerwise Flash L4 prefill evaluates exact causal attention one layer at a time and spills chronologically to NVMe, eliminating GQA/MLA streaming drift and mid-prefill NVMe scans: `2,301.7 tok/s` (`114.5×` faster than streaming, `1.09×` faster than Stock), `8/8` recall, `41.32 MiB` KV (`43.4×` smaller), `0` dropped tokens, and `0.34 MiB` Host RAM on zero-calibration `Qwen2.5-7B-Instruct-1M-4bit` at `32K`, and `1,579.1 tok/s` (`30.1×` faster than streaming, `7/8` vs Stock `6/8`) on `DeepSeek-Coder-V2-Lite-4bit` at `16K` (Section 1a).
+2. Adaptive 3-tier Host-RAM / NVMe auto-tiering adds `tier_policy="nvme"|"ram_first"|"auto"`, `host_ram_budget_mib`, `box_index_mode="auto"`, live lazy RAM-to-NVMe spill, 3-tier cold `load_session()` hydration, and RAM-resident `SBOX-8` + `DC-Box` Zig SIMD pruning in [`horizonkv/torch_mla.py`](horizonkv/torch_mla.py). Discrete-RAM servers can run full cold sessions in Host RAM (`195.6 ms` across `32L × 610K`, `1.78×` faster than NVMe disk, `0.00 MiB` SSD I/O, `256/256` needles & spans) and spill automatically to NVMe when exceeding `host_ram_budget_mib` (Section 1b). [`DirectIOFile`](horizonkv/direct_io.py) (`use_o_direct="auto"|True|False`) and multi-token [`select_candidate_mla_sboxes_chunk`](horizonkv/qbox.py) are wired directly into `TorchHorizonMLACache`, Apple Silicon `mps` `float64` margin norms are fixed, and `flash_decode_int8_cuda` and `DirectIOFile` are exported at top level in [`horizonkv/__init__.py`](horizonkv/__init__.py).
+3. vLLM `0.32.0` keyword construction is fixed in [`HorizonKVConnector`](horizonkv/vllm_connector.py) (`vllm_config=` keyword argument, Issue `#11`), propagating `sbox_size`, `box_index_mode`, `tier_policy`, and `host_ram_budget_mib` into `TorchHorizonMLASession` and tracking `.mla.sbox` files in eviction and integrity checks. [`scripts/53_bench_hf_torch_mla_e2e.py`](scripts/53_bench_hf_torch_mla_e2e.py) passes all 4 end-to-end checks on Apple Silicon `mps` GPU (`16/16` short-context parity, `11.40×` KV compression at `4,096` tok with `0 B` Host RAM, `0.000000` cold-resume logit diff, and `8/8` `mps` vLLM connector needles; Section 1c) and runs on CUDA GPUs via `--device cuda --model ...`.
 
-### `v0.4.0` core milestones (retained in `v0.4.1`)
+### `v0.4.0` and `v0.4.1` milestones (retained in `v0.5.0`)
 
 - Shared pure-Zig native core ([`horizonkv/_native/hkv_native.zig`](horizonkv/_native/hkv_native.zig), [`horizonkv/native.py`](horizonkv/native.py)) with zero external C or OpenSSL dependency, sharing the same Zig (`0.17+`) codebase as TensorFold (multi-threaded `Aes256Gcm`, 16-thread POSIX `pread`, `@Vector` SIMD box scoring, automatic Python fallback via `HKV_DISABLE_NATIVE=1`).
-- Level-2 MLA Super-Box (`.mla.sbox`, `sbox_size=8`) and `"disk" | "ram" | "gpu"` resident index modes (`4.81×` faster cold first query, `5.59×` less NVMe index I/O on 32L × 610K).
+- Level-2 MLA Super-Box (`.mla.sbox`, `sbox_size=8`) and `"disk" | "ram" | "gpu" | "auto"` resident index modes (`4.81×` faster cold first query, `5.59×` less NVMe index I/O on 32L × 610K; `1.78×` faster still in `ram_first` full Host-RAM hydration).
 - Qwen3.5 / Qwen3-Next hybrid gated-GQA + `GatedDeltaNet` `ArraysCache` atomic encrypted persistence, `4 KiB` sector alignment (`sector_align=True`), and L4 I/O latency telemetry.
-- Paired 32K/64K dense long-context reasoning, 20-turn encrypted cold-swap soak, and Higham-certified `ClusteredBallBoxIndex` + real-model spectral audit.
+- Community cross-platform contributions (`v0.4.1`): AMD ROCm 7.2 (`RX 9070 XT`), NVIDIA Tesla T4 CUDA, and Windows 11 CUDA (`RTX 5070`) MLA receipts; Windows 11 `O_BINARY` + [`WINDOWS.md`](WINDOWS.md) + [`CONTRIBUTING.md`](CONTRIBUTING.md); portable HIP/CUDA INT8 FlashDecode ([`horizonkv/csrc/flash_decode_int8.cu`](horizonkv/csrc/flash_decode_int8.cu)); GQA `dropped_kv_tokens` / `unarchived_kv_groups` accounting; and cell-by-cell receipt verification ([`scripts/verify_receipts.py`](scripts/verify_receipts.py)).
 
 Backends and adapters:
-- **Apple Silicon MLX** (`horizonkv.attach`, `hkv` CLI): Dense GQA (`Llama`, `Qwen2`, `Qwen3`, `Mistral`, `Phi3`), hybrid gated-GQA + `GatedDeltaNet` (`Qwen3.5`, `Qwen3-Next`), pure full-attention Sparse MoE (`Qwen3-MoE`), hybrid linear + `QSAIndexer` MoE (`Qwen4-35B-A3B`), and Multi-Head Latent Attention (`DeepSeek-V2`, `DeepSeek-V3`, `Kimi-K2`). Sliding-window/local-attention layers, Gemma2 softcapping layers, and unknown gated query projections are skipped or rejected cleanly. Note: on standard GQA models, `attach()` defaults to `l4_frac=0.50` (unarchived KV groups permanently discard evicted non-sink tokens, tracked by `cache_stats()["dropped_kv_tokens"]`; pass `l4_frac=1.0` for full L4 coverage), and `attach()` / `hkv` run streaming mode on GQA/MLA (zero-drift long-document ingestion uses `prefill_layerwise_l4` / `prefill_mla_layerwise_l4`).
-- **PyTorch / CUDA / ROCm MLA** ([`horizonkv/torch_mla.py`](horizonkv/torch_mla.py), [`scripts/bench_cuda_mla.py`](scripts/bench_cuda_mla.py)): Cross-platform Linux, macOS, and Windows 11 ([`WINDOWS.md`](WINDOWS.md)) absorbed-space `(c_KV, k_pe)` persistent NVMe `L4` cache with Level-2 `.mla.sbox` Super-Boxes, Zig 16-thread `pread` + SIMD scoring on POSIX, `"disk" | "ram" | "gpu"` index modes, async prefetch, tiled first-prefill scoring, and AES-256-GCM AEAD for `DeepSeek-V2 / V3 / R1 / Kimi-K2`. Verified on CPU (`32L × 610K` `SBOX-8` in Section 1a) and on single-GPU AMD ROCm 7.2, Linux CUDA, and Windows 11 CUDA synthetic MLA lookup benchmarks (Section 3b); end-to-end real-model CUDA LLM runs remain unbenchmarked.
-- **Portable HIP/CUDA INT8 FlashDecode & Linux `O_DIRECT`** ([`horizonkv/flash_decode_cuda.py`](horizonkv/flash_decode_cuda.py), [`horizonkv/direct_io.py`](horizonkv/direct_io.py)): Standalone Split-K INT8 GQA FlashDecode CUDA/HIP kernels (`head_dim=128`, with shared-memory KV reuse for `n_active >= 4096`) and page-aligned Linux `O_DIRECT` file + async prefetcher primitives.
-- **Experimental vLLM v1 KVConnector** ([`horizonkv/vllm_connector.py`](horizonkv/vllm_connector.py)): `KVConnectorBase_V1` adapter prototype with SHA-256 `SessionRegistry`, `full_restore` paged-KV scatter (default), and opt-in `dc_box_demand` pruning (unit/contract tested on CPU and API-checked against real vLLM `0.32.0` in `#11`; not yet benchmarked on a live multi-GPU vLLM cluster).
+- **Apple Silicon MLX** (`horizonkv.attach`, `horizonkv.prefill`, `hkv` CLI): Dense GQA (`Llama`, `Qwen2`, `Qwen3`, `Mistral`, `Phi3`), hybrid gated-GQA + `GatedDeltaNet` (`Qwen3.5`, `Qwen3-Next`), pure full-attention Sparse MoE (`Qwen3-MoE`), hybrid linear + `QSAIndexer` MoE (`Qwen4-35B-A3B`), and Multi-Head Latent Attention (`DeepSeek-V2`, `DeepSeek-V3`, `Kimi-K2`). Sliding-window/local-attention layers, Gemma2 softcapping layers, and unknown gated query projections are skipped or rejected cleanly. Note: on standard GQA models, `attach()` defaults to `l4_frac=0.50` (unarchived KV groups permanently discard evicted non-sink tokens, tracked by `cache_stats()["dropped_kv_tokens"]`; pass `l4_frac=1.0` for full L4 coverage), and `horizonkv.prefill(..., mode="auto")` / `hkv --prefill-mode auto` automatically route long fresh GQA and MLA prompts through zero-drift layerwise Flash L4 prefill.
+- **PyTorch / CUDA / ROCm / MPS MLA** ([`horizonkv/torch_mla.py`](horizonkv/torch_mla.py), [`scripts/bench_cuda_mla.py`](scripts/bench_cuda_mla.py), [`scripts/53_bench_hf_torch_mla_e2e.py`](scripts/53_bench_hf_torch_mla_e2e.py)): Cross-platform Linux, macOS (CPU + `mps`), and Windows 11 ([`WINDOWS.md`](WINDOWS.md)) absorbed-space `(c_KV, k_pe)` adaptive Host-RAM / NVMe `L4` cache with Level-2 `.mla.sbox` Super-Boxes (both NVMe and RAM tiers), Zig 16-thread `pread` + SIMD scoring on POSIX, `"disk" | "ram" | "gpu" | "auto"` index modes, `tier_policy="nvme"|"ram_first"|"auto"` with lazy spill, Linux `O_DIRECT` (`use_o_direct`), multi-token QBox chunk selection, async prefetch, tiled first-prefill scoring, and AES-256-GCM AEAD for `DeepSeek-V2 / V3 / R1 / Kimi-K2`. Verified on CPU (`32L × 610K` 3-tier Pareto in Section 1b and `SBOX-8` in Section 2a), end-to-end HF `DeepseekV3ForCausalLM` on Apple Silicon `mps` (synthetic weights, Section 1c), and single-GPU AMD ROCm 7.2, Linux CUDA, and Windows 11 CUDA synthetic MLA lookup benchmarks (Section 4b); pretrained multi-billion CUDA LLM runs remain external-hardware work.
+- **Portable HIP/CUDA INT8 FlashDecode & Linux `O_DIRECT`** ([`horizonkv/flash_decode_cuda.py`](horizonkv/flash_decode_cuda.py), [`horizonkv/direct_io.py`](horizonkv/direct_io.py)): Exported at package top level (`flash_decode_int8_cuda`, `DirectIOFile`, `AsyncDirectPrefetcher`); `DirectIOFile` is wired into `TorchHorizonMLACache(use_o_direct=...)` with graceful fallback on macOS/Windows.
+- **Experimental vLLM v1 KVConnector** ([`horizonkv/vllm_connector.py`](horizonkv/vllm_connector.py)): `KVConnectorBase_V1` adapter supporting vLLM `0.32.0` `vllm_config=` keyword construction, SHA-256 `SessionRegistry`, `.mla.sbox` + adaptive tiering propagation, `full_restore` paged-KV scatter (default), and opt-in `dc_box_demand` pruning (verified on CPU and Apple Silicon `mps` GPU in Section 1c; live multi-GPU vLLM cluster benchmarks remain future work).
 - **Optional TensorFold CLI wrapper** (`hkv tf`): Passes `--horizon-kv <dir>` to external optional Zig/Metal TensorFold binaries sharing `hkv_native.zig`.
 
 ---
@@ -52,14 +50,18 @@ pip install -e ".[cuda]"
 `import horizonkv` automatically registers Qwen4 `MODEL_REMAPPING` aliases (`horizonkv.register_qwen4()`) when `mlx-lm` is installed, so Qwen4, Qwen3.5, GQA, and MLA models all attach through the same API:
 
 ```python
+import mlx.core as mx
 import horizonkv
 from mlx_lm import load, generate
 
-model, tokenizer = load("mlx-community/Qwen4-35B-A3B-4bit-text")  # or Qwen3.5-2B-4bit, Llama, DeepSeek
-horizonkv.attach(model, nvme_dir="/tmp/hkv_l4", encrypt_l4=True, sector_align=True)  # pass l4_frac=1.0 on GQA for full L4 coverage
+model, tokenizer = load("mlx-community/Qwen2.5-7B-Instruct-1M-4bit")  # or Qwen4-35B-A3B, Qwen3.5, Llama, DeepSeek
+horizonkv.attach(model, nvme_dir="/tmp/hkv_l4", l4_frac=1.0, encrypt_l4=True, sector_align=True)
 
 cache = model.make_cache()
-text = generate(model, tokenizer, prompt="...", prompt_cache=cache, max_tokens=256)
+# Zero-drift layer-by-layer Flash L4 prefill for long documents (auto-routes GQA, Qwen3.5, MLA, Qwen4)
+doc_ids = mx.array([tokenizer.encode(long_document)], dtype=mx.int32)
+horizonkv.prefill(model, doc_ids, cache, mode="auto")
+text = generate(model, tokenizer, prompt="\nQuestion: ...", prompt_cache=cache, max_tokens=256)
 print(horizonkv.cache_stats(cache))  # GPU KV, NVMe bytes, dropped_kv_tokens, and L4 I/O latency telemetry
 
 # Save an atomic, self-contained immutable NVMe session (works on Qwen4, DeepSeek MLA, GQA, and Qwen3.5)
@@ -75,7 +77,8 @@ reloaded = horizonkv.load_session("/tmp/my_agent_session", encryption_key=key, r
 
 ```bash
 hkv info                                                                                                   # check Zig native core, adapters, AEAD & Metal device
-hkv run mlx-community/Qwen4-35B-A3B-4bit-text --nvme-dir /tmp/hkv_l4 --encrypt-l4 --sector-align -p "..."  # run with encrypted 4 KiB-aligned NVMe L4
+hkv run mlx-community/Qwen2.5-7B-Instruct-1M-4bit --nvme-dir /tmp/hkv_l4 --l4-frac 1.0 --prefill-mode auto -p "..."  # zero-drift layerwise prefill
+hkv run mlx-community/Qwen4-35B-A3B-4bit-text --nvme-dir /tmp/hkv_l4 --encrypt-l4 --sector-align -p "..."  # encrypted 4 KiB-aligned NVMe L4
 hkv chat mlx-community/Qwen4-35B-A3B-4bit-text --nvme-dir /tmp/hkv_l4                                      # incremental multi-turn chat
 hkv serve mlx-community/Qwen4-35B-A3B-4bit-text --nvme-dir /tmp/hkv_l4 --port 8080
 hkv wrap --nvme-dir /tmp/hkv_l4 --encrypt-l4 -- python your_existing_mlx_app.py                            # lazy import hook for mlx_lm
@@ -92,7 +95,10 @@ cfg = HorizonKVConnectorConfig(
     kv_lora_rank=512,
     qk_rope_head_dim=64,
     num_layers=60,
-    mode="full_restore",  # safe default for standard vLLM attention; dc_box_demand requires allow_external_demand_attention=True
+    sbox_size=8,
+    tier_policy="auto",          # "nvme" (0 B Host RAM), "ram_first", or "auto"
+    host_ram_budget_mib=512.0,   # keeps .mla.sbox in RAM, blocks on NVMe
+    mode="full_restore",         # safe default for standard vLLM attention; dc_box_demand requires allow_external_demand_attention=True
 )
 connector = HorizonKVConnector(config=cfg, role=KVConnectorRole.WORKER)
 ```
@@ -101,11 +107,55 @@ connector = HorizonKVConnector(config=cfg, role=KVConnectorRole.WORKER)
 
 ## Receipted hardware results
 
-All 14 benchmark tables and receipt-backed bullets below resolve to JSON receipts in [`reports/`](reports/), checked cell-by-cell by [`scripts/verify_receipts.py`](scripts/verify_receipts.py). All Apple Silicon MLX receipts were measured on an Apple M5 Max (128 GiB unified memory). Legacy pre-v0.2.1 receipts and pre-SBOX-8 GPU receipts are tagged explicitly.
+All 17 benchmark tables and receipt-backed bullets below resolve to JSON receipts in [`reports/`](reports/), checked cell-by-cell by [`scripts/verify_receipts.py`](scripts/verify_receipts.py). All Apple Silicon MLX and MPS receipts were measured on an Apple M5 Max (128 GiB unified memory). Legacy pre-v0.2.1 receipts and pre-SBOX-8 GPU receipts are tagged explicitly.
 
-### 1. `v0.4.0` Zig native core, MLA Super-Box, Dense Quality, and Qwen3.5 Hybrid receipts
+### 1. `v0.5.0` Universal zero-drift `prefill()`, 3-Tier Host-RAM / NVMe Pareto, and HF PyTorch + vLLM `mps` E2E
 
-#### 1a. 32-Layer × `610,000`-token MLA cold resume (`SBOX-8` + Zig parallel `pread` + SIMD)
+#### 1a. Zero-calibration `horizonkv.attach()` + `horizonkv.prefill()` on real MLX MLA and GQA
+
+Receipt: [`reports/phase12_v050_layerwise_gqa_mla_receipt.json`](reports/phase12_v050_layerwise_gqa_mla_receipt.json). Evaluates frozen pretrained `DeepSeek-Coder-V2-Lite-Instruct-4bit-mlx` (`16,384` tokens, 27L MLA) and `Qwen2.5-7B-Instruct-1M-4bit` (`32,768` tokens, 28L GQA, `l4_frac=1.0`, `dropped_kv_tokens=0`) across 8 planted passkeys (`5%..95%` depths) with zero calibration and zero precomputed tomography. Each arm runs in an isolated child process with `mx.set_cache_limit(2 GiB)`.
+
+| Model & mode (zero calibration, 8 depths) | Recall | Prefill (`tok/s`) | GPU KV | `L4` Host RAM | `L4` NVMe | Dropped KV | Peak GPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-Coder-V2-Lite-4bit` (`16K` MLA) · Stock | `6/8 (75.0%)` | `2,806.4` | `4,320.00 MiB` | `0.00 MiB` | `0.00 MiB` | `0` | `17.05 GiB` |
+| `DeepSeek-Coder-V2-Lite-4bit` (`16K` MLA) · Streaming | `8/8 (100.0%)` | `52.4` | `15.71 MiB` | `0.00 MiB` | `267.93 MiB` | `0` | `10.22 GiB` |
+| **`DeepSeek-Coder-V2-Lite-4bit` (`16K` MLA) · Layerwise** | **`7/8 (87.5%)`** | **`1,579.1`** (`30.1×` vs stream) | **`15.71 MiB`** (`275.0×`) | **`0.00 MiB`** | `267.93 MiB` | **`0`** | **`10.05 GiB`** |
+| `Qwen2.5-7B-Instruct-1M-4bit` (`32K` GQA) · Stock | `8/8 (100.0%)` | `2,105.1` | `1,792.00 MiB` | `0.00 MiB` | `0.00 MiB` | `0` | `7.86 GiB` |
+| `Qwen2.5-7B-Instruct-1M-4bit` (`32K` GQA) · Streaming | `8/8 (100.0%)` | `20.1` | `56.93 MiB` | `27.68 MiB` | `957.41 MiB` | `0` | `5.05 GiB` |
+| **`Qwen2.5-7B-Instruct-1M-4bit` (`32K` GQA) · Layerwise** | **`8/8 (100.0%)`** | **`2,301.7`** (`114.5×` vs stream) | **`41.32 MiB`** (`43.4×`) | **`0.34 MiB`** | `965.07 MiB` | **`0`** | **`4.79 GiB`** |
+
+- Cold `save_session()` / `load_session()` on the layerwise caches: `Qwen2.5-7B-Instruct-1M-4bit` (`32,768` tok) saved in `577.33 ms`, reopened cold in `69.21 ms`, and recalled `604819` (`hit=True`) at `65.2 tok/s` mean probe decode (`75.1 tok/s` Stock); `DeepSeek-Coder-V2-Lite-4bit` (`16,384` tok) saved in `178.58 ms`, reopened cold in `9.82 ms`, and reproduced the live layerwise prediction byte-for-byte on probe #3 (`emerald-lynx-412`, missed by both Stock and layerwise on the 16B base model).
+
+#### 1b. Adaptive 3-tier Host-RAM / NVMe memory Pareto (`32L × 610,000`-token MLA `SBOX-8`)
+
+Receipt: [`reports/phase12_v050_tier_pareto_receipt.json`](reports/phase12_v050_tier_pareto_receipt.json).
+- Methodology caveat: Reuses one synthetic `32L × 610,000`-token absorbed-MLA `SBOX-8` session (`20.94 GiB` dense fp16 equivalent, `12.08 GiB` NVMe, `256` planted needles, CPU lookup microbenchmark, zero Transformer layer compute) across all three `tier_policy` settings, plus a live `1L × 32,768`-token lazy RAM-to-NVMe spill check.
+
+| Tier policy (`32L × 610,000` tok, `SBOX-8`) | Active tier | Cold open (`ms`) | First / later query (`ms`) | Host RAM (`MiB`) | NVMe index read (`MiB`) | Pruned | Needles / spans | Speedup vs NVMe |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `tier_policy="nvme"` (`0 MiB` budget) | `nvme_disk` | `19.2` | `350.7 / 347.7` | `0.00` | `240.35` | `99.83%` | `256/256` / `256/256` | `1.00×` |
+| `tier_policy="auto"` (`512 MiB` budget) | `nvme_ram_index` | `19.2` | `354.4 / 328.2` | `167.96` | `93.39` (`2.57×`) | `99.83%` | `256/256` / `256/256` | `1.06×` |
+| **`tier_policy="ram_first"` (`16,384 MiB` budget)** | **`ram`** | `2,928.8` | **`195.1 / 195.6`** | `12,373.95` | **`0.00`** | `99.83%` | **`256/256` / `256/256`** | **`1.78×`** |
+
+- Live lazy RAM-to-NVMe spill (`1L × 32,768` tok, `8.0 MiB` RAM cap): started in `ram` at `4,096` tokens (`2.208 MiB` RAM, `0.000 MiB` NVMe), spilled automatically to `nvme_ram_index` past the cap (`0.007 MiB` RAM, `20.698 MiB` NVMe at `32,768` tokens), and recalled the pre-spill needle (`needle_recalled_post_spill=True`).
+
+#### 1c. End-to-end `DeepseekV3ForCausalLM` and `vLLM v1` connector on `mps`
+
+Receipt: [`reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json`](reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json).
+- Methodology caveat: Runs full multi-layer `transformers.DeepseekV3ForCausalLM` forward passes (8 layers, `H=8`, `hidden=512`, `kv_lora_rank=256`, `qk_rope_head_dim=32`, synthetic random weights in `float32` on Apple Silicon `mps` GPU to avoid a Stock HF `transformers 5.27.1` MPS `bfloat16` causal-mask bug) plus `HorizonKVConnector(vllm_config=...)` on `mps`. On NVIDIA/AMD GPUs, pass `--device cuda --model deepseek-ai/DeepSeek-V2-Lite-Chat` to [`scripts/53_bench_hf_torch_mla_e2e.py`](scripts/53_bench_hf_torch_mla_e2e.py).
+
+| Check (`DeepseekV3ForCausalLM`, `8L`, `mps/float32`) | Scope | Measured result | Status |
+|---|---|---|---|
+| `1. Short-context parity vs Stock DynamicCache` | `T=64`, `16` gen tok | `prefill diff=2.50e-06`, `decode diff=1.34e-06`, `16/16` tokens | `PASS` |
+| `2. Long-context NVMe L4 compression (SBOX-8)` | `T=4,096`, `hot=128` | `3.170 MiB` vs `36.141 MiB` (`11.40×`), `0 B` Host RAM, `10.20 MiB` NVMe (`27.9` vs `122.9 tok/s`) | `PASS` |
+| `3. Cold save_session() / load_session()` | `T=4,096` | `save=11.69 ms`, `cold_open=16.65 ms`, `logit diff=0.000000`, `top1_match=True` | `PASS` |
+| `4. vLLM v1 HorizonKVConnector (vllm_config=...)` | `8L × 1,024` on `mps` | `full_restore=55.38 ms` (`cos=0.99998`), `dc_box=80.52 ms` (`8/8` needles, `70.9%` pruned, `cos=0.99997`) | `PASS` |
+
+---
+
+### 2. `v0.4.0` Zig native core, MLA Super-Box, Dense Quality, and Qwen3.5 Hybrid receipts
+
+#### 2a. 32-Layer × `610,000`-token MLA cold resume (`SBOX-8` + Zig parallel `pread` + SIMD)
 
 Receipt: [`reports/phase11_v040_torch_mla_sbox_receipt.json`](reports/phase11_v040_torch_mla_sbox_receipt.json).
 - **Methodology caveat:** Synthetic 32-layer absorbed-MLA CPU lookup microbenchmark (`610,000` tokens, `d_c=512`, `d_pe=64`, `H=16`, isotropic `N(0, 1)` background latents, `1.4×` RMSNorm planted needles, zero Transformer layer compute, `PCIe H2D = 0 B` on CPU). Measures cold NVMe index I/O, Zig `pread` + SIMD scoring, Level-2 `.mla.sbox` pruning, and retrieval plumbing across a `12.08 GiB` (`12,373.95 MiB`) NVMe session (`20.94 GiB` dense fp16 equivalent).
@@ -117,7 +167,7 @@ Receipt: [`reports/phase11_v040_torch_mla_sbox_receipt.json`](reports/phase11_v0
 | **`SBOX-8` disk mode (Zig v0.4 default)** | **`384.3`** | **`407.0`** | **`240.35`** (**`5.59×`**) | **`0.00`** | `26.88` (`797.9×`) | **`256/256`** | **`256/256`** | `0.99997` | **`4.81×`** first / **`4.39×`** later |
 | **`SBOX-8` RAM-index mode (Zig v0.4)** | **`381.1`** | **`339.2`** | **`93.39`** (**`14.39×`**) | `167.96` | `26.88` (`797.9×`) | **`256/256`** | **`256/256`** | `0.99997` | **`4.85×`** first / **`5.27×`** later |
 
-#### 1b. Pure-Zig `Aes256Gcm` live encryption overhead (`Qwen4-35B-A3B`, `131,072` tokens)
+#### 2b. Pure-Zig `Aes256Gcm` live encryption overhead (`Qwen4-35B-A3B`, `131,072` tokens)
 
 Receipts: [`reports/phase11_v040_zig_crypto_receipt.json`](reports/phase11_v040_zig_crypto_receipt.json) (v0.4.0 Zig `std.crypto.aead.aes_gcm.Aes256Gcm`) vs [`reports/phase10_v030_crypto_receipt.json`](reports/phase10_v030_crypto_receipt.json) (v0.3.0 Python `cryptography`/OpenSSL). Both run 3 interleaved Plaintext vs Encrypted pairs at `131,072` tokens (`n_sboxes=512 > 400`, exercising `.kv`, `16 KiB .idx` pages, and `.sbox` live during `ri=16` async-prefetched decode):
 
@@ -130,7 +180,7 @@ Receipts: [`reports/phase11_v040_zig_crypto_receipt.json`](reports/phase11_v040_
 | **NVMe L4 footprint (`n_sboxes=512`)** | `1,371.27 MiB` | `1,377.71 MiB` (`+0.47%`) | **`1,377.71 MiB` (`+0.47%`)** | Identical wire format; zero OpenSSL dep in Zig |
 | **Decode token parity & tamper checks** | baseline | `0/384` diff, `5/5` tamper | **`0/384` diff, `5/5` tamper** | Exact greedy match + crypto-shred verified on `close()` |
 
-#### 1c. Paired Stock vs HorizonKV dense long-context reasoning (`32K` and `64K`, `Qwen4-35B-A3B`)
+#### 2c. Paired Stock vs HorizonKV dense long-context reasoning (`32K` and `64K`, `Qwen4-35B-A3B`)
 
 Receipt: [`reports/phase11_v040_dense_quality_receipt.json`](reports/phase11_v040_dense_quality_receipt.json). Evaluates 12 non-needle tasks on the exact same prompts: 4 four-hop variable-tracking chains (`8% -> 34% -> 62% -> 86%`), 4 five-key distributed aggregations (`10%..90%`), and 4 cross-file HorizonKV codebase diagnosis questions (Zig + Python source files), graded with field-bound regexes (`max_new_tokens=64`):
 
@@ -143,13 +193,13 @@ Receipt: [`reports/phase11_v040_dense_quality_receipt.json`](reports/phase11_v04
 
 *(Note: At `65,536` tokens, Stock `VT_04` wrote out a verbose reasoning chain and hit `max_new_tokens=64` right after typing the first digit `6` of `6208`, while Stock `AGG_04` genuinely missed `PR-7A` and answered `PR-7D`.)*
 
-#### 1d. 20-Turn encrypted cold-swap soak & live `Qwen3.5-2B-4bit` hybrid persistence
+#### 2d. 20-Turn encrypted cold-swap soak & live `Qwen3.5-2B-4bit` hybrid persistence
 
 Receipt: [`reports/phase11_v040_multiturn_soak_receipt.json`](reports/phase11_v040_multiturn_soak_receipt.json).
 - In a 20-turn, 4-session encrypted soak (`Qwen4-35B-A3B-4bit`, `4 × 16,384` base tokens, AES-256-GCM + atomic `gen_<id>` overwrite each turn), HorizonKV hit **`20/20`** cross-session and cross-turn recall, held active GPU KV flat at **`50.33–51.08 MiB`**, opened cold encrypted sessions in **`71.75 ms`** mean, and held a steady-state open FD delta of **`0`** (`78` FDs at Turn 0 through `78` FDs at Turn 19).
 - On live `Qwen3.5-2B-4bit` (`16,405` tokens, `sector_align=True`, `encrypt_l4=True`), HorizonKV patched `6/24` full-attention `Qwen3NextAttention` layers while preserving 18 `GatedDeltaNet` `ArraysCache` layers, matched Stock at **`0.000000`** short-prompt max logit diff (`9.63 MiB` GPU KV, `144.56 MiB` encrypted NVMe, `100%` of `.blk` files `4 KiB`-aligned), reopened cold in **`31.40 ms`** (`145.23 ms` save), matched **`48/48` bit-exact cold-resumed decode tokens (`0.000000` max logit diff)**, and recalled **`NEBULA-8842`** from cold encrypted NVMe `L4`.
 
-#### 1e. Real-model `ClusteredBallBoxIndex` empirical audit (`Qwen4-35B-A3B`, `65,536` tokens)
+#### 2e. Real-model `ClusteredBallBoxIndex` empirical audit (`Qwen4-35B-A3B`, `65,536` tokens)
 
 Receipt: [`reports/phase11_v040_clustered_qbox_receipt.json`](reports/phase11_v040_clustered_qbox_receipt.json).
 - Extracted `16,384` real 128-D `QSAIndexer` keys and 24 real 4-head queries from Layers 3, 23, and 39 of `Qwen4-35B-A3B-4bit`.
@@ -158,7 +208,7 @@ Receipt: [`reports/phase11_v040_clustered_qbox_receipt.json`](reports/phase11_v0
 
 ---
 
-### 2. `Qwen4-35B-A3B` (256 experts, 1M native): `1,048,576`-token evaluation
+### 3. `Qwen4-35B-A3B` (256 experts, 1M native): `1,048,576`-token evaluation
 
 Stock `Qwen4-35B-A3B` has 30 linear-attention layers (`61.55 MiB` SSM state) and 10 `full_attention` layers using `QSAIndexer`. At `1,048,576` tokens, stock `Qwen4-35B-A3B` allocates `25.00 GiB` of GPU KV across those 10 full-attention layers. HorizonKV (`palimpsest/mlx_x0/qwen4_hkv.py`) aligns `int8` KV and `fp16` compressed indexer blocks to Qwen4's 4-token `QSAIndexer` layout on NVMe, keeping all `S > 1` prefill chunks and prompts exact per query (strictly causal, zero cross-token block cap) while using a Level-2 `B=64` Super-Box (`idx.sbox`, approximate fixed-budget `top_sboxes=256`) for `S == 1` live decode refreshes past ~102K tokens.
 
@@ -223,11 +273,11 @@ Receipt: [`reports/phase9_coding_agent_qwen4_64k_receipt.json`](reports/phase9_c
 
 ---
 
-### 3. DeepSeek MLA on MLX and PyTorch/CUDA/ROCm
+### 4. DeepSeek MLA on MLX and PyTorch/CUDA/ROCm
 
 Stock `mlx-lm` expands DeepSeek-V2's `kv_b_proj` into 16 full heads (`33.75 GiB` GPU KV at `128K` on a 16B model). HorizonKV stores compressed `(c_KV: 512, k_pe: 64)` latents in bounded GPU VRAM plus `O(T)` NVMe `B=16` `DC-Box` blocks, scoring cold latents in standard DeepSeek absorbed query space (`q_nope @ W_UK @ c_KV^T + q_pe @ k_pe^T`, supporting 4-bit quantized `kv_b_proj`).
 
-#### 3a. Apple Silicon MLX: `DeepSeek-Coder-V2-Lite-Instruct` (16B / 27L MLA, pre-v0.2.1 receipt)
+#### 4a. Apple Silicon MLX: `DeepSeek-Coder-V2-Lite-Instruct` (16B / 27L MLA, pre-v0.2.1 receipt)
 
 Receipt: [`reports/phase9_deepseek_mla_receipt.json`](reports/phase9_deepseek_mla_receipt.json) *(pre-v0.2.1 `mla.py`: streaming rows skipped `L4` on `L > 64` chunks and sampled `15.71 MiB` hot-only KV before decode; active decode adds up to `~60.8 MiB` working set)*. Streaming throughput and layerwise-recall throughput are listed separately below:
 
@@ -242,10 +292,10 @@ Receipt: [`reports/phase9_deepseek_mla_receipt.json`](reports/phase9_deepseek_ml
 
 - At `16K`, layerwise Flash MLA NVMe scored `7/8` vs Stock `6/8` (`n=8`, small-sample variance) with `1,725.1 tok/s` prefill and `10.05 GiB` peak GPU. At `64K`, both matched at `3/8` (2.4B-active base model drops off past 16K) with `486.7 tok/s` layerwise prefill (`1.55×` slower than Stock) and `14.90 GiB` peak GPU.
 
-#### 3b. Community GPU and CPU synthetic absorbed-MLA receipts (flat `.mla.box`, pre-`SBOX-8`)
+#### 4b. Community GPU and CPU synthetic absorbed-MLA receipts (flat `.mla.box`, pre-`SBOX-8`)
 
 Receipts: [`reports/phase9_torch_mla_610k_cpu_receipt.json`](reports/phase9_torch_mla_610k_cpu_receipt.json), [`reports/phase9_torch_mla_610k_rocm_receipt.json`](reports/phase9_torch_mla_610k_rocm_receipt.json), [`reports/phase9_torch_mla_610k_60l_rocm_receipt.json`](reports/phase9_torch_mla_610k_60l_rocm_receipt.json), [`reports/phase9_torch_mla_610k_cuda_t4_receipt.json`](reports/phase9_torch_mla_610k_cuda_t4_receipt.json), [`reports/phase9_torch_mla_128k_32layer_cuda_t4_sustained_receipt.json`](reports/phase9_torch_mla_128k_32layer_cuda_t4_sustained_receipt.json), and [`reports/win_rtx5070_mla_receipt.json`](reports/win_rtx5070_mla_receipt.json).
-- **Methodology caveat:** All rows below run `scripts/bench_cuda_mla.py` synthetic absorbed-MLA lookup (`d_c=512`, `d_pe=64`, `H=16`, isotropic `N(0, 1)` background latents, `1.4×` RMSNorm needles at `~33.6σ` SNR, zero Transformer layer compute). These community runs ran on `v0.2.1` / `v0.3.0` flat `.mla.box` scanning (prior to `v0.4.0` Level-2 `.mla.sbox` + Zig `pread` in Section 1a).
+- **Methodology caveat:** All rows below run `scripts/bench_cuda_mla.py` synthetic absorbed-MLA lookup (`d_c=512`, `d_pe=64`, `H=16`, isotropic `N(0, 1)` background latents, `1.4×` RMSNorm needles at `~33.6σ` SNR, zero Transformer layer compute). These community runs ran on `v0.2.1` / `v0.3.0` flat `.mla.box` scanning (prior to `v0.4.0` Level-2 `.mla.sbox` + Zig `pread` in Section 2a and `v0.5.0` adaptive tiering in Section 1b).
 
 | Hardware & runtime (flat `.mla.box`, pre-`SBOX-8`) | Shape | Prefill (`tok/s`) | Active GPU KV | Host RAM | NVMe disk | Cold open | First / mean query | Needles / spans |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -261,7 +311,7 @@ Receipts: [`reports/phase9_torch_mla_610k_cpu_receipt.json`](reports/phase9_torc
 
 ---
 
-### 4. Single-group real-tensor offload simulation (`FlexGen` vs `ShadowKV` vs `HorizonKV DC-Box`)
+### 5. Single-group real-tensor offload simulation (`FlexGen` vs `ShadowKV` vs `HorizonKV DC-Box`)
 
 Receipt: [`reports/phase9_groundbreaking_receipt.json`](reports/phase9_groundbreaking_receipt.json) (v0.2.1 post-fix, equal `256`-group linear extrapolation and equal `256` tokens/head budget).
 - **Methodology caveat:** Measures **1 KV group** (`Meta-Llama-3.1-8B-Instruct` Layer 15, Group 0, `65,536` tokens, 64 queries across 4 GQA heads) and linearly extrapolates bytes ×256 to a 32-layer model. Layers `0..14` ran with a 1,024-token prefix window, queries ran through layers `0..14` with `cache=None` shifted to `offset=65536`, and the ShadowKV baseline is a simplified rank-32 full-scan SVD fit on `[:4096]` rather than ShadowKV's full runtime.
@@ -278,7 +328,7 @@ Pre-RoPE SVD-32 ShadowKV beats `DC-Box` on all three attention-quality metrics (
 
 ---
 
-### 5. Pure `48/48` full-attention Sparse MoE: `Qwen3-30B-A3B-Instruct-2507` (legacy pre-v0.2.1 receipts)
+### 6. Pure `48/48` full-attention Sparse MoE: `Qwen3-30B-A3B-Instruct-2507` (legacy pre-v0.2.1 receipts)
 
 Receipts: [`reports/phase8_qwen3_30b_moe_receipt.json`](reports/phase8_qwen3_30b_moe_receipt.json) and [`reports/phase9_groundbreaking_receipt.json`](reports/phase9_groundbreaking_receipt.json). Uses precomputed per-group tomography ([`reports/head_profiles_qwen3_30b_moe.json`](reports/head_profiles_qwen3_30b_moe.json)). Both GPU-only (`use_l4=False`) and Layerwise Flash NVMe `L4` (`use_l4=True`) regimes are shown side-by-side:
 
@@ -299,9 +349,9 @@ Caveats on Qwen3-30B-A3B:
 
 ---
 
-### 6. Dense GQA (`Llama-3.1-8B` and `Qwen2.5-7B`, legacy Phase-7/8 receipts)
+### 7. Dense GQA (`Llama-3.1-8B` and `Qwen2.5-7B`, legacy Phase-7/8 receipts)
 
-These receipts used precomputed tomography (`reports/head_profiles_llama31_8b.json`) and a learned admission-gate checkpoint. Zero-calibration GQA defaults (`horizonkv.attach`) are unit-tested and verified live on `Qwen3.5` (Section 1d), but have not been re-benchmarked across these legacy Phase-7/8 suites.
+These legacy receipts used precomputed tomography (`reports/head_profiles_llama31_8b.json`) and a learned admission-gate checkpoint. Zero-calibration `horizonkv.attach()` + `horizonkv.prefill()` on `Qwen2.5-7B-Instruct-1M-4bit` (`32K`, `8/8` recall, `0` dropped tokens) and `Qwen3.5-2B-4bit` (`16K`) are verified in Sections 1a and 2d.
 
 #### Peak GPU RAM and Metal FlashDecode (`use_l4=False`, cloned multi-session prefill)
 
@@ -377,8 +427,15 @@ Ran in **Host RAM `L4` mode** (`282 MiB` mean, not NVMe) with learned admission 
 pytest -q
 HKV_DISABLE_NATIVE=1 pytest -q
 
-# Verify all 14 README benchmark tables and receipt-backed bullets cell-by-cell
+# Verify all 17 README benchmark tables and receipt-backed bullets cell-by-cell
 python scripts/verify_receipts.py
+
+# 0. v0.5.0 Zero-drift universal prefill (MLA + GQA), 3-tier Host-RAM/NVMe Pareto, and HF PyTorch + vLLM E2E
+python scripts/51_bench_v050_layerwise_gqa_mla.py --mla-tokens 16384 --gqa-tokens 32768 --out reports/phase12_v050_layerwise_gqa_mla_receipt.json
+python scripts/52_bench_v050_tier_pareto.py --tokens 610000 --layers 32 --device cpu --out reports/phase12_v050_tier_pareto_receipt.json
+python scripts/53_bench_hf_torch_mla_e2e.py --device mps --layers 8 --long-len 4096 --out reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json
+# On NVIDIA/AMD CUDA GPUs with pretrained weights:
+# python scripts/53_bench_hf_torch_mla_e2e.py --device cuda --model deepseek-ai/DeepSeek-V2-Lite-Chat --long-len 16384 --out reports/cuda_hf_mla_e2e.json
 
 # 1. v0.4.0 32-Layer x 610,000-token MLA SBOX-8 + Zig pread/SIMD cold resume benchmark (CPU or --device cuda)
 python scripts/bench_cuda_mla.py --device cpu --tokens 610000 --layers 32 --sbox-size 8 --box-index-mode disk --cleanup
@@ -424,7 +481,7 @@ HorizonKV is an open-source systems integration building directly on prior KV ev
 
 ## Scope and tradeoffs
 
-- **Storage and compute complexity:** Active GPU KV (`~9.6–57 MiB`) stays `O(1)` in context length, while cold `int8` blocks grow `O(T)` on NVMe (`1.07 GiB` at `64K` MLA; `2.18 GiB` at `64K` Llama-3.1-8B; `6.56 GiB` at `256K` Qwen3-30B; `10.71 GiB` at `1M` Qwen4-35B) and refresh index scans grow `O(T/B)` (reduced `5.59×` on 32L × 610K MLA via Level-2 `.mla.sbox`, or `14.39×` with RAM-resident `.mla.sbox`). On systems with abundant discrete Host RAM and small per-token KV, keeping `L4` in RAM (`nvme_dir=None` or `box_index_mode="ram"`) is faster than SSD paging; NVMe Direct-I/O targets unified-memory Apple Silicon machines and multi-session servers exceeding RAM capacity.
-- **Latency tradeoffs:** Exact un-capped causal prefill on Qwen4 at 1M ran at `436.4 tok/s` (`78.7%` of Stock `554.3 tok/s`, up `1.58×` from `v0.2.1`'s `276.1 tok/s`; `880.9 tok/s` at 64K vs Stock `2,254.9 tok/s`). At 1M decode, staggered async prefetch sustains `82.98 tok/s` (`p99 = 15.60 ms`) at `ri=32` and `80.27 tok/s` (`p99 = 15.71 ms`) at `ri=16`, while matched every-step synchronous refresh (`ri=1`) runs at `12.7 tok/s` (`p99 = 112.0 ms`). Enabling AES-256-GCM AEAD with the v0.4.0 Zig core adds `+12.20% ± 1.02%` prefill wall-time overhead at 131K (down from `+24.01%` in Python) with `+0.01 ms` median decode delta (`p50 = 13.03` vs `13.02 ms`). Layerwise MLA recall at 64K ran at `486.7 tok/s` (`0.64×` of Stock). On Llama-3.1-8B `N=500`, 20 NVMe queries took `139.84 s` vs `19.37 s` for Teacher.
+- **Storage and compute complexity:** Active GPU KV (`~9.6–57 MiB`) stays `O(1)` in context length, while cold `int8` blocks grow `O(T)` on NVMe (`1.07 GiB` at `64K` MLA; `2.18 GiB` at `64K` Llama-3.1-8B; `6.56 GiB` at `256K` Qwen3-30B; `10.71 GiB` at `1M` Qwen4-35B) and refresh index scans grow `O(T/B)` (reduced `5.59×` on 32L × 610K MLA via Level-2 `.mla.sbox`, or `14.39×` with RAM-resident `.mla.sbox`). On systems with spare Host RAM, `tier_policy="ram_first"` or `tier_policy="auto"` with `host_ram_budget_mib` keeps full cold sessions or `.mla.sbox` indexes in Host RAM (`195.6 ms` across 32L × 610K with `0 B` SSD I/O) and spills automatically to NVMe only past the configured RAM budget; strict `tier_policy="nvme"` keeps `0 B` permanent Host RAM for unified-memory Apple Silicon machines and multi-session servers exceeding RAM capacity.
+- **Latency tradeoffs:** Zero-drift universal `horizonkv.prefill(..., mode="layerwise")` reaches `2,301.7 tok/s` on `Qwen2.5-7B-Instruct-1M-4bit` (`32K`, `114.5×` faster than streaming `20.1 tok/s`, `1.09×` faster than Stock `2,105.1 tok/s`) and `1,579.1 tok/s` on `DeepSeek-Coder-V2-Lite-4bit` (`16K`, `30.1×` faster than streaming `52.4 tok/s`). Exact un-capped causal prefill on Qwen4 at 1M ran at `436.4 tok/s` (`78.7%` of Stock `554.3 tok/s`, up `1.58×` from `v0.2.1`'s `276.1 tok/s`; `880.9 tok/s` at 64K vs Stock `2,254.9 tok/s`). At 1M decode, staggered async prefetch sustains `82.98 tok/s` (`p99 = 15.60 ms`) at `ri=32` and `80.27 tok/s` (`p99 = 15.71 ms`) at `ri=16`, while matched every-step synchronous refresh (`ri=1`) runs at `12.7 tok/s` (`p99 = 112.0 ms`). Enabling AES-256-GCM AEAD with the v0.4.0 Zig core adds `+12.20% ± 1.02%` prefill wall-time overhead at 131K (down from `+24.01%` in Python) with `+0.01 ms` median decode delta (`p50 = 13.03` vs `13.02 ms`). Layerwise MLA recall at 64K ran at `486.7 tok/s` (`0.64×` of Stock). On Llama-3.1-8B `N=500`, 20 NVMe queries took `139.84 s` vs `19.37 s` for Teacher.
 - **Working-set cap and approximation:** Each decode step attends to a bounded active window (`~512–2,048` paged + hot tokens), quantized to `int8` in cold storage. Single-step dense synthesis across tens of thousands of simultaneous symbols benefits from multi-step generation. On standard GQA models, `l4_frac=0.50` archives half of `(layer, KV group)` pairs by default (`l4_frac=1.0` archives all pairs and eliminates unarchived drops).
-- **Backbone limits and unbenchmarked backends:** HorizonKV preserves exact RoPE positions (including partial RoPE on Qwen3.5); recall beyond a backbone's trained horizon reflects the frozen weights. All MLX hardware receipts were measured on Apple Silicon (M5 Max 128 GiB). Single-GPU CUDA/ROCm/Windows synthetic MLA lookup receipts are included in Section 3b; end-to-end real-model CUDA LLM benchmarks and live multi-GPU vLLM cluster benchmarks remain future work.
+- **Backbone limits and unbenchmarked backends:** HorizonKV preserves exact RoPE positions (including partial RoPE on Qwen3.5); recall beyond a backbone's trained horizon reflects the frozen weights. All MLX and Apple Silicon `mps` receipts were measured on an Apple M5 Max (128 GiB). Single-GPU CUDA/ROCm/Windows synthetic MLA lookup receipts are included in Section 4b and an end-to-end HF `DeepseekV3ForCausalLM` + `vLLM` connector receipt (synthetic weights on `mps`) is included in Section 1c; pretrained multi-billion CUDA LLM runs and live multi-GPU vLLM cluster benchmarks remain external-hardware work.

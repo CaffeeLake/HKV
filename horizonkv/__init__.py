@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -13,8 +13,18 @@ from horizonkv.crypto import (
     key_from_env,
     normalize_l4_key,
 )
+from horizonkv.direct_io import (
+    SECTOR_SIZE,
+    AsyncDirectPrefetcher,
+    DirectIOFile,
+    supports_o_direct,
+)
 from horizonkv.native import native_available, native_info
-from horizonkv.qbox import ClusteredBallBoxIndex, build_clustered_ball_box_index
+from horizonkv.qbox import (
+    ClusteredBallBoxIndex,
+    build_clustered_ball_box_index,
+    select_candidate_mla_sboxes_chunk,
+)
 
 __all__: list[str] = [
     "__version__",
@@ -27,10 +37,15 @@ __all__: list[str] = [
     "generate_l4_key",
     "normalize_l4_key",
     "key_from_env",
+    "SECTOR_SIZE",
+    "DirectIOFile",
+    "AsyncDirectPrefetcher",
+    "supports_o_direct",
     "native_available",
     "native_info",
     "ClusteredBallBoxIndex",
     "build_clustered_ball_box_index",
+    "select_candidate_mla_sboxes_chunk",
 ]
 
 try:
@@ -40,12 +55,14 @@ try:
         close_cache,
         detect_architecture,
         load_session,
+        prefill,
         save_session,
     )
     from horizonkv.gqa_cache import (
         HorizonGQAAttention,
         HorizonGQACache,
         load_gqa_session,
+        prefill_gqa_layerwise_l4,
         save_gqa_session,
     )
     from horizonkv.mla import (
@@ -67,6 +84,7 @@ try:
     _HAS_MLX = True
     __all__.extend([
         "attach",
+        "prefill",
         "cache_stats",
         "close_cache",
         "detect_architecture",
@@ -75,6 +93,7 @@ try:
         "load_session",
         "save_gqa_session",
         "load_gqa_session",
+        "prefill_gqa_layerwise_l4",
         "save_mla_session",
         "load_mla_session",
         "prefill_mla_layerwise_l4",
@@ -89,6 +108,11 @@ except ImportError:
     _HAS_MLX = False
 
 try:
+    from horizonkv.flash_decode_cuda import (
+        flash_decode_int8_cuda,
+        flash_decode_int8_reference,
+        has_native_flash_decode_ext,
+    )
     from horizonkv.torch_mla import (
         TorchHorizonMLAAttention,
         TorchHorizonMLACache,
@@ -105,6 +129,9 @@ try:
         "torch_mla_absorbed_attention",
         "is_hf_deepseek_mla",
         "wrap_hf_deepseek_mla",
+        "flash_decode_int8_cuda",
+        "flash_decode_int8_reference",
+        "has_native_flash_decode_ext",
     ])
 except ImportError:
     _HAS_TORCH_MLA = False
