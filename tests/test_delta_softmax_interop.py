@@ -760,11 +760,12 @@ def test_stage2_persistent_overflow_nvme_spill_and_buried_fact_recall(tmp_path: 
         assert c_hkv.n_cold_pages == 13
         assert c_hkv.disk_bytes() > 0
         assert c_hkv.num_active_pages == 6  # Active GPU VRAM strictly bounded at max_pages=6!
-        # Compact cold log_mass metadata is float16 of shape (cap, H_kv) -> 2*H_kv B/page
+        # Compact cold metadata: fp16 log_mass (2*H_kv) + birth_id (4) + fp16 erasure w (2*H_kv*DE) + gamma (2*H_kv) + alive (1)
         assert c_hkv._cold_page_log_mass is not None
         assert c_hkv._cold_page_log_mass.dtype == np.float16
         assert c_hkv._cold_page_log_mass.shape[1] == H_kv
-        assert c_hkv.host_bytes() == 13 * (H_kv * 2 + 4)  # 0 B GroupL4Archive host RAM + compact cold meta!
+        de = int(c_hkv._cold_erase_dim)
+        assert c_hkv.host_bytes() == 13 * (H_kv * 2 + 4 + H_kv * de * 2 + H_kv * 2 + 1)
 
         # Query aligned with buried persistent needle_vec!
         q_arr = np.zeros((1, 1, D), dtype=np.float32)

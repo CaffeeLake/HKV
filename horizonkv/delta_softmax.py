@@ -8,19 +8,20 @@ and `DeltaSoftmaxPagedCache` from `pgg3/mlx-lm@feat/delta-softmax-qwen35` (arXiv
     Pages whose survival mass drops below `log_evict_eps` (e.g., erased `<think>` reasoning
     drafts, excluding protected `sink_blocks`) are physically garbage-collected in RAM/VRAM
     and NEVER written to NVMe L4.
-  - **Stage 2 (Persistent Pool Overflow -> Lossless int8 NVMe L4 Spill):**
+  - **Stage 2 (Persistent Pool Overflow -> Quantized int8 NVMe L4 Spill):**
     When surviving persistent pages (`log_mass >= log_evict_eps`) overflow `max_pages`,
     instead of permanently watermark-dropping them, each evicted surviving `B=16` page's
-    unrotated `(K, V)` is spilled into per-KV-head `GroupL4Archive` NVMe Direct-I/O storage
-    along with compact `float16` per-page `log_mass` metadata (`2 * H_kv` bytes per 16-token
-    page) and chronological birth-page IDs.
-  - **Cold L4 Retrieval with Hole-Free Survival-Time RoPE:**
+    unrotated `(K, V)` is quantized to symmetric per-token `int8` and spilled into
+    per-KV-head `GroupL4Archive` NVMe Direct-I/O storage along with compact `float16`
+    per-page `log_mass` and spherical-cap erasure metadata (`w`, `gamma`, `alive`) plus
+    chronological birth-page IDs. Spilled draft pages continue receiving erasure updates
+    and are tombstoned if erased later.
+  - **Cold L4 Retrieval with Hole-Free Chronological Survival-Time RoPE:**
     Unrotated queries `q_unrot` score unrotated keys in RoPE-invariant content space via
-    `GroupL4Archive` min-max bounding boxes. Retrieved cold `B=16` pages are spliced
-    chronologically between `sink_blocks` and active non-sink pages
-    (`[sinks | retrieved_cold_l4 | active_non_sink | tail | sub]`) with their exact
-    `log_mass` bias, and Survival-Time RoPE is applied once at `offset=0` for `K` and
-    `offset = len(k_all_unrot) - step` for `Q`.
+    `GroupL4Archive` min-max bounding boxes using strictly causal per-query selection.
+    Retrieved cold `B=16` pages are merged with active pages in exact ascending
+    chronological `birth_id` order with their exact `log_mass` bias, and Survival-Time
+    RoPE is applied once at `offset=0` for `K` and `offset = len(k_all_unrot) - step` for `Q`.
   - **Bit-Exact Parity:**
     When `n_cold_pages == 0`, execution is bit-for-bit identical (`0.000000` diff) to stock
     `DeltaSoftmaxQwen35Attention` + `DeltaSoftmaxPagedCache`.
@@ -36,6 +37,7 @@ import json
 import math
 import os
 import shutil
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any, Optional, Sequence, Tuple, Union
@@ -44,6 +46,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from horizonkv._gen_gc import (
+    SessionGenerationPin,
+    extract_generation_name,
+    reclaim_superseded_generations,
+)
 from horizonkv.gqa_cache import (
     _atomic_write_bytes,
     _clone_l4_archive,
@@ -224,10 +231,12 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
 
     Stage 1: Pages erased below `log_evict_eps` (e.g. `<think>` drafts) are physically
     freed in RAM/VRAM with 0 B written to NVMe L4.
-    Stage 2: Surviving persistent pages overflowing `max_pages` spill losslessly into
-    per-KV-head `GroupL4Archive` NVMe L4 blocks (with compact `float16` per-page
-    `log_mass` metadata) and are recalled on demand in RoPE-invariant unrotated key
-    space with hole-free Survival-Time RoPE.
+    Stage 2: Surviving persistent pages overflowing `max_pages` spill quantized
+    (`int8` K/V, `fp16` `log_mass` + erasure descriptors) into per-KV-head
+    `GroupL4Archive` NVMe L4 blocks (preserving exact page counts and continuing to
+    receive spherical-cap erasure updates) and are recalled causally in RoPE-invariant
+    unrotated key space, merged in chronological birth-ID order for hole-free
+    Survival-Time RoPE.
     """
 
     def __init__(
@@ -252,6 +261,7 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         log_evict_eps: Optional[float] = None,
         _session_cipher: Optional[Any] = None,
         _open_existing: bool = False,
+        _disk_backed: Optional[bool] = None,
     ):
         self.block_size: int = int(block_size)
         self.log_evict_eps: float = (
@@ -266,14 +276,20 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         self.n_kv_heads: Optional[int] = int(n_kv_heads) if n_kv_heads is not None else None
         self.head_dim: Optional[int] = int(head_dim) if head_dim is not None else None
         self.nvme_dir: Optional[Path] = Path(nvme_dir) if nvme_dir is not None else None
+        self._disk_backed: bool = (
+            bool(_disk_backed) if _disk_backed is not None else (nvme_dir is not None)
+        )
+        self._instance_id: str = uuid.uuid4().hex[:10]
         self.layer_idx: int = int(layer_idx)
         self.top_cold_pages: int = max(0, int(top_cold_pages))
         self.box_top_blocks: int = max(0, int(box_top_blocks))
         self.refresh_interval: int = max(1, int(refresh_interval))
         self.sector_align: bool = bool(sector_align)
         self._unlink_on_close: bool = bool(unlink_on_close)
-        self._cold_dec_cache: Optional[Tuple[mx.array, mx.array, mx.array]] = None
+        # Tuple of (cold_k, cold_v, cold_lm, cold_bids_tuple) when warm
+        self._cold_dec_cache: Optional[Tuple[mx.array, mx.array, mx.array, tuple[int, ...]]] = None
         self._cold_dec_age: int = 0
+        self._gen_pin: Optional[SessionGenerationPin] = None
 
         # Stock DeltaSoftmaxPagedCache live GPU state (exact field names & shapes)
         self.offset: int = 0
@@ -297,8 +313,13 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         self._l4_archives: list[GroupL4Archive] = []
         self._n_cold_pages: int = 0
         self._cold_cap: int = 0
+        self._cold_erase_dim: int = 0
         self._cold_page_log_mass: Optional[np.ndarray] = None  # (cap, H_kv) float16 (2*H_kv B/page)
         self._cold_page_birth_ids: Optional[np.ndarray] = None  # (cap,) int32 (4 B/page)
+        self._cold_page_w: Optional[np.ndarray] = None  # (cap, H_kv, DE) float16
+        self._cold_page_gamma: Optional[np.ndarray] = None  # (cap, H_kv) float16
+        self._cold_page_alive: Optional[np.ndarray] = None  # (cap,) bool
+        self._pending_cold_lm_update: Optional[tuple[np.ndarray, np.ndarray]] = None
 
         # Stage-1 RAM GC vs Stage-2 NVMe L4 spill accounting
         self.erased_pages_gc: int = 0
@@ -329,6 +350,10 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
 
     @property
     def n_cold_pages(self) -> int:
+        if self._n_cold_pages == 0:
+            return 0
+        if self._cold_page_alive is not None:
+            return int(np.count_nonzero(self._cold_page_alive[: self._n_cold_pages]))
         return int(self._n_cold_pages)
 
     @property
@@ -405,16 +430,27 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         return self.gpu_kv_bytes()
 
     def working_set_bytes(self) -> int:
-        return 0
+        """Exact byte count of live cached decode cold working-set tensors (`_cold_dec_cache`)."""
+        if self._cold_dec_cache is None:
+            return 0
+        ck, cv, clm = self._cold_dec_cache[:3]
+        return int(ck.nbytes + cv.nbytes + clm.nbytes)
 
     def host_bytes(self) -> int:
         """Exact live Host RAM bytes held by cold L4 archive + compact per-page cold metadata."""
         tot = sum(int(a.host_bytes()) for a in self._l4_archives)
         if self._n_cold_pages > 0:
+            n = self._n_cold_pages
             if self._cold_page_log_mass is not None:
-                tot += int(self._n_cold_pages * self._cold_page_log_mass.shape[1] * 2)
+                tot += int(n * self._cold_page_log_mass.shape[1] * 2)
             if self._cold_page_birth_ids is not None:
-                tot += int(self._n_cold_pages * 4)
+                tot += int(n * 4)
+            if self._cold_page_w is not None:
+                tot += int(n * self._cold_page_w.shape[1] * self._cold_page_w.shape[2] * 2)
+            if self._cold_page_gamma is not None:
+                tot += int(n * self._cold_page_gamma.shape[1] * 2)
+            if self._cold_page_alive is not None:
+                tot += int(n)
         return tot
 
     def disk_bytes(self) -> int:
@@ -438,7 +474,7 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             "erased_tokens_gc": int(self.erased_tokens_gc),
             "spilled_pages_l4": int(self.spilled_pages_l4),
             "spilled_tokens_l4": int(self.spilled_tokens_l4),
-            "cold_pages_l4": int(self._n_cold_pages),
+            "cold_pages_l4": int(self.n_cold_pages),
         }
 
     @property
@@ -551,6 +587,14 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         self._l4_archives = []
         self._cold_dec_cache = None
         self._cold_dec_age = 0
+        self._pending_cold_lm_update = None
+        gpin = getattr(self, "_gen_pin", None)
+        if gpin is not None:
+            self._gen_pin = None
+            try:
+                gpin.release()
+            except Exception:
+                pass
         sc = getattr(self, "_session_cipher", None)
         if sc is not None:
             self._session_cipher = None
@@ -580,15 +624,40 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         clone.recent_blocks = self.recent_blocks
         clone.n_kv_heads = self.n_kv_heads
         clone.head_dim = self.head_dim
-        clone.nvme_dir = self.nvme_dir
+        clone._instance_id = uuid.uuid4().hex[:10]
+        clone._disk_backed = bool(
+            self._disk_backed or self.nvme_dir is not None or any(a.is_disk for a in self._l4_archives)
+        )
+        if clone._disk_backed:
+            # Always isolate writable disk backing for every copy, including empty copies before first spill!
+            if self.nvme_dir is not None:
+                base_root = self.nvme_dir.parent if self.nvme_dir.name.startswith("hkv_") else self.nvme_dir
+                parent_root = base_root if base_root.exists() else Path(tempfile.gettempdir())
+            else:
+                parent_root = Path(tempfile.gettempdir())
+            clone.nvme_dir = parent_root / f"hkv_clone_{clone._instance_id}"
+        else:
+            clone.nvme_dir = None
         clone.layer_idx = self.layer_idx
         clone.top_cold_pages = self.top_cold_pages
         clone.box_top_blocks = self.box_top_blocks
         clone.refresh_interval = self.refresh_interval
         clone.sector_align = self.sector_align
         clone._unlink_on_close = True
-        clone._cold_dec_cache = None
-        clone._cold_dec_age = 0
+        clone._gen_pin = None
+        if self._cold_dec_cache is not None:
+            ck, cv, clm, cbids = self._cold_dec_cache
+            clone._cold_dec_cache = (
+                mx.contiguous(ck),
+                mx.contiguous(cv),
+                mx.contiguous(clm),
+                tuple(int(x) for x in cbids),
+            )
+            clone._cold_dec_age = int(self._cold_dec_age)
+        else:
+            clone._cold_dec_cache = None
+            clone._cold_dec_age = 0
+        clone._pending_cold_lm_update = None
         clone.offset = self.offset
 
         for attr in (
@@ -610,11 +679,21 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         clone._active_page_ids = list(self._active_page_ids)
         clone._n_cold_pages = self._n_cold_pages
         clone._cold_cap = self._cold_cap
+        clone._cold_erase_dim = self._cold_erase_dim
         clone._cold_page_log_mass = (
             self._cold_page_log_mass.copy() if self._cold_page_log_mass is not None else None
         )
         clone._cold_page_birth_ids = (
             self._cold_page_birth_ids.copy() if self._cold_page_birth_ids is not None else None
+        )
+        clone._cold_page_w = (
+            self._cold_page_w.copy() if self._cold_page_w is not None else None
+        )
+        clone._cold_page_gamma = (
+            self._cold_page_gamma.copy() if self._cold_page_gamma is not None else None
+        )
+        clone._cold_page_alive = (
+            self._cold_page_alive.copy() if self._cold_page_alive is not None else None
         )
         clone.erased_pages_gc = self.erased_pages_gc
         clone.erased_tokens_gc = self.erased_tokens_gc
@@ -643,11 +722,14 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             return
         self.n_kv_heads = int(n_kv)
         self.head_dim = int(head_dim)
+        if self._disk_backed and self.nvme_dir is None:
+            self.nvme_dir = Path(tempfile.gettempdir()) / f"hkv_dsoft_{self._instance_id}"
+            self._unlink_on_close = True
         archives: list[GroupL4Archive] = []
         try:
             for h in range(self.n_kv_heads):
                 dp = (
-                    (self.nvme_dir / f"L{self.layer_idx:03d}_h{h:02d}")
+                    (self.nvme_dir / f"L{self.layer_idx:03d}_{self._instance_id}_h{h:02d}")
                     if self.nvme_dir is not None
                     else None
                 )
@@ -673,11 +755,14 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             raise
         self._l4_archives = archives
 
-    def _ensure_cold_meta_cap(self, need: int, n_kv: int) -> None:
+    def _ensure_cold_meta_cap(self, need: int, n_kv: int, erase_dim: int = 0) -> None:
+        eff_de = int(erase_dim) if erase_dim > 0 else int(self._cold_erase_dim)
         if (
             need <= self._cold_cap
             and self._cold_page_log_mass is not None
             and self._cold_page_birth_ids is not None
+            and self._cold_page_alive is not None
+            and (eff_de == 0 or (self._cold_page_w is not None and self._cold_page_gamma is not None))
         ):
             return
         new_cap = max(64, self._cold_cap * 2)
@@ -685,12 +770,28 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             new_cap *= 2
         new_lm = np.empty((new_cap, n_kv), dtype=np.float16)
         new_bid = np.empty((new_cap,), dtype=np.int32)
+        new_alive = np.zeros((new_cap,), dtype=np.bool_)
+        new_w = np.zeros((new_cap, n_kv, eff_de), dtype=np.float16) if eff_de > 0 else None
+        new_g = np.zeros((new_cap, n_kv), dtype=np.float16) if eff_de > 0 else None
         if self._n_cold_pages > 0 and self._cold_page_log_mass is not None and self._cold_page_birth_ids is not None:
             n = self._n_cold_pages
             new_lm[:n] = self._cold_page_log_mass[:n]
             new_bid[:n] = self._cold_page_birth_ids[:n]
+            if self._cold_page_alive is not None:
+                new_alive[:n] = self._cold_page_alive[:n]
+            else:
+                new_alive[:n] = True
+            if new_w is not None and self._cold_page_w is not None:
+                new_w[:n] = self._cold_page_w[:n]
+            if new_g is not None and self._cold_page_gamma is not None:
+                new_g[:n] = self._cold_page_gamma[:n]
         self._cold_page_log_mass = new_lm
         self._cold_page_birth_ids = new_bid
+        self._cold_page_alive = new_alive
+        if eff_de > 0:
+            self._cold_erase_dim = eff_de
+            self._cold_page_w = new_w
+            self._cold_page_gamma = new_g
         self._cold_cap = new_cap
 
     def _spill_pages_to_l4(self, drop_ordered: list[int]) -> None:
@@ -706,6 +807,8 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         pk_drop = mx.take(self.page_k, drop_idx, axis=2)  # [1, H_kv, n_drop, blk, D]
         pv_drop = mx.take(self.page_v, drop_idx, axis=2)  # [1, H_kv, n_drop, blk, D]
         plm_drop = mx.take(self.page_log_mass, drop_idx, axis=2)  # [1, H_kv, n_drop]
+        pw_drop = mx.take(self.page_w, drop_idx, axis=2) if self.page_w is not None else None  # [1, H_kv, n_drop, DE]
+        pg_drop = mx.take(self.page_gamma, drop_idx, axis=2) if self.page_gamma is not None else None  # [1, H_kv, n_drop]
 
         # Per-token symmetric int8 quantization of unrotated K and V (matches HorizonKV L4 format)
         kf = pk_drop[0].reshape(H_kv, n_drop * blk, D).astype(mx.float32)
@@ -718,13 +821,19 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             mx.max(mx.abs(vf), axis=-1, keepdims=True) / 127.0, _FP16_MIN_POS, 65504.0
         ).astype(mx.float16)
         vi = mx.clip(mx.round(vf / vs.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
-        mx.eval(ki, vi, ks, vs, plm_drop)
+        eval_list: list[mx.array] = [ki, vi, ks, vs, plm_drop]
+        if pw_drop is not None:
+            eval_list.append(pw_drop)
+        if pg_drop is not None:
+            eval_list.append(pg_drop)
+        mx.eval(*eval_list)
 
         ki_np = np.array(ki, dtype=np.int8)
         vi_np = np.array(vi, dtype=np.int8)
         ks_np = np.array(ks, dtype=np.float16).reshape(H_kv, n_drop * blk)
         vs_np = np.array(vs, dtype=np.float16).reshape(H_kv, n_drop * blk)
         lm_np = np.array(plm_drop[0], dtype=np.float32).T  # (n_drop, H_kv)
+        erase_dim = int(pw_drop.shape[-1]) if pw_drop is not None else 0
 
         # Strictly monotonic cold slot positions -> 0 B unordered index overhead & 1:1 block mapping!
         slot0 = self._n_cold_pages
@@ -734,12 +843,27 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 ki_np[h], vi_np[h], ks_np[h], vs_np[h], pos_arr
             )
 
-        self._ensure_cold_meta_cap(slot0 + n_drop, H_kv)
-        assert self._cold_page_log_mass is not None and self._cold_page_birth_ids is not None
+        self._ensure_cold_meta_cap(slot0 + n_drop, H_kv, erase_dim=erase_dim)
+        assert (
+            self._cold_page_log_mass is not None
+            and self._cold_page_birth_ids is not None
+            and self._cold_page_alive is not None
+        )
         self._cold_page_log_mass[slot0 : slot0 + n_drop] = np.clip(lm_np, -65504.0, 0.0).astype(np.float16)
         self._cold_page_birth_ids[slot0 : slot0 + n_drop] = np.array(
             [self._active_page_ids[i] for i in drop_ordered], dtype=np.int32
         )
+        self._cold_page_alive[slot0 : slot0 + n_drop] = True
+        if pw_drop is not None and self._cold_page_w is not None:
+            # pw_drop[0]: (H_kv, n_drop, DE) -> (n_drop, H_kv, DE)
+            self._cold_page_w[slot0 : slot0 + n_drop] = np.transpose(
+                np.array(pw_drop[0].astype(mx.float16), dtype=np.float16), (1, 0, 2)
+            )
+        if pg_drop is not None and self._cold_page_gamma is not None:
+            # pg_drop[0]: (H_kv, n_drop) -> (n_drop, H_kv)
+            self._cold_page_gamma[slot0 : slot0 + n_drop] = np.array(
+                pg_drop[0].astype(mx.float16), dtype=np.float16
+            ).T
         self._n_cold_pages += n_drop
         self.spilled_pages_l4 += n_drop
         self.spilled_tokens_l4 += n_drop * blk
@@ -794,7 +918,7 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             scores = [scores[i] for i in keep]
             n_pages = len(scores)
 
-        # Stage 2: Persistent pool overflow -> spill surviving pages losslessly to NVMe L4!
+        # Stage 2: Persistent pool overflow -> spill surviving pages (int8 K/V + fp16 erasure meta) to NVMe L4!
         if self.max_pages > 0 and n_pages > self.max_pages:
             needed_drop = n_pages - self.max_pages
             prot_s = min(self.sink_blocks, n_pages)
@@ -819,33 +943,58 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             self._spill_pages_to_l4(drop_ordered)
             self._select_pages([i for i in range(n_pages) if i not in drop_set])
 
-    def retrieve_cold_for_query(
+    def _compute_cold_damage(
+        self,
+        u_sub: mx.array,
+        beta_sub: mx.array,
+        kappa: mx.array,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+        """Evaluate exact spherical-cap erasure on live cold pages; returns `(alive_idx, traj_np, end_np)`."""
+        n_cold = self._n_cold_pages
+        if n_cold == 0:
+            return np.empty((0,), dtype=np.int32), None, None
+        if self._cold_page_alive is not None:
+            alive_idx = np.flatnonzero(self._cold_page_alive[:n_cold]).astype(np.int32)
+        else:
+            alive_idx = np.arange(n_cold, dtype=np.int32)
+        if alive_idx.size == 0:
+            return alive_idx, None, None
+        if self._cold_page_w is None or self._cold_page_gamma is None or self._cold_page_log_mass is None:
+            return alive_idx, None, None
+        if not bool(mx.any(beta_sub > 0).item()):
+            return alive_idx, None, None
+
+        # (P_alive, H_kv, DE) -> [1, H_kv, P_alive, DE]
+        w_live = mx.array(self._cold_page_w[alive_idx], dtype=mx.float32).transpose(1, 0, 2)[None]
+        g_live = mx.array(self._cold_page_gamma[alive_idx], dtype=mx.float32).transpose(1, 0)[None]
+        lm_live = mx.array(self._cold_page_log_mass[alive_idx], dtype=mx.float32).transpose(1, 0)[None]
+        sim_c = mx.matmul(w_live, mx.swapaxes(u_sub.astype(mx.float32), -1, -2))  # [1, H_kv, P_alive, step]
+        kap = kappa.astype(mx.float32).reshape(1, -1, 1, 1)
+        hinge_c = mx.square(mx.maximum(sim_c - kap, 0.0) / mx.maximum(1.0 - kap, 1e-4))
+        dmg_c = g_live[..., None] * beta_sub.astype(mx.float32)[:, :, None, :] * hinge_c
+        cold_lm_traj = lm_live[..., None] - mx.cumsum(dmg_c, axis=-1)  # [1, H_kv, P_alive, step]
+        mx.eval(cold_lm_traj)
+        traj_np = np.array(cold_lm_traj[0], dtype=np.float32)  # (H_kv, P_alive, step)
+        end_np = np.ascontiguousarray(traj_np[:, :, -1].T)  # (P_alive, H_kv)
+        return alive_idx, traj_np, end_np
+
+    def _retrieve_cold_causal(
         self,
         q_unrot: mx.array,
         *,
         top_pages: Optional[int] = None,
         scale: Optional[float] = None,
         dtype: Optional[mx.Dtype] = None,
-    ) -> Tuple[mx.array, mx.array, mx.array]:
-        """Score unrotated queries against per-KV-head `GroupL4Archive` and fetch top-K cold B=16 pages.
+        alive_idx: Optional[np.ndarray] = None,
+        cold_lm_traj_np: Optional[np.ndarray] = None,
+    ) -> Tuple[mx.array, mx.array, mx.array, tuple[int, ...], np.ndarray]:
+        """Strictly causal per-query cold page selection sharing a single coalesced disk read.
 
-        Parameters
-        ----------
-        q_unrot : mx.array
-            Unrotated queries of shape `[1, H_q, step, D]` (after `q_norm`, before RoPE).
-        top_pages : int, optional
-            Maximum number of cold `B=block_size` pages to retrieve (default: `self.top_cold_pages`).
-        scale : float, optional
-            Attention scale factor `1 / sqrt(D)` used to weight `q · k` against `cold_log_mass`.
-        dtype : mx.Dtype, optional
-            Target dtype for dequantized cold K/V (default: active `page_k.dtype` or `q_unrot.dtype`).
-
-        Returns
-        -------
-        (cold_k_unrot, cold_v, cold_log_mass)
-            - `cold_k_unrot`: `[1, H_kv, K_cold * block_size, D]` unrotated keys in chronological order
-            - `cold_v`: `[1, H_kv, K_cold * block_size, D]` values in chronological order
-            - `cold_log_mass`: `[1, H_kv, K_cold]` exact per-page float32 survival log-mass
+        Returns `(cold_k_unrot, cold_v, cold_lm_q, cold_bids, per_q_mask)` where:
+        - `cold_k_unrot`, `cold_v`: `[1, H_kv, n_ret * blk, D]` sorted by ascending `birth_id`
+        - `cold_lm_q`: `[1, H_kv, step, n_ret]` float32 per-query survival log-mass
+        - `cold_bids`: tuple of `n_ret` chronological birth IDs
+        - `per_q_mask`: `(step, n_ret)` bool indicating each query's strictly causal top-k pages
         """
         target_dtype = (
             dtype
@@ -855,13 +1004,6 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         H_kv = self.n_kv_heads or len(self._l4_archives) or int(q_unrot.shape[1])
         D = self.head_dim or int(q_unrot.shape[-1])
         k_req = self.top_cold_pages if top_pages is None else max(0, int(top_pages))
-        n_cold = self._n_cold_pages
-        if n_cold == 0 or k_req == 0 or not self._l4_archives:
-            return (
-                mx.zeros((1, H_kv, 0, D), dtype=target_dtype),
-                mx.zeros((1, H_kv, 0, D), dtype=target_dtype),
-                mx.zeros((1, H_kv, 0), dtype=mx.float32),
-            )
 
         if q_unrot.ndim == 3:
             q_4d = q_unrot[None]
@@ -875,84 +1017,154 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             raise ValueError(
                 f"Incompatible q_unrot shape {tuple(q_4d.shape)} for H_kv={H_kv}, head_dim={D}"
             )
+
+        n_cold = self._n_cold_pages
+        if alive_idx is None:
+            if n_cold == 0:
+                alive_idx = np.empty((0,), dtype=np.int32)
+            elif self._cold_page_alive is not None:
+                alive_idx = np.flatnonzero(self._cold_page_alive[:n_cold]).astype(np.int32)
+            else:
+                alive_idx = np.arange(n_cold, dtype=np.int32)
+
+        n_alive = int(alive_idx.size)
+        if n_alive == 0 or k_req == 0 or not self._l4_archives:
+            return (
+                mx.zeros((1, H_kv, 0, D), dtype=target_dtype),
+                mx.zeros((1, H_kv, 0, D), dtype=target_dtype),
+                mx.zeros((1, H_kv, step, 0), dtype=mx.float32),
+                (),
+                np.zeros((step, 0), dtype=np.bool_),
+            )
+
         n_rep = H_q // H_kv
         blk = self.block_size
         eff_scale = float(scale) if scale is not None else float(D ** -0.5)
-        k_cold = min(k_req, n_cold)
+        k_cold = min(k_req, n_alive)
 
         assert self._cold_page_log_mass is not None and self._cold_page_birth_ids is not None
         cold_lm_all = self._cold_page_log_mass[:n_cold].astype(np.float32)  # (n_cold, H_kv)
         cold_bids_all = self._cold_page_birth_ids[:n_cold]  # (n_cold,)
+        alive_mask = np.zeros((n_cold,), dtype=np.bool_)
+        alive_mask[alive_idx] = True
+
+        # Map slot -> position in alive_idx when cold_lm_traj_np is supplied
+        slot_to_alive: Optional[np.ndarray] = None
+        if cold_lm_traj_np is not None:
+            slot_to_alive = np.full((n_cold,), -1, dtype=np.int32)
+            slot_to_alive[alive_idx] = np.arange(n_alive, dtype=np.int32)
 
         blk_caches: list[dict[int, Any]] = [{} for _ in range(H_kv)]
 
-        if n_cold <= k_cold:
-            picked_pages = np.arange(n_cold, dtype=np.int32)
+        if n_alive <= k_cold:
+            picked_pages = alive_idx.copy()
+            chrono_ord = np.argsort(cold_bids_all[picked_pages], kind="mergesort")
+            picked_pages = picked_pages[chrono_ord].astype(np.int32)
+            per_q_mask = np.ones((step, int(picked_pages.size)), dtype=np.bool_)
         else:
             mx.eval(q_4d)
             q_np_all = np.array(q_4d[0].astype(mx.float32), dtype=np.float32)  # (H_q, step, D)
-            global_scores = np.full((n_cold,), -np.inf, dtype=np.float32)
+            scores_per_q = np.full((step, n_cold), -np.inf, dtype=np.float32)
             top_b_scan = max(self.box_top_blocks, k_cold * 2)
 
             for h in range(H_kv):
                 arch = self._l4_archives[h]
+                # Shape (n_rep, step, D) -> row index = r * step + t
                 qg_np = q_np_all[h * n_rep : (h + 1) * n_rep].reshape(n_rep * step, D)
                 qg_mx = mx.array(qg_np, dtype=mx.float32)
 
                 if arch.is_disk:
-                    # On multi-token prefill subblocks (step > 1), pool Stage-1 box-scan queries
-                    # to mean + final token per GQA head (<= 2 * n_rep rows instead of n_rep * step),
-                    # cutting Stage-1 candidate amplification ~4-8x while keeping exact Stage-2 scoring.
-                    if step > 2:
-                        q_h_3d = q_np_all[h * n_rep : (h + 1) * n_rep]  # (n_rep, step, D)
-                        q_scan = np.concatenate([q_h_3d.mean(axis=1), q_h_3d[:, -1, :]], axis=0)
-                    else:
-                        q_scan = qg_np
-                    cand_blks, _, _ = arch._select_candidate_blocks_per_row_disk(
-                        q_scan, top_blocks_per_q=top_b_scan
+                    # Strictly per-row Stage-1 box scan: NO pooling across future queries!
+                    # Disk I/O is still coalesced into ONE read over `cand_live`.
+                    cand_blks, per_row_blks, _ = arch._select_candidate_blocks_per_row_disk(
+                        qg_np, top_blocks_per_q=top_b_scan
                     )
                     if cand_blks.size == 0:
                         continue
-                    blks_data, _ = arch._read_blocks_disk_counted(cand_blks)
-                    for bi_i, b_id in enumerate(cand_blks.tolist()):
+                    in_range = cand_blks < n_cold
+                    cand_live = cand_blks[in_range & alive_mask[np.minimum(cand_blks, n_cold - 1)]]
+                    if cand_live.size == 0:
+                        continue
+                    blks_data, _ = arch._read_blocks_disk_counted(cand_live)
+                    for bi_i, b_id in enumerate(cand_live.tolist()):
                         blk_caches[h][b_id] = blks_data[bi_i]
                     k_cand = mx.array(blks_data["k"].reshape(-1, D)).astype(mx.float32)
                     ks_cand = mx.array(blks_data["ks"].reshape(-1)).astype(mx.float32)
                     dots = (mx.matmul(qg_mx, k_cand.T) * ks_cand[None, :]).reshape(
-                        n_rep * step, int(cand_blks.size), blk
+                        n_rep, step, int(cand_live.size), blk
                     )
-                    sc_h_mx = mx.max(dots, axis=(0, 2)) * eff_scale
+                    sc_h_mx = mx.max(dots, axis=(0, 3)) * eff_scale  # (step, n_cand_live)
                     mx.eval(sc_h_mx)
-                    sc_h = np.array(sc_h_mx, dtype=np.float32) + cold_lm_all[cand_blks, h]
-                    global_scores[cand_blks] = np.maximum(global_scores[cand_blks], sc_h)
+                    sc_h = np.array(sc_h_mx, dtype=np.float32)
+                    if cold_lm_traj_np is not None and slot_to_alive is not None:
+                        lm_term = cold_lm_traj_np[h, slot_to_alive[cand_live], :].T  # (step, n_cand_live)
+                    else:
+                        lm_term = cold_lm_all[cand_live, h][None, :]  # (1, n_cand_live)
+                    sc_h = sc_h + lm_term
+                    if per_row_blks is not None and step > 1:
+                        # Restrict each query t strictly to its OWN Stage-1 candidate blocks
+                        # (union across its n_rep GQA heads only — zero dependence on t' != t!)
+                        slot_pos_map = {int(b): idx_c for idx_c, b in enumerate(cand_live.tolist())}
+                        q_allow = np.zeros((step, int(cand_live.size)), dtype=np.bool_)
+                        for t in range(step):
+                            for r in range(n_rep):
+                                row_blks = per_row_blks[r * step + t]
+                                for b in row_blks.tolist():
+                                    pos_c = slot_pos_map.get(int(b))
+                                    if pos_c is not None:
+                                        q_allow[t, pos_c] = True
+                        sc_h = np.where(q_allow, sc_h, -np.inf)
+                    scores_per_q[:, cand_live] = np.maximum(scores_per_q[:, cand_live], sc_h)
                 else:
-                    n_tok = n_cold * blk
                     chunk_pages = max(1, 16384 // blk)
                     for p0 in range(0, n_cold, chunk_pages):
                         p1 = min(p0 + chunk_pages, n_cold)
-                        t0, t1 = p0 * blk, p1 * blk
+                        sub_alive = np.flatnonzero(alive_mask[p0:p1])
+                        if sub_alive.size == 0:
+                            continue
+                        sub_slots = (p0 + sub_alive).astype(np.int32)
+                        tok_idx = (
+                            sub_slots[:, None] * blk + np.arange(blk, dtype=np.int32)[None, :]
+                        ).reshape(-1)
                         assert arch._k is not None and arch._ks is not None
-                        k_c = mx.array(arch._k[t0:t1]).astype(mx.float32)
-                        ks_c = mx.array(arch._ks[t0:t1]).astype(mx.float32)
+                        k_c = mx.array(arch._k[tok_idx]).astype(mx.float32)
+                        ks_c = mx.array(arch._ks[tok_idx]).astype(mx.float32)
                         dots = (mx.matmul(qg_mx, k_c.T) * ks_c[None, :]).reshape(
-                            n_rep * step, p1 - p0, blk
+                            n_rep, step, int(sub_slots.size), blk
                         )
-                        sc_h_mx = mx.max(dots, axis=(0, 2)) * eff_scale
+                        sc_h_mx = mx.max(dots, axis=(0, 3)) * eff_scale  # (step, n_sub)
                         mx.eval(sc_h_mx)
-                        sc_h = np.array(sc_h_mx, dtype=np.float32) + cold_lm_all[p0:p1, h]
-                        global_scores[p0:p1] = np.maximum(global_scores[p0:p1], sc_h)
+                        sc_h = np.array(sc_h_mx, dtype=np.float32)
+                        if cold_lm_traj_np is not None and slot_to_alive is not None:
+                            lm_term = cold_lm_traj_np[h, slot_to_alive[sub_slots], :].T
+                        else:
+                            lm_term = cold_lm_all[sub_slots, h][None, :]
+                        scores_per_q[:, sub_slots] = np.maximum(
+                            scores_per_q[:, sub_slots], sc_h + lm_term
+                        )
 
-            if k_cold >= n_cold:
-                picked_pages = np.arange(n_cold, dtype=np.int32)
-            else:
-                part = np.argpartition(-global_scores, k_cold - 1)[:k_cold]
-                picked_pages = part.astype(np.int32)
+            per_q_sets: list[set[int]] = []
+            union_slots: set[int] = set()
+            alive_bids = cold_bids_all[alive_idx]
+            for t in range(step):
+                sc_t = scores_per_q[t, alive_idx]
+                # Deterministic descending score, ascending birth_id tie-breaker
+                order_t = np.lexsort((alive_bids, -sc_t))[:k_cold]
+                chosen_t = alive_idx[order_t].tolist()
+                s_t = set(int(x) for x in chosen_t)
+                per_q_sets.append(s_t)
+                union_slots.update(s_t)
 
-        # Preserve exact chronological birth order of all retrieved cold pages!
-        chrono_ord = np.argsort(cold_bids_all[picked_pages], kind="mergesort")
-        picked_pages = picked_pages[chrono_ord].astype(np.int32)
+            picked_pages = np.array(sorted(union_slots), dtype=np.int32)
+            chrono_ord = np.argsort(cold_bids_all[picked_pages], kind="mergesort")
+            picked_pages = picked_pages[chrono_ord].astype(np.int32)
+            per_q_mask = np.zeros((step, int(picked_pages.size)), dtype=np.bool_)
+            for t, s_t in enumerate(per_q_sets):
+                for j, sl in enumerate(picked_pages.tolist()):
+                    if int(sl) in s_t:
+                        per_q_mask[t, j] = True
+
         n_ret = int(picked_pages.size)
-
         k_heads: list[mx.array] = []
         v_heads: list[mx.array] = []
         for h in range(H_kv):
@@ -1000,10 +1212,130 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
 
         cold_k_unrot = mx.stack(k_heads, axis=0)[None]  # [1, H_kv, n_ret*blk, D]
         cold_v = mx.stack(v_heads, axis=0)[None]  # [1, H_kv, n_ret*blk, D]
-        cold_lm = mx.array(cold_lm_all[picked_pages].T, dtype=mx.float32)[None]  # [1, H_kv, n_ret]
-        return cold_k_unrot, cold_v, cold_lm
+        if cold_lm_traj_np is not None and slot_to_alive is not None:
+            # (H_kv, n_ret, step) -> [1, H_kv, step, n_ret]
+            lm_sel = np.transpose(cold_lm_traj_np[:, slot_to_alive[picked_pages], :], (0, 2, 1))
+            cold_lm_q = mx.array(lm_sel, dtype=mx.float32)[None]
+        else:
+            cold_lm_1 = mx.array(cold_lm_all[picked_pages].T, dtype=mx.float32)[None]  # [1, H_kv, n_ret]
+            cold_lm_q = mx.broadcast_to(cold_lm_1[:, :, None, :], (1, H_kv, step, n_ret))
+        cold_bids = tuple(int(x) for x in cold_bids_all[picked_pages].tolist())
+        return cold_k_unrot, cold_v, cold_lm_q, cold_bids, per_q_mask
 
-    def prepare_subblock(
+    def retrieve_cold_for_query(
+        self,
+        q_unrot: mx.array,
+        *,
+        top_pages: Optional[int] = None,
+        scale: Optional[float] = None,
+        dtype: Optional[mx.Dtype] = None,
+    ) -> Tuple[mx.array, mx.array, mx.array]:
+        """Score unrotated queries against per-KV-head `GroupL4Archive` and fetch top-K cold B=16 pages.
+
+        Returns `(cold_k_unrot, cold_v, cold_log_mass)` in ascending chronological `birth_id` order.
+        """
+        cold_k, cold_v, cold_lm_q, _, _ = self._retrieve_cold_causal(
+            q_unrot, top_pages=top_pages, scale=scale, dtype=dtype
+        )
+        cold_lm = cold_lm_q[:, :, -1, :] if int(cold_lm_q.shape[2]) > 0 else mx.zeros(
+            (1, int(cold_lm_q.shape[1]), 0), dtype=mx.float32
+        )
+        return cold_k, cold_v, cold_lm
+
+    def _merge_active_and_cold_chronological(
+        self,
+        *,
+        lm_q: Optional[mx.array],
+        cold_k: Optional[mx.array],
+        cold_v: Optional[mx.array],
+        cold_lm_q: Optional[mx.array],
+        cold_bids: tuple[int, ...],
+        keys_sub: mx.array,
+        values_sub: mx.array,
+        sub_tok_start: int,
+    ) -> Tuple[mx.array, mx.array, mx.array, int, np.ndarray]:
+        """Merge active pages and retrieved cold pages in strict ascending chronological `birth_id` order."""
+        B, H, step, D = keys_sub.shape
+        q_rows = (
+            int(lm_q.shape[2])
+            if lm_q is not None
+            else (int(cold_lm_q.shape[2]) if cold_lm_q is not None else step)
+        )
+        blk = self.block_size
+        n_act = self.num_active_pages
+        t_len = self.tail_len
+        n_cold_sel = len(cold_bids)
+
+        items: list[tuple[int, int, int]] = []
+        for i in range(n_act):
+            items.append((int(self._active_page_ids[i]), 0, i))
+        for j in range(n_cold_sel):
+            items.append((int(cold_bids[j]), 1, j))
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
+
+        k_parts: list[mx.array] = []
+        v_parts: list[mx.array] = []
+        bias_parts: list[mx.array] = []
+        pos_parts: list[np.ndarray] = []
+
+        # Coalesce consecutive runs from the same source to minimize slice/concat overhead
+        idx_i = 0
+        n_items = len(items)
+        while idx_i < n_items:
+            bid0, src0, s_idx0 = items[idx_i]
+            idx_j = idx_i + 1
+            while (
+                idx_j < n_items
+                and items[idx_j][1] == src0
+                and items[idx_j][2] == s_idx0 + (idx_j - idx_i)
+            ):
+                idx_j += 1
+            run_len = idx_j - idx_i
+            if src0 == 0:
+                assert self.page_k is not None and self.page_v is not None and lm_q is not None
+                k_parts.append(
+                    self.page_k[:, :, s_idx0 : s_idx0 + run_len, :, :].reshape(B, H, run_len * blk, D)
+                )
+                v_parts.append(
+                    self.page_v[:, :, s_idx0 : s_idx0 + run_len, :, :].reshape(B, H, run_len * blk, D)
+                )
+                bias_parts.append(
+                    mx.repeat(lm_q[:, :, :, s_idx0 : s_idx0 + run_len, None], blk, axis=-1).reshape(
+                        B, H, q_rows, run_len * blk
+                    )
+                )
+            else:
+                assert cold_k is not None and cold_v is not None and cold_lm_q is not None
+                k_parts.append(cold_k[:, :, s_idx0 * blk : (s_idx0 + run_len) * blk, :])
+                v_parts.append(cold_v[:, :, s_idx0 * blk : (s_idx0 + run_len) * blk, :])
+                bias_parts.append(
+                    mx.repeat(cold_lm_q[:, :, :, s_idx0 : s_idx0 + run_len, None], blk, axis=-1).reshape(
+                        B, H, q_rows, run_len * blk
+                    )
+                )
+            for k_off in range(idx_i, idx_j):
+                b_id = items[k_off][0]
+                pos_parts.append(np.arange(b_id * blk, (b_id + 1) * blk, dtype=np.int32))
+            idx_i = idx_j
+
+        if t_len > 0:
+            assert self.tail_k is not None and self.tail_v is not None
+            k_parts.append(self.tail_k)
+            v_parts.append(self.tail_v)
+            pos_parts.append(np.arange(self.offset - t_len, self.offset, dtype=np.int32))
+        k_parts.append(keys_sub)
+        v_parts.append(values_sub)
+        pos_parts.append(np.arange(sub_tok_start, sub_tok_start + step, dtype=np.int32))
+        bias_parts.append(mx.zeros((B, H, q_rows, t_len + step), dtype=mx.float32))
+
+        k_all = mx.concatenate(k_parts, axis=2) if len(k_parts) > 1 else k_parts[0]
+        v_all = mx.concatenate(v_parts, axis=2) if len(v_parts) > 1 else v_parts[0]
+        bias_2d = mx.concatenate(bias_parts, axis=-1) if len(bias_parts) > 1 else bias_parts[0]
+        orig_pos = np.concatenate(pos_parts, axis=0) if len(pos_parts) > 1 else pos_parts[0]
+        surv_q_off = int(k_all.shape[2]) - step
+        return k_all, v_all, bias_2d, surv_q_off, orig_pos
+
+    def _prepare_subblock_causal(
         self,
         keys_sub: mx.array,
         values_sub: mx.array,
@@ -1013,15 +1345,8 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         *,
         q_sub: Optional[mx.array] = None,
         scale: Optional[float] = None,
-    ) -> Tuple[mx.array, mx.array, mx.array, Optional[mx.array], int]:
-        """Build causal unrotated `(K, V)`, 2D `[1, H_kv, step, K_len]` log-mass bias, updated `lm_end`,
-        and Survival-Time query RoPE offset `surv_q_off = K_len - step`.
-
-        When `n_cold_pages == 0`, executes identically to stock `DeltaSoftmaxPagedCache.prepare_subblock`
-        (bit-for-bit `0.000000` parity).
-        When `n_cold_pages > 0` and `q_sub` is provided, splices retrieved cold L4 pages cleanly as:
-            `[sinks | retrieved_cold_l4 | active_non_sink | tail | sub]`
-        """
+    ) -> dict[str, Any]:
+        """Internal causal preparation returning merged/per-query tensors, exact logical `orig_pos`, and `lm_end`."""
         B, H, step, D = keys_sub.shape
         if B != 1:
             raise ValueError(
@@ -1071,9 +1396,18 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 lm_end = lm_traj[..., -1]
                 lm_q = lm_traj.transpose(0, 1, 3, 2)  # [1, H, step, P]
 
-        # Fast bit-exact path when no cold pages have spilled to NVMe L4
-        if self._n_cold_pages == 0 or q_sub is None or self.top_cold_pages == 0:
+        # Always evaluate exact spherical-cap erasure on spilled cold pages (so erased drafts never survive overflow!)
+        alive_idx, cold_lm_traj_np, cold_lm_end_np = self._compute_cold_damage(u_sub, beta_sub, kappa)
+        if cold_lm_end_np is not None:
+            self._pending_cold_lm_update = (alive_idx, cold_lm_end_np)
+        else:
+            self._pending_cold_lm_update = None
+
+        n_alive = int(alive_idx.size)
+        # Fast bit-exact path when no live cold pages are recalled
+        if n_alive == 0 or q_sub is None or self.top_cold_pages == 0:
             k_parts, v_parts = [], []
+            pos_parts: list[np.ndarray] = []
             if n_act > 0:
                 assert self.page_k is not None and self.page_v is not None and lm_q is not None
                 k_parts.append(self.page_k.reshape(B, H, n_act * blk, D))
@@ -1081,6 +1415,8 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 hist_bias = mx.repeat(lm_q[..., None], blk, axis=-1).reshape(
                     B, H, step, n_act * blk
                 )
+                for b_id in self._active_page_ids:
+                    pos_parts.append(np.arange(b_id * blk, (b_id + 1) * blk, dtype=np.int32))
             else:
                 hist_bias = None
 
@@ -1088,8 +1424,10 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 assert self.tail_k is not None and self.tail_v is not None
                 k_parts.append(self.tail_k)
                 v_parts.append(self.tail_v)
+                pos_parts.append(np.arange(self.offset - t_len, self.offset, dtype=np.int32))
             k_parts.append(keys_sub)
             v_parts.append(values_sub)
+            pos_parts.append(np.arange(self.offset, self.offset + step, dtype=np.int32))
 
             k_all = mx.concatenate(k_parts, axis=2) if len(k_parts) > 1 else k_parts[0]
             v_all = mx.concatenate(v_parts, axis=2) if len(v_parts) > 1 else v_parts[0]
@@ -1099,75 +1437,180 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 if hist_bias is None
                 else mx.concatenate([hist_bias, tail_bias], axis=-1)
             )
+            orig_pos = np.concatenate(pos_parts, axis=0) if len(pos_parts) > 1 else pos_parts[0]
             surv_q_off = n_act * blk + t_len
-            return k_all, v_all, bias_2d, lm_end, surv_q_off
+            return {
+                "unified": True,
+                "k_all": k_all,
+                "v_all": v_all,
+                "bias_2d": bias_2d,
+                "lm_end": lm_end,
+                "surv_q_off": surv_q_off,
+                "orig_pos": orig_pos,
+            }
 
-        # Cold L4 path: splice `[sinks | retrieved_cold_l4 | active_non_sink | tail | sub]`
-        # Reuse cached cold working set across `refresh_interval` single-token decode steps.
-        if step == 1 and self.refresh_interval > 1 and self._cold_dec_cache is not None and self._cold_dec_age < self.refresh_interval:
-            cold_k, cold_v, cold_lm = self._cold_dec_cache
+        # Cold L4 path: reuse cached working set across `refresh_interval` single-token decode steps.
+        # If spherical-cap damage runs on this step, update cached log_mass in-memory (0 disk I/O!)
+        # and invalidate the decode cache ONLY if any cached cold page drops below `log_evict_eps`.
+        can_reuse_dec = (
+            step == 1
+            and self.refresh_interval > 1
+            and self._cold_dec_cache is not None
+            and self._cold_dec_age < self.refresh_interval
+        )
+        if can_reuse_dec and self._cold_dec_cache is not None:
+            cold_k, cold_v, cold_lm_1, cold_bids = self._cold_dec_cache
+            if cold_lm_traj_np is not None and len(cold_bids) > 0 and self._cold_page_birth_ids is not None:
+                bid_to_alive_pos = {
+                    int(self._cold_page_birth_ids[int(sl)]): idx_a
+                    for idx_a, sl in enumerate(alive_idx.tolist())
+                }
+                alive_positions: list[int] = []
+                erased_cached = False
+                for cb in cold_bids:
+                    ap = bid_to_alive_pos.get(int(cb))
+                    if ap is None or float(np.max(cold_lm_traj_np[:, ap, 0])) < self.log_evict_eps:
+                        erased_cached = True
+                        break
+                    alive_positions.append(ap)
+                if erased_cached:
+                    can_reuse_dec = False
+                    self._cold_dec_cache = None
+                    self._cold_dec_age = 0
+                else:
+                    # Update cached log-mass in memory without re-reading NVMe!
+                    upd_lm = cold_lm_traj_np[:, alive_positions, 0]  # (H_kv, n_ret)
+                    cold_lm_1 = mx.array(upd_lm, dtype=mx.float32)[None]
+                    self._cold_dec_cache = (cold_k, cold_v, cold_lm_1, cold_bids)
+
+        if can_reuse_dec and self._cold_dec_cache is not None:
+            cold_k, cold_v, cold_lm_1, cold_bids = self._cold_dec_cache
+            cold_lm_q = cold_lm_1[:, :, None, :]
+            per_q_mask = np.ones((1, len(cold_bids)), dtype=np.bool_)
             self._cold_dec_age += 1
         else:
-            cold_k, cold_v, cold_lm = self.retrieve_cold_for_query(
-                q_sub, scale=scale, dtype=keys_sub.dtype
+            cold_k, cold_v, cold_lm_q, cold_bids, per_q_mask = self._retrieve_cold_causal(
+                q_sub,
+                scale=scale,
+                dtype=keys_sub.dtype,
+                alive_idx=alive_idx,
+                cold_lm_traj_np=cold_lm_traj_np,
             )
             if step == 1 and self.refresh_interval > 1:
-                self._cold_dec_cache = (cold_k, cold_v, cold_lm)
+                self._cold_dec_cache = (cold_k, cold_v, cold_lm_q[:, :, 0, :], cold_bids)
                 self._cold_dec_age = 1
             else:
                 self._cold_dec_cache = None
                 self._cold_dec_age = 0
-        n_cold_ret = int(cold_lm.shape[2])
-        prot_s = min(self.sink_blocks, n_act)
-        n_non_sink = n_act - prot_s
 
-        k_parts = []
-        v_parts = []
-        bias_parts: list[mx.array] = []
+        same_selection = (step == 1) or bool(np.all(per_q_mask == per_q_mask[0:1]))
+        if same_selection:
+            if step > 1 and len(cold_bids) > 0:
+                keep_j = np.flatnonzero(per_q_mask[0]).tolist()
+                if len(keep_j) < len(cold_bids):
+                    sel_k = mx.concatenate([cold_k[:, :, j * blk : (j + 1) * blk, :] for j in keep_j], axis=2) if keep_j else mx.zeros((1, H, 0, D), dtype=keys_sub.dtype)
+                    sel_v = mx.concatenate([cold_v[:, :, j * blk : (j + 1) * blk, :] for j in keep_j], axis=2) if keep_j else mx.zeros((1, H, 0, D), dtype=keys_sub.dtype)
+                    sel_lm = mx.take(cold_lm_q, mx.array(keep_j, dtype=mx.int32), axis=3) if keep_j else mx.zeros((1, H, step, 0), dtype=mx.float32)
+                    sel_bids = tuple(cold_bids[j] for j in keep_j)
+                else:
+                    sel_k, sel_v, sel_lm, sel_bids = cold_k, cold_v, cold_lm_q, cold_bids
+            else:
+                sel_k, sel_v, sel_lm, sel_bids = cold_k, cold_v, cold_lm_q, cold_bids
 
-        if prot_s > 0:
-            assert self.page_k is not None and self.page_v is not None and lm_q is not None
-            k_parts.append(self.page_k[:, :, :prot_s, :, :].reshape(B, H, prot_s * blk, D))
-            v_parts.append(self.page_v[:, :, :prot_s, :, :].reshape(B, H, prot_s * blk, D))
-            bias_parts.append(
-                mx.repeat(lm_q[:, :, :, :prot_s, None], blk, axis=-1).reshape(
-                    B, H, step, prot_s * blk
-                )
+            k_all, v_all, bias_2d, surv_q_off, orig_pos = self._merge_active_and_cold_chronological(
+                lm_q=lm_q,
+                cold_k=sel_k,
+                cold_v=sel_v,
+                cold_lm_q=sel_lm,
+                cold_bids=sel_bids,
+                keys_sub=keys_sub,
+                values_sub=values_sub,
+                sub_tok_start=self.offset,
             )
+            return {
+                "unified": True,
+                "k_all": k_all,
+                "v_all": v_all,
+                "bias_2d": bias_2d,
+                "lm_end": lm_end,
+                "surv_q_off": surv_q_off,
+                "orig_pos": orig_pos,
+            }
 
-        if n_cold_ret > 0:
-            k_parts.append(cold_k)
-            v_parts.append(cold_v)
-            cold_lm_step = mx.broadcast_to(cold_lm[:, :, None, :], (B, H, step, n_cold_ret))
-            bias_parts.append(
-                mx.repeat(cold_lm_step[..., None], blk, axis=-1).reshape(
-                    B, H, step, n_cold_ret * blk
-                )
+        # Divergent per-query selections across `step > 1`: share the ALREADY-FETCHED cold tensors
+        # in memory (zero extra disk reads!), and give each query `t` its exact causal page set,
+        # chronological birth-ID ordering, and hole-free Survival-Time RoPE!
+        return {
+            "unified": False,
+            "lm_q": lm_q,
+            "lm_end": lm_end,
+            "cold_k": cold_k,
+            "cold_v": cold_v,
+            "cold_lm_q": cold_lm_q,
+            "cold_bids": cold_bids,
+            "per_q_mask": per_q_mask,
+            "keys_sub": keys_sub,
+            "values_sub": values_sub,
+        }
+
+    def prepare_subblock(
+        self,
+        keys_sub: mx.array,
+        values_sub: mx.array,
+        u_sub: mx.array,
+        beta_sub: mx.array,
+        kappa: mx.array,
+        *,
+        q_sub: Optional[mx.array] = None,
+        scale: Optional[float] = None,
+    ) -> Tuple[mx.array, mx.array, mx.array, Optional[mx.array], int]:
+        """Build causal unrotated `(K, V)`, 2D `[1, H_kv, step, K_len]` log-mass bias, updated `lm_end`,
+        and Survival-Time query RoPE offset `surv_q_off = K_len - step`.
+
+        When `n_cold_pages == 0`, executes identically to stock `DeltaSoftmaxPagedCache.prepare_subblock`
+        (bit-for-bit `0.000000` parity).
+        When `n_cold_pages > 0` and `q_sub` is provided, merges active and retrieved cold L4 pages
+        in strict ascending chronological `birth_id` order before Survival-Time RoPE.
+        """
+        prep = self._prepare_subblock_causal(
+            keys_sub, values_sub, u_sub, beta_sub, kappa, q_sub=q_sub, scale=scale
+        )
+        if prep["unified"]:
+            return (
+                prep["k_all"],
+                prep["v_all"],
+                prep["bias_2d"],
+                prep["lm_end"],
+                int(prep["surv_q_off"]),
             )
-
-        if n_non_sink > 0:
-            assert self.page_k is not None and self.page_v is not None and lm_q is not None
-            k_parts.append(self.page_k[:, :, prot_s:, :, :].reshape(B, H, n_non_sink * blk, D))
-            v_parts.append(self.page_v[:, :, prot_s:, :, :].reshape(B, H, n_non_sink * blk, D))
-            bias_parts.append(
-                mx.repeat(lm_q[:, :, :, prot_s:, None], blk, axis=-1).reshape(
-                    B, H, step, n_non_sink * blk
-                )
-            )
-
-        if t_len > 0:
-            assert self.tail_k is not None and self.tail_v is not None
-            k_parts.append(self.tail_k)
-            v_parts.append(self.tail_v)
-        k_parts.append(keys_sub)
-        v_parts.append(values_sub)
-        bias_parts.append(mx.zeros((B, H, step, t_len + step), dtype=mx.float32))
-
-        k_all = mx.concatenate(k_parts, axis=2) if len(k_parts) > 1 else k_parts[0]
-        v_all = mx.concatenate(v_parts, axis=2) if len(v_parts) > 1 else v_parts[0]
-        bias_2d = mx.concatenate(bias_parts, axis=-1) if len(bias_parts) > 1 else bias_parts[0]
-        surv_q_off = int(k_all.shape[2]) - step
-        return k_all, v_all, bias_2d, lm_end, surv_q_off
+        # Direct callers of `prepare_subblock` get the full fetched union merged chronologically,
+        # with non-selected cold pages masked to -1e9 per query row.
+        blk = self.block_size
+        B, H, step, D = keys_sub.shape
+        k_all, v_all, bias_2d, surv_q_off, _ = self._merge_active_and_cold_chronological(
+            lm_q=prep["lm_q"],
+            cold_k=prep["cold_k"],
+            cold_v=prep["cold_v"],
+            cold_lm_q=prep["cold_lm_q"],
+            cold_bids=prep["cold_bids"],
+            keys_sub=keys_sub,
+            values_sub=values_sub,
+            sub_tok_start=self.offset,
+        )
+        # Apply per-query causal selection mask on the merged cold columns
+        per_q_mask = prep["per_q_mask"]  # (step, n_cold_sel)
+        cold_bids = prep["cold_bids"]
+        items: list[tuple[int, int, int]] = [
+            (int(self._active_page_ids[i]), 0, i) for i in range(self.num_active_pages)
+        ] + [(int(cold_bids[j]), 1, j) for j in range(len(cold_bids))]
+        items.sort(key=lambda x: (x[0], x[1], x[2]))
+        k_len = int(k_all.shape[2])
+        allow_np = np.ones((step, k_len), dtype=np.bool_)
+        for p_pos, (_, src, j_idx) in enumerate(items):
+            if src == 1:
+                allow_np[:, p_pos * blk : (p_pos + 1) * blk] = per_q_mask[:, j_idx : j_idx + 1]
+        bias_2d = mx.where(mx.array(allow_np)[None, None, :, :], bias_2d, -1e9)
+        return k_all, v_all, bias_2d, prep["lm_end"], int(surv_q_off)
 
     def commit_subblock(
         self,
@@ -1177,7 +1620,7 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         gamma_sub: mx.array,
         lm_end: Optional[mx.array],
     ) -> None:
-        """Commit sub-block damage and tail tokens AFTER causal attention, running two-stage eviction on page close."""
+        """Commit sub-block damage (active + spilled cold) and tail tokens AFTER causal attention."""
         B, H, step, D = keys_sub.shape
         if B != 1:
             raise ValueError(
@@ -1191,6 +1634,27 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         blk = self.block_size
         if lm_end is not None and self.page_log_mass is not None:
             self.page_log_mass = lm_end
+
+        # Commit spherical-cap damage on spilled cold pages and tombstone any newly erased draft pages!
+        if self._pending_cold_lm_update is not None:
+            alive_idx, end_np = self._pending_cold_lm_update
+            self._pending_cold_lm_update = None
+            if (
+                alive_idx.size > 0
+                and self._cold_page_log_mass is not None
+                and self._cold_page_alive is not None
+            ):
+                self._cold_page_log_mass[alive_idx] = np.clip(end_np, -65504.0, 0.0).astype(np.float16)
+                max_lm = np.max(end_np, axis=1)
+                erased_mask = max_lm < self.log_evict_eps
+                if np.any(erased_mask):
+                    erased_slots = alive_idx[erased_mask]
+                    self._cold_page_alive[erased_slots] = False
+                    n_er = int(erased_slots.size)
+                    self.erased_pages_gc += n_er
+                    self.erased_tokens_gc += n_er * blk
+                    self._cold_dec_cache = None
+                    self._cold_dec_age = 0
 
         tk = (
             keys_sub
@@ -1241,6 +1705,70 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             self._enforce_budget()
         else:
             self.tail_k, self.tail_v, self.tail_w, self.tail_gamma = tk, tv, tw, tg
+
+
+def _normalize_delta_softmax_mask(
+    mask: Optional[Any],
+    n_heads: int,
+    L: int,
+    total_kv_len: int,
+) -> tuple[Optional[mx.array], bool]:
+    """Validate & normalize caller mask into `(1, 1|H, 1|L, total_kv_len)`; reject unmappable masks."""
+    if mask is None or (isinstance(mask, str) and mask == "causal"):
+        return None, False
+    if isinstance(mask, str):
+        raise ValueError(
+            f"Unsupported attention mask string {mask!r} for HorizonDeltaSoftmaxAttention "
+            "(expected None, 'causal', or an mx.array mask)."
+        )
+    if not isinstance(mask, mx.array):
+        raise TypeError(
+            f"Unsupported attention mask type {type(mask).__name__!r} for HorizonDeltaSoftmaxAttention."
+        )
+    ndim = mask.ndim
+    shp = mask.shape
+    if ndim == 1:
+        if shp[0] != total_kv_len:
+            raise ValueError(
+                f"1D mask length {shp[0]} cannot be mapped to logical kv_len={total_kv_len}."
+            )
+        m4 = mask.reshape(1, 1, 1, total_kv_len)
+    elif ndim == 2:
+        if shp[0] not in (1, L) or shp[1] != total_kv_len:
+            raise ValueError(
+                f"2D mask shape {shp} incompatible with (L={L}, kv_len={total_kv_len})."
+            )
+        m4 = mask.reshape(1, 1, shp[0], total_kv_len)
+    elif ndim == 3:
+        if shp[0] == 1 and shp[1] in (1, L) and shp[2] == total_kv_len:
+            m4 = mask.reshape(1, 1, shp[1], total_kv_len)
+        elif shp[0] == n_heads and shp[1] in (1, L) and shp[2] == total_kv_len:
+            m4 = mask.reshape(1, n_heads, shp[1], total_kv_len)
+        else:
+            raise ValueError(
+                f"3D mask shape {shp} incompatible with (H={n_heads}, L={L}, kv_len={total_kv_len})."
+            )
+    elif ndim == 4:
+        if (
+            shp[0] != 1
+            or shp[1] not in (1, n_heads)
+            or shp[2] not in (1, L)
+            or shp[3] != total_kv_len
+        ):
+            raise ValueError(
+                f"4D mask shape {shp} incompatible with (1, H={n_heads}, L={L}, kv_len={total_kv_len})."
+            )
+        m4 = mask
+    else:
+        raise ValueError(f"Unsupported mask rank {ndim} (shape {shp}).")
+
+    if m4.dtype == mx.bool_:
+        return m4, False
+    if mx.issubdtype(m4.dtype, mx.floating):
+        return m4, True
+    if mx.issubdtype(m4.dtype, mx.integer):
+        return (m4 != 0), False
+    raise TypeError(f"Unsupported mask dtype {m4.dtype} for HorizonDeltaSoftmaxAttention.")
 
 
 class HorizonDeltaSoftmaxAttention(_BaseDeltaSoftmaxAttn):
@@ -1339,6 +1867,56 @@ class HorizonDeltaSoftmaxAttention(_BaseDeltaSoftmaxAttn):
         n_rep = self.num_attention_heads // self.num_key_value_heads
         scale = self.scale
 
+        # Validate & normalize caller-supplied attention mask upfront (reject unmappable masks!)
+        total_kv_len = int(cache.offset) + L
+        custom_mask_4d, custom_mask_is_add = _normalize_delta_softmax_mask(
+            mask, self.num_attention_heads, L, total_kv_len
+        )
+
+        def _apply_sdpa_with_mask(
+            q_rot_in: mx.array,
+            k_rot_in: mx.array,
+            v_in: mx.array,
+            bias_kv: mx.array,
+            surv_off: int,
+            q_step: int,
+            q_start_in_L: int,
+            orig_pos_np: np.ndarray,
+        ) -> mx.array:
+            k_len = int(k_rot_in.shape[2])
+            q_pos = mx.arange(surv_off, surv_off + q_step)[:, None]
+            k_pos = mx.arange(k_len)[None, :]
+            causal_ok = q_pos >= k_pos
+            bias_q = mx.repeat(bias_kv, n_rep, axis=1) if n_rep > 1 else bias_kv
+            if custom_mask_4d is None:
+                attn_mask = mx.where(causal_ok[None, None, :, :], bias_q, -1e9).astype(
+                    q_rot_in.dtype
+                )
+                return mx.fast.scaled_dot_product_attention(
+                    q_rot_in, k_rot_in, v_in, scale=scale, mask=attn_mask
+                )
+            # Map caller mask at exact logical token positions `orig_pos_np`!
+            if int(custom_mask_4d.shape[2]) == L:
+                cm_q = custom_mask_4d[:, :, q_start_in_L : q_start_in_L + q_step, :]
+            else:
+                cm_q = custom_mask_4d
+            orig_pos_mx = mx.array(orig_pos_np, dtype=mx.int32)
+            cm_sel = mx.take(cm_q, orig_pos_mx, axis=-1)
+            if custom_mask_is_add:
+                cm_f = cm_sel.astype(mx.float32)
+                valid_all = causal_ok[None, None, :, :] & (cm_f > -1e8)
+                attn_mask = mx.where(
+                    valid_all, bias_q + cm_f, -1e9
+                ).astype(q_rot_in.dtype)
+            else:
+                valid_all = causal_ok[None, None, :, :] & cm_sel
+                attn_mask = mx.where(valid_all, bias_q, -1e9).astype(q_rot_in.dtype)
+            out_s = mx.fast.scaled_dot_product_attention(
+                q_rot_in, k_rot_in, v_in, scale=scale, mask=attn_mask
+            )
+            any_valid = mx.any(valid_all, axis=-1, keepdims=True)
+            return mx.where(any_valid, out_s, mx.zeros_like(out_s))
+
         blk = cache.block_size
         out_chunks: list[mx.array] = []
         s = 0
@@ -1352,24 +1930,77 @@ class HorizonDeltaSoftmaxAttention(_BaseDeltaSoftmaxAttn):
             b_sub = beta[:, :, s : s + step]
             g_sub = gamma[:, :, s : s + step]
 
-            k_all_unrot, v_all, bias_2d, lm_end, surv_q_off = cache.prepare_subblock(
+            prep = cache._prepare_subblock_causal(
                 k_sub, v_sub, u_sub, b_sub, kappa, q_sub=q_sub, scale=scale
             )
-            # Survival-Time RoPE assigns hole-free positions [0 .. K_len - 1] to surviving + recalled keys
-            q_rot = orig.rope(q_sub, offset=surv_q_off)
-            k_rot = orig.rope(k_all_unrot, offset=0)
-            k_len = int(k_rot.shape[2])
-            q_pos = mx.arange(surv_q_off, surv_q_off + step)[:, None]
-            k_pos = mx.arange(k_len)[None, :]
-            causal_ok = q_pos >= k_pos
-            bias_q = mx.repeat(bias_2d, n_rep, axis=1) if n_rep > 1 else bias_2d
-            attn_mask = mx.where(causal_ok[None, None, :, :], bias_q, -1e9).astype(
-                q_rot.dtype
-            )
-            out_sub = mx.fast.scaled_dot_product_attention(
-                q_rot, k_rot, v_all, scale=scale, mask=attn_mask
-            )
-            out_chunks.append(out_sub)
+            lm_end = prep["lm_end"]
+            if prep["unified"]:
+                k_all_unrot = prep["k_all"]
+                v_all = prep["v_all"]
+                bias_2d = prep["bias_2d"]
+                surv_q_off = int(prep["surv_q_off"])
+                orig_pos_np = prep["orig_pos"]
+                # Survival-Time RoPE assigns hole-free positions [0 .. K_len - 1] to surviving + recalled keys
+                q_rot = orig.rope(q_sub, offset=surv_q_off)
+                k_rot = orig.rope(k_all_unrot, offset=0)
+                out_sub = _apply_sdpa_with_mask(
+                    q_rot, k_rot, v_all, bias_2d, surv_q_off, step, s, orig_pos_np
+                )
+                out_chunks.append(out_sub)
+            else:
+                # Divergent per-query causal selection: shared disk read already finished;
+                # evaluate each query t with its own exact causal pages & Survival-Time RoPE!
+                lm_q_all = prep["lm_q"]
+                cold_k_all = prep["cold_k"]
+                cold_v_all = prep["cold_v"]
+                cold_lm_all = prep["cold_lm_q"]
+                cold_bids_all = prep["cold_bids"]
+                per_q_mask = prep["per_q_mask"]
+                H_kv_c = int(k_sub.shape[1])
+                D_c = int(k_sub.shape[3])
+                q_outs: list[mx.array] = []
+                for t in range(step):
+                    keep_j = np.flatnonzero(per_q_mask[t]).tolist()
+                    if keep_j:
+                        sel_k = mx.concatenate(
+                            [cold_k_all[:, :, j * blk : (j + 1) * blk, :] for j in keep_j], axis=2
+                        )
+                        sel_v = mx.concatenate(
+                            [cold_v_all[:, :, j * blk : (j + 1) * blk, :] for j in keep_j], axis=2
+                        )
+                        sel_lm = mx.take(
+                            cold_lm_all[:, :, t : t + 1, :], mx.array(keep_j, dtype=mx.int32), axis=3
+                        )
+                        sel_bids = tuple(cold_bids_all[j] for j in keep_j)
+                    else:
+                        sel_k = mx.zeros((1, H_kv_c, 0, D_c), dtype=k_sub.dtype)
+                        sel_v = mx.zeros((1, H_kv_c, 0, D_c), dtype=v_sub.dtype)
+                        sel_lm = mx.zeros((1, H_kv_c, 1, 0), dtype=mx.float32)
+                        sel_bids = ()
+
+                    lm_q_t = lm_q_all[:, :, t : t + 1, :] if lm_q_all is not None else None
+                    # For query t, include sub-prefix keys_sub[:, :, :t+1, :] causally
+                    k_t_unrot, v_t, bias_t_full, _, orig_pos_t = cache._merge_active_and_cold_chronological(
+                        lm_q=lm_q_t,
+                        cold_k=sel_k,
+                        cold_v=sel_v,
+                        cold_lm_q=sel_lm,
+                        cold_bids=sel_bids,
+                        keys_sub=k_sub[:, :, : t + 1, :],
+                        values_sub=v_sub[:, :, : t + 1, :],
+                        sub_tok_start=cache.offset,
+                    )
+                    # Note: _merge_active_and_cold_chronological uses keys_sub.shape[2] == t+1 for bias rows
+                    # when lm_q_t has 1 row; adjust bias_t cleanly to shape [1, H_kv, 1, K_len_t]:
+                    bias_t = bias_t_full[:, :, :1, :]
+                    surv_off_t = int(k_t_unrot.shape[2]) - 1
+                    q_rot_t = orig.rope(q_sub[:, :, t : t + 1, :], offset=surv_off_t)
+                    k_rot_t = orig.rope(k_t_unrot, offset=0)
+                    out_t = _apply_sdpa_with_mask(
+                        q_rot_t, k_rot_t, v_t, bias_t, surv_off_t, 1, s + t, orig_pos_t
+                    )
+                    q_outs.append(out_t)
+                out_chunks.append(mx.concatenate(q_outs, axis=2))
             cache.commit_subblock(k_sub, v_sub, w_sub, g_sub, lm_end)
             s += step
 
@@ -1621,12 +2252,33 @@ def save_delta_softmax_session(
 
     meta_path = sdir / "meta.json"
     replacing = meta_path.exists()
+    prev_root_files: list[str] = []
+    if replacing:
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict):
+                hf = prev_meta.get("hot_state_file")
+                if isinstance(hf, str) and hf and not hf.startswith("gen_"):
+                    prev_root_files.append(hf)
+                for plm in prev_meta.get("layers", []):
+                    if not isinstance(plm, dict):
+                        continue
+                    for hm in plm.get("l4_heads", []):
+                        if not isinstance(hm, dict):
+                            continue
+                        for fk in ("blk_file", "box_file"):
+                            fv_p = hm.get(fk)
+                            if isinstance(fv_p, str) and fv_p and not fv_p.startswith("gen_"):
+                                prev_root_files.append(fv_p)
+        except Exception:
+            prev_root_files = []
     gen_prefix = f"gen_{uuid.uuid4().hex[:8]}" if replacing else None
     committed = False
     try:
         arrays: dict[str, np.ndarray] = {}
         encodings: dict[str, str] = {}
         layer_metas: list[dict[str, Any]] = []
+        keep_rel_paths: list[str] = []
 
         def _put_mx(key: str, arr: mx.array) -> None:
             np_arr, enc = _mx_to_lossless_np(arr)
@@ -1657,12 +2309,34 @@ def save_delta_softmax_session(
 
                 if c._n_cold_pages > 0:
                     assert c._cold_page_log_mass is not None and c._cold_page_birth_ids is not None
+                    n_c = c._n_cold_pages
                     arrays[f"{l_prefix}_cold_lm"] = np.array(
-                        c._cold_page_log_mass[: c._n_cold_pages], dtype=np.float16, copy=True
+                        c._cold_page_log_mass[:n_c], dtype=np.float16, copy=True
                     )
                     arrays[f"{l_prefix}_cold_bid"] = np.array(
-                        c._cold_page_birth_ids[: c._n_cold_pages], dtype=np.int32, copy=True
+                        c._cold_page_birth_ids[:n_c], dtype=np.int32, copy=True
                     )
+                    if c._cold_page_alive is not None:
+                        arrays[f"{l_prefix}_cold_alive"] = np.array(
+                            c._cold_page_alive[:n_c], dtype=np.bool_, copy=True
+                        )
+                    if c._cold_page_w is not None:
+                        arrays[f"{l_prefix}_cold_w"] = np.array(
+                            c._cold_page_w[:n_c], dtype=np.float16, copy=True
+                        )
+                    if c._cold_page_gamma is not None:
+                        arrays[f"{l_prefix}_cold_gamma"] = np.array(
+                            c._cold_page_gamma[:n_c], dtype=np.float16, copy=True
+                        )
+
+                has_cold_dec = c._cold_dec_cache is not None
+                cold_dec_bids: list[int] = []
+                if has_cold_dec and c._cold_dec_cache is not None:
+                    dck, dcv, dclm, dcbids = c._cold_dec_cache
+                    _put_mx(f"{l_prefix}_cold_dec_k", dck)
+                    _put_mx(f"{l_prefix}_cold_dec_v", dcv)
+                    _put_mx(f"{l_prefix}_cold_dec_lm", dclm)
+                    cold_dec_bids = [int(x) for x in dcbids]
 
                 head_metas: list[dict[str, Any]] = []
                 for h, arch in enumerate(c._l4_archives):
@@ -1682,6 +2356,9 @@ def save_delta_softmax_session(
                         arr_prefix=f"{l_prefix}_h{h:02d}",
                     )
                     head_metas.append(hmeta)
+                    for fk in ("blk_file", "box_file"):
+                        if isinstance(hmeta.get(fk), str):
+                            keep_rel_paths.append(hmeta[fk])
 
                 layer_metas.append(
                     {
@@ -1698,10 +2375,17 @@ def save_delta_softmax_session(
                         "refresh_interval": int(c.refresh_interval),
                         "box_top_blocks": int(c.box_top_blocks),
                         "sector_align": bool(c.sector_align),
+                        "disk_backed": bool(
+                            c._disk_backed or c.nvme_dir is not None or any(a.is_disk for a in c._l4_archives)
+                        ),
                         "offset": int(c.offset),
                         "next_page_id": int(c._next_page_id),
                         "active_page_ids": [int(x) for x in c._active_page_ids],
                         "n_cold_pages": int(c._n_cold_pages),
+                        "cold_erase_dim": int(c._cold_erase_dim),
+                        "has_cold_dec_cache": has_cold_dec,
+                        "cold_dec_bids": cold_dec_bids,
+                        "cold_dec_age": int(c._cold_dec_age),
                         "erased_pages_gc": int(c.erased_pages_gc),
                         "erased_tokens_gc": int(c.erased_tokens_gc),
                         "spilled_pages_l4": int(c.spilled_pages_l4),
@@ -1794,6 +2478,13 @@ def save_delta_softmax_session(
 
         _atomic_write_bytes(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
         committed = True
+        keep_rel_paths.append(hot_rel)
+        reclaim_superseded_generations(
+            sdir,
+            active_gen=gen_prefix or "",
+            prev_root_files=prev_root_files,
+            keep_rel_paths=keep_rel_paths,
+        )
         return sdir
     except Exception:
         if (not committed) and gen_prefix is not None:
@@ -1809,6 +2500,7 @@ def load_delta_softmax_session(
     *,
     top_cold_pages: Optional[int] = None,
     refresh_interval: Optional[int] = None,
+    nvme_dir: Optional[Union[str, Path]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -1822,6 +2514,11 @@ def load_delta_softmax_session(
     if not meta_path.exists():
         raise FileNotFoundError(f"No meta.json found in {sdir}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    fv = meta.get("format_version")
+    if type(fv) is not int or fv != 1:
+        raise ValueError(
+            f"Unsupported Delta-Softmax session format_version={fv!r} (expected 1) in {sdir}"
+        )
     if meta.get("family") != "delta_softmax":
         raise ValueError(
             f"Expected family='delta_softmax' in {sdir}, got {meta.get('family')!r}"
@@ -1847,6 +2544,8 @@ def load_delta_softmax_session(
         )
 
     caches: list[Any] = []
+    loaded_gen = extract_generation_name([str(meta.get("hot_state_file", ""))])
+    gen_pin: Optional[SessionGenerationPin] = SessionGenerationPin(sdir, loaded_gen)
     try:
         if sc is not None:
             sc.verify_manifest(
@@ -1884,6 +2583,10 @@ def load_delta_softmax_session(
                 f"layer offsets disagree ({sorted(ds_offsets)})."
             )
 
+        resume_nvme_root = (
+            Path(nvme_dir) if nvme_dir is not None else Path(tempfile.gettempdir())
+        ) / f"hkv_resume_{uuid.uuid4().hex[:10]}"
+
         for lm in layer_metas:
             ltype = lm.get("type")
             li = int(lm["layer_idx"])
@@ -1894,6 +2597,8 @@ def load_delta_softmax_session(
                     if top_cold_pages is None
                     else max(0, int(top_cold_pages))
                 )
+                saved_disk_backed = bool(lm.get("disk_backed", False)) or bool(lm.get("l4_heads"))
+                eff_disk_backed = saved_disk_backed or (nvme_dir is not None)
                 c = HorizonDeltaSoftmaxL4Cache(
                     block_size=int(lm["block_size"]),
                     log_evict_eps=float(lm["log_evict_eps"]),
@@ -1902,17 +2607,19 @@ def load_delta_softmax_session(
                     recent_blocks=int(lm["recent_blocks"]),
                     n_kv_heads=lm.get("n_kv_heads"),
                     head_dim=lm.get("head_dim"),
-                    nvme_dir=None,
+                    nvme_dir=resume_nvme_root if eff_disk_backed else None,
                     layer_idx=li,
                     top_cold_pages=eff_top_cold,
                     box_top_blocks=int(lm.get("box_top_blocks", 48)),
                     refresh_interval=max(1, int(lm.get("refresh_interval", 1) if refresh_interval is None else refresh_interval)),
                     sector_align=bool(lm.get("sector_align", False)),
                     encrypt_l4=sc is not None,
-                    unlink_on_close=False,
+                    unlink_on_close=bool(eff_disk_backed),
                     _session_cipher=sc,
                     _open_existing=True,
+                    _disk_backed=eff_disk_backed,
                 )
+                c._gen_pin = gen_pin.retain()
                 caches.append(c)
 
                 for attr in lm.get("present_tensors", []):
@@ -1939,8 +2646,27 @@ def load_delta_softmax_session(
                         )
                     c._cold_page_log_mass = lm_arr
                     c._cold_page_birth_ids = bid_arr
+                    if f"{l_prefix}_cold_alive" in npz:
+                        c._cold_page_alive = np.array(npz[f"{l_prefix}_cold_alive"], dtype=np.bool_, copy=True)
+                    else:
+                        c._cold_page_alive = np.ones((n_cold,), dtype=np.bool_)
+                    if f"{l_prefix}_cold_w" in npz:
+                        w_arr = np.array(npz[f"{l_prefix}_cold_w"], dtype=np.float16, copy=True)
+                        c._cold_page_w = w_arr
+                        c._cold_erase_dim = int(w_arr.shape[-1])
+                    if f"{l_prefix}_cold_gamma" in npz:
+                        c._cold_page_gamma = np.array(npz[f"{l_prefix}_cold_gamma"], dtype=np.float16, copy=True)
                     c._cold_cap = n_cold
                     c._n_cold_pages = n_cold
+
+                if bool(lm.get("has_cold_dec_cache", False)) and f"{l_prefix}_cold_dec_k" in npz:
+                    c._cold_dec_cache = (
+                        _get_mx(f"{l_prefix}_cold_dec_k"),
+                        _get_mx(f"{l_prefix}_cold_dec_v"),
+                        _get_mx(f"{l_prefix}_cold_dec_lm"),
+                        tuple(int(x) for x in lm.get("cold_dec_bids", [])),
+                    )
+                    c._cold_dec_age = int(lm.get("cold_dec_age", 0))
 
                 for h, hmeta in enumerate(lm.get("l4_heads", [])):
                     blk_file = _resolve_session_relpath(sdir, str(hmeta["blk_file"]))
@@ -2043,6 +2769,8 @@ def load_delta_softmax_session(
         close_delta_softmax_cache(caches)
         raise
     finally:
+        if gen_pin is not None:
+            gen_pin.release()
         if sc is not None:
             sc.release()
 

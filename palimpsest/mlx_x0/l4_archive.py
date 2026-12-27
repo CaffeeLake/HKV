@@ -22,17 +22,21 @@ or NVMe Direct-I/O (`disk_dir=Path(...)`, `F_NOCACHE` on macOS and page-aligned
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
+import contextlib
+import errno
 import fcntl
 import os
 import resource
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import mlx.core as mx
 import numpy as np
@@ -75,6 +79,212 @@ def _enable_nocache(fd: int) -> None:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except Exception:
             pass
+
+
+class _FDSlot:
+    """Pooled lazy file-descriptor slot for one GroupL4Archive file."""
+
+    __slots__ = ("key", "path", "readonly", "dev_ino", "fd", "in_use", "closed")
+
+    def __init__(
+        self,
+        key: int,
+        path: Path,
+        *,
+        readonly: bool,
+        dev_ino: tuple[int, int],
+        fd: int,
+    ) -> None:
+        self.key = key
+        self.path = path
+        self.readonly = bool(readonly)
+        self.dev_ino = dev_ino
+        self.fd = fd
+        self.in_use = 0
+        self.closed = False
+
+
+class _L4FDPool:
+    """Process-wide thread-safe bounded LRU file-descriptor pool for GroupL4Archive.
+
+    Prevents `Errno 24 (EMFILE)` on full-coverage multi-group models (e.g. Phi-3.5
+    32 layers x 32 KV groups = 2,048-6,144 logical files across live/reopened/delta
+    archives) by keeping at most `HKV_L4_MAX_OPEN_FDS` (default 256) OS descriptors
+    open at once. Never evicts an FD whose `(st_dev, st_ino)` no longer matches `path`
+    on disk (preserving open-reader safety if an external caller unlinks or replaces a
+    raw path in-place).
+    """
+
+    def __init__(self, max_open: Optional[int] = None) -> None:
+        self._lock = threading.RLock()
+        self._next_key = 1
+        self._open: collections.OrderedDict[int, _FDSlot] = collections.OrderedDict()
+        env_cap = os.environ.get("HKV_L4_MAX_OPEN_FDS")
+        if max_open is not None:
+            self._max_open = max(32, int(max_open))
+        elif env_cap:
+            try:
+                self._max_open = max(32, int(env_cap))
+            except ValueError:
+                self._max_open = 256
+        else:
+            self._max_open = 256
+
+    @property
+    def max_open(self) -> int:
+        return self._max_open
+
+    def open_count(self) -> int:
+        with self._lock:
+            return len(self._open)
+
+    def _evict_to_fit(self, limit: int) -> None:
+        """Caller must hold `self._lock`."""
+        if len(self._open) <= limit:
+            return
+        for key, slot in list(self._open.items()):
+            if len(self._open) <= limit:
+                break
+            if slot.in_use > 0 or slot.fd < 0:
+                continue
+            try:
+                cur_st = os.stat(str(slot.path))
+                if (cur_st.st_dev, cur_st.st_ino) != slot.dev_ino:
+                    continue
+            except OSError:
+                continue
+            fd = slot.fd
+            slot.fd = -1
+            del self._open[key]
+            if not slot.readonly:
+                _drop_page_cache(fd, 0, 0, sync=True)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _raw_open_with_retry(self, path: Path, flags: int, mode: Optional[int] = None) -> int:
+        """Caller must hold `self._lock`."""
+        self._evict_to_fit(max(0, self._max_open - 1))
+        try:
+            fd = os.open(str(path), flags) if mode is None else os.open(str(path), flags, mode)
+        except OSError as exc:
+            if exc.errno != errno.EMFILE:
+                raise
+            # Emergency eviction of all idle evictable FDs before retrying once
+            self._evict_to_fit(0)
+            fd = os.open(str(path), flags) if mode is None else os.open(str(path), flags, mode)
+        _enable_nocache(fd)
+        return fd
+
+    def register(
+        self,
+        path: Path,
+        *,
+        flags: int,
+        readonly: bool,
+        mode: Optional[int] = None,
+    ) -> _FDSlot:
+        with self._lock:
+            fd = self._raw_open_with_retry(path, flags, mode=mode)
+            try:
+                st = os.fstat(fd)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            key = self._next_key
+            self._next_key += 1
+            slot = _FDSlot(key, path, readonly=readonly, dev_ino=(st.st_dev, st.st_ino), fd=fd)
+            self._open[key] = slot
+            self._evict_to_fit(self._max_open)
+            return slot
+
+    def ensure_open(self, slot: Optional[_FDSlot]) -> int:
+        if slot is None:
+            return -1
+        with self._lock:
+            if slot.closed:
+                return -1
+            if slot.fd >= 0:
+                if slot.key in self._open:
+                    self._open.move_to_end(slot.key)
+                return slot.fd
+            flags = os.O_RDONLY if slot.readonly else os.O_RDWR
+            fd = self._raw_open_with_retry(slot.path, flags)
+            try:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != slot.dev_ino:
+                    os.close(fd)
+                    raise OSError(
+                        f"Underlying file inode changed unexpectedly while reopening {slot.path}"
+                    )
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            slot.fd = fd
+            self._open[slot.key] = slot
+            self._evict_to_fit(self._max_open)
+            return fd
+
+    @contextlib.contextmanager
+    def lease(self, slot: _FDSlot) -> Iterator[int]:
+        with self._lock:
+            if slot.closed:
+                raise ValueError(f"Attempted I/O on closed L4 archive file: {slot.path}")
+            if slot.fd < 0:
+                flags = os.O_RDONLY if slot.readonly else os.O_RDWR
+                fd = self._raw_open_with_retry(slot.path, flags)
+                try:
+                    st = os.fstat(fd)
+                    if (st.st_dev, st.st_ino) != slot.dev_ino:
+                        os.close(fd)
+                        raise OSError(
+                            f"Underlying file inode changed unexpectedly while reopening {slot.path}"
+                        )
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                slot.fd = fd
+                self._open[slot.key] = slot
+            else:
+                if slot.key in self._open:
+                    self._open.move_to_end(slot.key)
+            slot.in_use += 1
+            leased_fd = slot.fd
+        try:
+            yield leased_fd
+        finally:
+            with self._lock:
+                slot.in_use = max(0, slot.in_use - 1)
+                if len(self._open) > self._max_open:
+                    self._evict_to_fit(self._max_open)
+
+    def retire(self, slot: Optional[_FDSlot]) -> None:
+        if slot is None:
+            return
+        close_fd = -1
+        with self._lock:
+            slot.closed = True
+            self._open.pop(slot.key, None)
+            close_fd = slot.fd
+            slot.fd = -1
+        if close_fd >= 0:
+            try:
+                os.close(close_fd)
+            except OSError:
+                pass
+
+
+_L4_FD_POOL = _L4FDPool()
 
 
 def _drop_page_cache(fd: int, offset: int = 0, length: int = 0, *, sync: bool = False) -> None:
@@ -278,14 +488,14 @@ class GroupL4Archive:
         self.last_query_stats: dict[str, Any] = {}
 
         # NVMe Direct-I/O mode state (0 permanent host RAM on chronological streams; only < B tail staging!)
-        self._blk_fd: int = -1
-        self._box_fd: int = -1
+        self._blk_slot: Optional[_FDSlot] = None
+        self._box_slot: Optional[_FDSlot] = None
         self._blk_file: Optional[Path] = None
         self._box_file: Optional[Path] = None
         self._base_readonly: bool = False
         self._base_n_blocks: int = 0
-        self._delta_blk_fd: int = -1
-        self._delta_box_fd: int = -1
+        self._delta_blk_slot: Optional[_FDSlot] = None
+        self._delta_box_slot: Optional[_FDSlot] = None
         self._delta_blk_file: Optional[Path] = None
         self._delta_box_file: Optional[Path] = None
         self._delta_session_cipher: Optional[Any] = None
@@ -343,6 +553,30 @@ class GroupL4Archive:
         if self.disk_path is not None and not _open_existing:
             self._open_disk_files(self.disk_path, truncate=True, readonly=False)
 
+    @property
+    def _blk_fd(self) -> int:
+        return _L4_FD_POOL.ensure_open(self._blk_slot)
+
+    @property
+    def _box_fd(self) -> int:
+        return _L4_FD_POOL.ensure_open(self._box_slot)
+
+    @property
+    def _delta_blk_fd(self) -> int:
+        return _L4_FD_POOL.ensure_open(self._delta_blk_slot)
+
+    @property
+    def _delta_box_fd(self) -> int:
+        return _L4_FD_POOL.ensure_open(self._delta_box_slot)
+
+    def _pwrite_base_blocks(self, b0: int, blk_raw: bytes, box_raw: bytes) -> None:
+        """Write raw packed `(blk, box)` bytes directly to base slots through the FD pool."""
+        assert self._blk_slot is not None and self._box_slot is not None
+        with _L4_FD_POOL.lease(self._blk_slot) as bfd:
+            _pwrite_all(bfd, blk_raw, b0 * self._disk_blk_bytes)
+        with _L4_FD_POOL.lease(self._box_slot) as xfd:
+            _pwrite_all(xfd, box_raw, b0 * self._disk_box_bytes)
+
     def _open_disk_files(
         self,
         path: Path,
@@ -359,19 +593,27 @@ class GroupL4Archive:
         self._base_readonly = bool(readonly)
         if readonly:
             if self._blk_file.exists():
-                self._blk_fd = os.open(str(self._blk_file), os.O_RDONLY)
-                _enable_nocache(self._blk_fd)
+                self._blk_slot = _L4_FD_POOL.register(self._blk_file, flags=os.O_RDONLY, readonly=True)
             if self._box_file.exists():
-                self._box_fd = os.open(str(self._box_file), os.O_RDONLY)
-                _enable_nocache(self._box_fd)
+                try:
+                    self._box_slot = _L4_FD_POOL.register(self._box_file, flags=os.O_RDONLY, readonly=True)
+                except Exception:
+                    _L4_FD_POOL.retire(self._blk_slot)
+                    self._blk_slot = None
+                    raise
         else:
             self._blk_file.parent.mkdir(parents=True, exist_ok=True)
             self._box_file.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if truncate else 0)
-            self._blk_fd = os.open(str(self._blk_file), flags, 0o600)
-            self._box_fd = os.open(str(self._box_file), flags, 0o600)
-            _enable_nocache(self._blk_fd)
-            _enable_nocache(self._box_fd)
+            self._blk_slot = _L4_FD_POOL.register(self._blk_file, flags=flags, readonly=False, mode=0o600)
+            try:
+                self._box_slot = _L4_FD_POOL.register(self._box_file, flags=flags, readonly=False, mode=0o600)
+            except Exception:
+                _L4_FD_POOL.retire(self._blk_slot)
+                self._blk_slot = None
+                if truncate:
+                    self._blk_file.unlink(missing_ok=True)
+                raise
         self._tail_k = np.empty((B, D), dtype=np.int8)
         self._tail_v = np.empty((B, D), dtype=np.int8)
         self._tail_ks = np.empty((B,), dtype=np.float16)
@@ -379,27 +621,26 @@ class GroupL4Archive:
         self._tail_pos = np.full((B,), -1, dtype=np.int32)
 
     def _ensure_delta_files(self) -> None:
-        """Lazily open isolated append-only delta files so resumed snapshots remain immutable."""
-        if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+        """Lazily open isolated append-only delta files through the bounded FD pool."""
+        if self._delta_blk_slot is not None and self._delta_box_slot is not None:
             return
         _ensure_nofile_limit(4096)
         tag = f".hkv_gqa_delta_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         parent = Path(tempfile.gettempdir())
         d_blk = parent / f"{tag}.blk"
         d_box = parent / f"{tag}.box"
-        bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        flags = os.O_CREAT | os.O_RDWR | os.O_TRUNC
+        bslot = _L4_FD_POOL.register(d_blk, flags=flags, readonly=False, mode=0o600)
         try:
-            xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            xslot = _L4_FD_POOL.register(d_box, flags=flags, readonly=False, mode=0o600)
         except Exception:
-            os.close(bfd)
+            _L4_FD_POOL.retire(bslot)
             d_blk.unlink(missing_ok=True)
             raise
         self._delta_blk_file = d_blk
         self._delta_box_file = d_box
-        self._delta_blk_fd = bfd
-        self._delta_box_fd = xfd
-        _enable_nocache(self._delta_blk_fd)
-        _enable_nocache(self._delta_box_fd)
+        self._delta_blk_slot = bslot
+        self._delta_box_slot = xslot
         if self._layer_cipher is not None and self._delta_layer_cipher is None:
             from horizonkv.crypto import L4SessionCipher
 
@@ -426,22 +667,28 @@ class GroupL4Archive:
             return b"", 0
         t0 = time.perf_counter()
         bsz = self._disk_blk_bytes
-        if not self._base_readonly or self._delta_blk_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
-            raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
+        if not self._base_readonly or self._delta_blk_slot is None or (b0 + cnt) <= self._base_n_blocks:
+            assert self._blk_slot is not None
+            with _L4_FD_POOL.lease(self._blk_slot) as fd:
+                raw = _pread_all(fd, cnt * bsz, b0 * bsz)
             rb = len(raw)
             unp = self._unpad_blk_records(raw, cnt)
             plain = self._layer_cipher.decrypt_records("blk", b0, unp, self._blk_bytes) if self._layer_cipher is not None else unp
         elif b0 >= self._base_n_blocks:
             local_b0 = b0 - self._base_n_blocks
-            raw = _pread_all(self._delta_blk_fd, cnt * bsz, local_b0 * bsz)
+            with _L4_FD_POOL.lease(self._delta_blk_slot) as fd:
+                raw = _pread_all(fd, cnt * bsz, local_b0 * bsz)
             rb = len(raw)
             unp = self._unpad_blk_records(raw, cnt)
             plain = self._delta_layer_cipher.decrypt_records("blk", b0, unp, self._blk_bytes) if self._delta_layer_cipher is not None else unp
         else:
             n_base = self._base_n_blocks - b0
             n_delta = cnt - n_base
-            raw_b = _pread_all(self._blk_fd, n_base * bsz, b0 * bsz)
-            raw_d = _pread_all(self._delta_blk_fd, n_delta * bsz, 0)
+            assert self._blk_slot is not None
+            with _L4_FD_POOL.lease(self._blk_slot) as bfd:
+                raw_b = _pread_all(bfd, n_base * bsz, b0 * bsz)
+            with _L4_FD_POOL.lease(self._delta_blk_slot) as dfd:
+                raw_d = _pread_all(dfd, n_delta * bsz, 0)
             rb = len(raw_b) + len(raw_d)
             unp_b = self._unpad_blk_records(raw_b, n_base)
             unp_d = self._unpad_blk_records(raw_d, n_delta)
@@ -462,20 +709,26 @@ class GroupL4Archive:
             return b"", 0
         t0 = time.perf_counter()
         xsz = self._disk_box_bytes
-        if not self._base_readonly or self._delta_box_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
-            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
+        if not self._base_readonly or self._delta_box_slot is None or (b0 + cnt) <= self._base_n_blocks:
+            assert self._box_slot is not None
+            with _L4_FD_POOL.lease(self._box_slot) as fd:
+                raw = _pread_all(fd, cnt * xsz, b0 * xsz)
             rb = len(raw)
             plain = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes) if self._layer_cipher is not None else raw
         elif b0 >= self._base_n_blocks:
             local_b0 = b0 - self._base_n_blocks
-            raw = _pread_all(self._delta_box_fd, cnt * xsz, local_b0 * xsz)
+            with _L4_FD_POOL.lease(self._delta_box_slot) as fd:
+                raw = _pread_all(fd, cnt * xsz, local_b0 * xsz)
             rb = len(raw)
             plain = self._delta_layer_cipher.decrypt_records("box", b0, raw, self._box_bytes) if self._delta_layer_cipher is not None else raw
         else:
             n_base = self._base_n_blocks - b0
             n_delta = cnt - n_base
-            raw_b = _pread_all(self._box_fd, n_base * xsz, b0 * xsz)
-            raw_d = _pread_all(self._delta_box_fd, n_delta * xsz, 0)
+            assert self._box_slot is not None
+            with _L4_FD_POOL.lease(self._box_slot) as bfd:
+                raw_b = _pread_all(bfd, n_base * xsz, b0 * xsz)
+            with _L4_FD_POOL.lease(self._delta_box_slot) as dfd:
+                raw_d = _pread_all(dfd, n_delta * xsz, 0)
             rb = len(raw_b) + len(raw_d)
             if self._layer_cipher is not None:
                 raw_b = self._layer_cipher.decrypt_records("box", b0, raw_b, self._box_bytes)
@@ -504,14 +757,11 @@ class GroupL4Archive:
         return self.n_tok // max(1, self.page_size)
 
     def close(self) -> None:
-        for attr in ("_blk_fd", "_box_fd", "_delta_blk_fd", "_delta_box_fd"):
-            fd = getattr(self, attr, -1)
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except Exception:
-                    pass
-                setattr(self, attr, -1)
+        for attr in ("_blk_slot", "_box_slot", "_delta_blk_slot", "_delta_box_slot"):
+            slot = getattr(self, attr, None)
+            if slot is not None:
+                setattr(self, attr, None)
+                _L4_FD_POOL.retire(slot)
         for p in (self._delta_blk_file, self._delta_box_file):
             if p is not None:
                 try:
@@ -668,13 +918,19 @@ class GroupL4Archive:
         blk_raw = self._pad_blk_records(blk_raw, nb)
         if self._base_readonly:
             local_b = self._n_blocks - self._base_n_blocks
-            _pwrite_all(self._delta_blk_fd, blk_raw, local_b * self._disk_blk_bytes)
-            _pwrite_all(self._delta_box_fd, box_raw, local_b * self._disk_box_bytes)
+            assert self._delta_blk_slot is not None and self._delta_box_slot is not None
+            with _L4_FD_POOL.lease(self._delta_blk_slot) as dfd:
+                _pwrite_all(dfd, blk_raw, local_b * self._disk_blk_bytes)
+            with _L4_FD_POOL.lease(self._delta_box_slot) as dxfd:
+                _pwrite_all(dxfd, box_raw, local_b * self._disk_box_bytes)
         else:
             blk_off = self._n_blocks * self._disk_blk_bytes
             box_off = self._n_blocks * self._disk_box_bytes
-            _pwrite_all(self._blk_fd, blk_raw, blk_off)
-            _pwrite_all(self._box_fd, box_raw, box_off)
+            assert self._blk_slot is not None and self._box_slot is not None
+            with _L4_FD_POOL.lease(self._blk_slot) as bfd:
+                _pwrite_all(bfd, blk_raw, blk_off)
+            with _L4_FD_POOL.lease(self._box_slot) as xfd:
+                _pwrite_all(xfd, box_raw, box_off)
         self._n_blocks += nb
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
@@ -858,20 +1114,24 @@ class GroupL4Archive:
                 self._delta_layer_cipher.bump_epoch("blk", from_idx=new_nb)
                 self._delta_layer_cipher.bump_epoch("box", from_idx=new_nb)
         if not self._base_readonly:
-            if getattr(self, "_owns_fds", True) and self._blk_fd >= 0 and self._box_fd >= 0 and new_nb < old_nb:
+            if getattr(self, "_owns_fds", True) and self._blk_slot is not None and self._box_slot is not None and new_nb < old_nb:
                 try:
-                    os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
-                    os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
+                    with _L4_FD_POOL.lease(self._blk_slot) as bfd:
+                        os.ftruncate(bfd, self._n_blocks * self._disk_blk_bytes)
+                    with _L4_FD_POOL.lease(self._box_slot) as xfd:
+                        os.ftruncate(xfd, self._n_blocks * self._disk_box_bytes)
                 except Exception:
                     pass
         else:
             if self._n_blocks < self._base_n_blocks:
                 self._base_n_blocks = self._n_blocks
             delta_nb = max(0, self._n_blocks - self._base_n_blocks)
-            if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+            if self._delta_blk_slot is not None and self._delta_box_slot is not None:
                 try:
-                    os.ftruncate(self._delta_blk_fd, delta_nb * self._disk_blk_bytes)
-                    os.ftruncate(self._delta_box_fd, delta_nb * self._disk_box_bytes)
+                    with _L4_FD_POOL.lease(self._delta_blk_slot) as dfd:
+                        os.ftruncate(dfd, delta_nb * self._disk_blk_bytes)
+                    with _L4_FD_POOL.lease(self._delta_box_slot) as dxfd:
+                        os.ftruncate(dxfd, delta_nb * self._disk_box_bytes)
                 except Exception:
                     pass
 

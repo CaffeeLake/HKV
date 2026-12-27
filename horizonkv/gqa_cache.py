@@ -37,6 +37,11 @@ import mlx.nn as nn
 import numpy as np
 
 from palimpsest.mlx_x0.admission_gate import build_l1_exit_features
+from horizonkv._gen_gc import (
+    SessionGenerationPin,
+    extract_generation_name,
+    reclaim_superseded_generations,
+)
 from palimpsest.mlx_x0.engine import (
     X0Config,
     X0LayerParams,
@@ -109,8 +114,7 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
                         blk_out = blk_plain
                         box_out = box_plain
                     blk_out = clone._pad_blk_records(blk_out, cnt)
-                    _pwrite_all(clone._blk_fd, blk_out, b0 * clone._disk_blk_bytes)
-                    _pwrite_all(clone._box_fd, box_out, b0 * clone._disk_box_bytes)
+                    clone._pwrite_base_blocks(b0, blk_out, box_out)
             if arch._tail_n > 0:
                 tn = arch._tail_n
                 clone._tail_k[:tn] = arch._tail_k[:tn]
@@ -235,6 +239,9 @@ class HorizonGQACache:
             params.delta_scale = 0.0
 
         self.cfg = cfg
+        self._gen_pin: Optional[SessionGenerationPin] = None
+        self._io_error: Optional[str] = None
+        self._session_health: list[Optional[str]] = [None]
         self.layer_state = X0LayerState(
             params=params,
             n_q=self.n_q,
@@ -379,6 +386,13 @@ class HorizonGQACache:
                 if parent.name.startswith("hkv_"):
                     dirs_to_prune.add(parent)
         self.layer_state.close_l4()
+        gpin = getattr(self, "_gen_pin", None)
+        if gpin is not None:
+            self._gen_pin = None
+            try:
+                gpin.release()
+            except Exception:
+                pass
         for d in dirs_to_prune:
             try:
                 d.rmdir()  # only succeeds if directory is completely empty
@@ -401,6 +415,9 @@ class HorizonGQACache:
         clone.layer_idx = self.layer_idx
         clone.sector_align = bool(getattr(self, "sector_align", False))
         clone.cfg = self.cfg
+        clone._gen_pin = None
+        clone._io_error = self._io_error
+        clone._session_health = [self._session_health[0]] if self._session_health else [None]
 
         st = self.layer_state
         nst = copy.copy(st)
@@ -596,6 +613,13 @@ class HorizonGQAAttention(nn.Module):
         if not isinstance(cache, HorizonGQACache):
             return self._orig(x, mask=mask, cache=cache)
 
+        if cache._io_error or (cache._session_health and cache._session_health[0]):
+            reason = cache._io_error or cache._session_health[0]
+            raise RuntimeError(
+                f"HorizonGQACache is unusable after an earlier I/O error ({reason}); "
+                "discard or reload the session."
+            )
+
         attn = self._orig
         B, L, _ = x.shape
         if B != 1:
@@ -664,40 +688,47 @@ class HorizonGQAAttention(nn.Module):
             a is not None and a.n_tok > 0 for a in cache.layer_state.l4_archives
         )
         tile_sz = 128
-        if has_cold_l4 and L > 512:
-            o_parts: list[mx.array] = []
-            for s0 in range(0, L, tile_sz):
-                s1 = min(s0 + tile_sz, L)
-                cm_tile: Optional[mx.array] = None
-                if custom_mask_4d is not None:
-                    if int(custom_mask_4d.shape[2]) == L:
-                        cm_tile = custom_mask_4d[:, :, s0:s1, : offset + s1]
-                    else:
-                        cm_tile = custom_mask_4d[:, :, :, : offset + s1]
-                o_parts.append(
-                    cache.layer_state.forward_chunk(
-                        q_raw[0, :, s0:s1, :],
-                        k_raw[0, :, s0:s1, :],
-                        q_rot[0, :, s0:s1, :],
-                        k_rot[0, :, s0:s1, :],
-                        v_t[0, :, s0:s1, :],
-                        query_l4=True,
-                        custom_mask=cm_tile,
-                        custom_mask_is_additive=custom_mask_is_add,
+        try:
+            if has_cold_l4 and L > 512:
+                o_parts: list[mx.array] = []
+                for s0 in range(0, L, tile_sz):
+                    s1 = min(s0 + tile_sz, L)
+                    cm_tile: Optional[mx.array] = None
+                    if custom_mask_4d is not None:
+                        if int(custom_mask_4d.shape[2]) == L:
+                            cm_tile = custom_mask_4d[:, :, s0:s1, : offset + s1]
+                        else:
+                            cm_tile = custom_mask_4d[:, :, :, : offset + s1]
+                    o_parts.append(
+                        cache.layer_state.forward_chunk(
+                            q_raw[0, :, s0:s1, :],
+                            k_raw[0, :, s0:s1, :],
+                            q_rot[0, :, s0:s1, :],
+                            k_rot[0, :, s0:s1, :],
+                            v_t[0, :, s0:s1, :],
+                            query_l4=True,
+                            custom_mask=cm_tile,
+                            custom_mask_is_additive=custom_mask_is_add,
+                        )
                     )
-                )
-            o = mx.concatenate(o_parts, axis=1)  # (H, L, D)
-        else:
-            o = cache.layer_state.forward_chunk(
-                q_raw[0],
-                k_raw[0],
-                q_rot[0],
-                k_rot[0],
-                v_t[0],
-                query_l4=(L == 1 or has_cold_l4),
-                custom_mask=custom_mask_4d,
-                custom_mask_is_additive=custom_mask_is_add,
-            )  # (H, L, D)
+                o = mx.concatenate(o_parts, axis=1)  # (H, L, D)
+            else:
+                o = cache.layer_state.forward_chunk(
+                    q_raw[0],
+                    k_raw[0],
+                    q_rot[0],
+                    k_rot[0],
+                    v_t[0],
+                    query_l4=(L == 1 or has_cold_l4),
+                    custom_mask=custom_mask_4d,
+                    custom_mask_is_additive=custom_mask_is_add,
+                )  # (H, L, D)
+        except OSError as exc:
+            msg = f"Layer {cache.layer_idx} I/O failure: {exc}"
+            cache._io_error = msg
+            if cache._session_health:
+                cache._session_health[0] = msg
+            raise
 
         out = o.transpose(1, 0, 2).reshape(1, L, n_q * d_h).astype(x.dtype)
         if gate is not None:
@@ -1662,6 +1693,14 @@ def save_gqa_session(
     gqa_layers = [c for c in caches if isinstance(c, HorizonGQACache)]
     if not gqa_layers:
         raise ValueError("No HorizonGQACache layers found in caches.")
+    for c_chk in gqa_layers:
+        if getattr(c_chk, "_io_error", None) or (
+            getattr(c_chk, "_session_health", None) and c_chk._session_health[0]
+        ):
+            raise RuntimeError(
+                "Refusing to save GQA session poisoned by an earlier I/O error: "
+                f"{getattr(c_chk, '_io_error', None) or c_chk._session_health[0]}"
+            )
     offsets = {int(c.offset) for c in gqa_layers}
     if len(offsets) > 1:
         raise ValueError(f"Refusing to save GQA session with skewed layer offsets: {sorted(offsets)}")
@@ -1695,12 +1734,33 @@ def save_gqa_session(
 
     meta_path = sdir / "meta.json"
     replacing = meta_path.exists()
+    prev_root_files: list[str] = []
+    if replacing:
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict):
+                hf = prev_meta.get("hot_state_file")
+                if isinstance(hf, str) and hf and not hf.startswith("gen_"):
+                    prev_root_files.append(hf)
+                for plm in prev_meta.get("layers", []):
+                    if not isinstance(plm, dict):
+                        continue
+                    for gm in plm.get("l4_groups", []):
+                        if not isinstance(gm, dict):
+                            continue
+                        for fk in ("blk_file", "box_file"):
+                            fv_p = gm.get(fk)
+                            if isinstance(fv_p, str) and fv_p and not fv_p.startswith("gen_"):
+                                prev_root_files.append(fv_p)
+        except Exception:
+            prev_root_files = []
     gen_prefix = f"gen_{uuid.uuid4().hex[:8]}" if replacing else None
     committed = False
     try:
         arrays: dict[str, np.ndarray] = {}
         encodings: dict[str, str] = {}
         layer_metas: list[dict[str, Any]] = []
+        keep_rel_paths: list[str] = []
 
         def _put_mx(key: str, arr: mx.array) -> None:
             np_arr, enc = _mx_to_lossless_np(arr)
@@ -1771,6 +1831,9 @@ def save_gqa_session(
                         arr_prefix=f"{l_prefix}_g{g:02d}",
                     )
                     group_metas.append(gmeta)
+                    for fk in ("blk_file", "box_file"):
+                        if isinstance(gmeta.get(fk), str):
+                            keep_rel_paths.append(gmeta[fk])
 
                 l4_cfg = c.cfg.l4_cfg
                 layer_metas.append(
@@ -1886,6 +1949,13 @@ def save_gqa_session(
 
         _atomic_write_bytes(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
         committed = True
+        keep_rel_paths.append(hot_rel)
+        reclaim_superseded_generations(
+            sdir,
+            active_gen=gen_prefix or "",
+            prev_root_files=prev_root_files,
+            keep_rel_paths=keep_rel_paths,
+        )
         return sdir
     except Exception:
         if (not committed) and gen_prefix is not None:
@@ -1913,6 +1983,11 @@ def load_gqa_session(
     if not meta_path.exists():
         raise FileNotFoundError(f"No meta.json found in {sdir}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    fv = meta.get("format_version")
+    if type(fv) is not int or fv != 1:
+        raise ValueError(
+            f"Unsupported GQA session format_version={fv!r} (expected 1) in {sdir}"
+        )
     if meta.get("family") != "gqa":
         raise ValueError(f"Expected family='gqa' in {sdir}, got {meta.get('family')!r}")
 
@@ -1935,6 +2010,9 @@ def load_gqa_session(
         )
 
     caches: list[Any] = []
+    loaded_gen = extract_generation_name([str(meta.get("hot_state_file", ""))])
+    gen_pin: Optional[SessionGenerationPin] = SessionGenerationPin(sdir, loaded_gen)
+    shared_health: list[Optional[str]] = [None]
     try:
         if sc is not None:
             sc.verify_manifest(_canonical_gqa_manifest_bytes(meta), enc_meta.get("manifest_mac_hex", ""))
@@ -1995,6 +2073,8 @@ def load_gqa_session(
                     inv_freq=inv_freq,
                     state_dtype=sdtype,
                 )
+                c._gen_pin = gen_pin.retain()
+                c._session_health = shared_health
                 st = c.layer_state
                 st.sink_k = _get_mx(f"{l_prefix}_sink_k")
                 st.sink_v = _get_mx(f"{l_prefix}_sink_v")
@@ -2158,6 +2238,8 @@ def load_gqa_session(
                     pass
         raise
     finally:
+        if gen_pin is not None:
+            gen_pin.release()
         if sc is not None:
             sc.release()
 

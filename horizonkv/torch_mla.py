@@ -63,6 +63,12 @@ from typing import Any, Callable, Iterator, Optional
 import numpy as np
 import torch
 import torch.nn as nn
+
+from horizonkv._gen_gc import (
+    SessionGenerationPin,
+    extract_generation_name,
+    reclaim_superseded_generations,
+)
 import torch.nn.functional as F
 
 __all__ = [
@@ -1263,6 +1269,8 @@ class TorchHorizonMLACache:
 
         # Double-buffered async background NVMe prefetch state & telemetry
         self._pending_prefetch: Optional[concurrent.futures.Future] = None
+        self._settled_prefetch: Optional[tuple[Any, ...]] = None
+        self._gen_pin: Optional[SessionGenerationPin] = None
         self._refresh_count: int = 0
         self._sync_refresh_count: int = 0
         self._async_prefetch_submits: int = 0
@@ -1714,8 +1722,23 @@ class TorchHorizonMLACache:
             self._fd_fdatasync(self._delta_sbox_fd, drop_cache=self.evict_box_page_cache)
         self._bytes_since_linux_sync = 0
 
+    def _wait_prefetch_preserve(self) -> None:
+        """Wait for any in-flight background NVMe prefetch to finish, clearing `_pending_prefetch`
+        while preserving its settled selection in `_settled_prefetch` so `save_session()` is
+        transparent to the continuing live handle!"""
+        fut = getattr(self, "_pending_prefetch", None)
+        if fut is not None:
+            self._pending_prefetch = None
+            concurrent.futures.wait([fut])
+            try:
+                self._settled_prefetch = fut.result()
+            except Exception as exc:
+                if type(exc).__name__ in ("L4IntegrityError", "L4ShreddedError"):
+                    raise
+
     def _drain_prefetch(self) -> None:
         """Cancel or wait for any in-flight background NVMe prefetch so no pread outlives this call."""
+        self._settled_prefetch = None
         fut = getattr(self, "_pending_prefetch", None)
         self._pending_prefetch = None
         if fut is not None:
@@ -1784,6 +1807,13 @@ class TorchHorizonMLACache:
             self._session_cipher = None
             self._layer_cipher = None
             sc.release()
+        gpin = getattr(self, "_gen_pin", None)
+        if gpin is not None:
+            self._gen_pin = None
+            try:
+                gpin.release()
+            except Exception:
+                pass
 
     def __del__(self) -> None:
         try:
@@ -2700,17 +2730,24 @@ class TorchHorizonMLACache:
         self._tail_n = rem
         self._n_cold = self._n_blocks * B + self._tail_n
 
-        # If running under an adaptive RAM budget with RAM-resident index, demote to disk if index outgrows budget
+        # Enforce strict RAM budget on retained resident index + staging tail between queries too!
         if (
-            self.tier_policy in ("ram_first", "auto")
-            and self._ram_budget_bytes > 0
-            and self.box_index_mode == "ram"
-            and self._box_index_mode_config != "ram"
+            self._ram_budget_bytes > 0
+            and (self._box_index_mode_config == "auto" or self.tier_policy in ("auto", "ram_first"))
         ):
-            idx_cnt = self._n_sboxes if (self._has_sbox_active() and self._n_sboxes > 0) else self._n_blocks
-            if idx_cnt * self._box_bytes > self._ram_budget_bytes:
-                self.box_index_mode = "disk"
+            tail_bytes = int(self._tail_n) * self._tok_bytes
+            res_bytes = (
+                int(self._res_ram_buf.nbytes)
+                if (self.box_index_mode == "ram" and self._res_ram_buf is not None)
+                else 0
+            )
+            if res_bytes > 0 and (res_bytes + tail_bytes) > self._ram_budget_bytes:
                 self._invalidate_resident_index()
+            if self.box_index_mode == "ram" and self._box_index_mode_config != "ram":
+                idx_cnt = self._n_sboxes if (self._has_sbox_active() and self._n_sboxes > 0) else self._n_blocks
+                if (idx_cnt * self._box_bytes + tail_bytes) > self._ram_budget_bytes:
+                    self.box_index_mode = "disk"
+                    self._invalidate_resident_index()
 
     def _evict_to_cold(
         self,
@@ -5096,16 +5133,22 @@ class TorchHorizonMLACache:
                     L_q == 1
                     and key_padding_mask is None
                     and not is_first_warm
-                    and self._pending_prefetch is not None
+                    and (self._pending_prefetch is not None or self._settled_prefetch is not None)
                 ):
-                    fut = self._pending_prefetch
-                    t_wait0 = time.perf_counter()
-                    try:
-                        c_i8_cpu, pe_i8_cpu, cs_cpu, ps_cpu, pos_cpu, _n_cold_snap, pref_stats = fut.result()
-                    finally:
-                        if self._pending_prefetch is fut:
-                            self._pending_prefetch = None
-                    wait_ms = (time.perf_counter() - t_wait0) * 1000.0
+                    if self._settled_prefetch is not None:
+                        c_i8_cpu, pe_i8_cpu, cs_cpu, ps_cpu, pos_cpu, _n_cold_snap, pref_stats = self._settled_prefetch
+                        self._settled_prefetch = None
+                        wait_ms = 0.0
+                    else:
+                        fut = self._pending_prefetch
+                        assert fut is not None
+                        t_wait0 = time.perf_counter()
+                        try:
+                            c_i8_cpu, pe_i8_cpu, cs_cpu, ps_cpu, pos_cpu, _n_cold_snap, pref_stats = fut.result()
+                        finally:
+                            if self._pending_prefetch is fut:
+                                self._pending_prefetch = None
+                        wait_ms = (time.perf_counter() - t_wait0) * 1000.0
                     self._async_prefetch_wait_ms += wait_ms
                     self._async_prefetch_last_wait_ms = wait_ms
                     self._async_prefetch_hits += 1
@@ -5323,7 +5366,7 @@ class TorchHorizonMLACache:
         rel_prefix: Optional[str] = None,
     ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
         """Persist this layer's `.blk`/`.box`/`.sbox` inside `session_dir` (or `session_dir/rel_prefix`)."""
-        self._drain_prefetch()
+        self._wait_prefetch_preserve()
         if self.encrypt_l4 and dst_layer_cipher is None:
             raise ValueError("Refusing to export an encrypted L4 layer to plaintext.")
         session_dir = Path(session_dir)
@@ -6098,6 +6141,7 @@ class TorchHorizonMLACache:
         sdir.mkdir(parents=True, exist_ok=True)
         meta_path = sdir / "session_meta.json"
         replacing = meta_path.exists()
+        prev_root_files: list[str] = []
         if replacing:
             try:
                 existing = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -6108,6 +6152,16 @@ class TorchHorizonMLACache:
                     f"Refusing to overwrite multi_layer session in {sdir} with a single-layer save; "
                     "save to a dedicated directory or call TorchHorizonMLASession.save_session()."
                 )
+            if isinstance(existing, dict):
+                hf = existing.get("hot_state_file")
+                if isinstance(hf, str) and hf and not hf.startswith("gen_"):
+                    prev_root_files.append(hf)
+                pl = existing.get("layer")
+                if isinstance(pl, dict):
+                    for fk in ("blk_file", "box_file", "sbox_file"):
+                        fv_p = pl.get(fk)
+                        if isinstance(fv_p, str) and fv_p and not fv_p.startswith("gen_"):
+                            prev_root_files.append(fv_p)
 
         save_cipher: Optional[Any] = None
         owns_save_cipher = False
@@ -6184,6 +6238,19 @@ class TorchHorizonMLACache:
                 )
             _atomic_write_text(meta_path, json.dumps(envelope, indent=2))
             committed = True
+            if can_inplace_cold and self._base_readonly and getattr(self, "_gen_pin", None) is None:
+                self._gen_pin = SessionGenerationPin(sdir, "")
+            keep_rels = [hot_file] + [
+                str(layer_meta[fk])
+                for fk in ("blk_file", "box_file", "sbox_file")
+                if isinstance(layer_meta.get(fk), str)
+            ]
+            reclaim_superseded_generations(
+                sdir,
+                active_gen=gen_prefix or "",
+                prev_root_files=prev_root_files,
+                keep_rel_paths=keep_rels,
+            )
             return sdir
         except Exception:
             if (not committed) and gen_prefix is not None:
@@ -6230,16 +6297,28 @@ class TorchHorizonMLACache:
                 f"Expected single_layer session in {sdir}, found {envelope.get('session_type')!r}. "
                 "Use TorchHorizonMLASession.load_session(...) for multi-layer sessions."
             )
+        loaded_gen = extract_generation_name(
+            [
+                str(envelope.get("hot_state_file", "")),
+                str((envelope.get("layer") or {}).get("blk_file", "")),
+            ]
+        )
+        gen_pin = SessionGenerationPin(sdir, loaded_gen)
         enc_meta = envelope.get("encryption")
         sc: Optional[Any] = None
         if enc_meta is not None:
             from horizonkv.crypto import L4IntegrityError, L4SessionCipher
 
             if encryption_key is None:
+                gen_pin.release()
                 raise L4IntegrityError(
                     f"Session in {sdir} is AES-256-GCM encrypted; pass `encryption_key=...` to load_session()."
                 )
-            sc = L4SessionCipher.from_metadata(enc_meta, encryption_key)
+            try:
+                sc = L4SessionCipher.from_metadata(enc_meta, encryption_key)
+            except Exception:
+                gen_pin.release()
+                raise
             try:
                 sc.verify_manifest(_canonical_manifest_bytes(envelope), enc_meta.get("manifest_mac_hex", ""))
                 hot_tensors = _load_hot_state(
@@ -6250,7 +6329,7 @@ class TorchHorizonMLACache:
                     expected_sha256=envelope.get("hot_state_sha256"),
                 )
                 lidx = int(envelope["layer"].get("layer_idx", 0))
-                return cls._from_exported_layer(
+                lyr = cls._from_exported_layer(
                     sdir,
                     envelope["layer"],
                     hot_tensors,
@@ -6271,36 +6350,45 @@ class TorchHorizonMLACache:
                     _session_cipher=sc,
                     _layer_cipher=sc.for_layer(lidx),
                 )
+                lyr._gen_pin = gen_pin.retain()
+                return lyr
             finally:
+                gen_pin.release()
                 sc.release()
 
         if encryption_key is not None or require_encryption:
             from horizonkv.crypto import L4IntegrityError
 
+            gen_pin.release()
             raise L4IntegrityError(
                 f"Session in {sdir} is unencrypted, refusing downgrade "
                 "(encryption_key supplied or require_encryption=True)."
             )
-        hot_tensors = _load_hot_state(sdir, envelope["hot_state_file"], None)
-        return cls._from_exported_layer(
-            sdir,
-            envelope["layer"],
-            hot_tensors,
-            device=device,
-            dtype=dtype,
-            refresh_interval=refresh_interval,
-            refresh_phase=refresh_phase,
-            async_prefetch=async_prefetch,
-            box_scan_device=box_scan_device,
-            score_device=score_device,
-            evict_box_page_cache=evict_box_page_cache,
-            box_index_mode=box_index_mode,
-            sbox_top_superboxes=sbox_top_superboxes,
-            tier_policy=tier_policy,
-            host_ram_budget_mib=host_ram_budget_mib,
-            use_o_direct=use_o_direct,
-            unlink_on_close=unlink_on_close,
-        )
+        try:
+            hot_tensors = _load_hot_state(sdir, envelope["hot_state_file"], None)
+            lyr = cls._from_exported_layer(
+                sdir,
+                envelope["layer"],
+                hot_tensors,
+                device=device,
+                dtype=dtype,
+                refresh_interval=refresh_interval,
+                refresh_phase=refresh_phase,
+                async_prefetch=async_prefetch,
+                box_scan_device=box_scan_device,
+                score_device=score_device,
+                evict_box_page_cache=evict_box_page_cache,
+                box_index_mode=box_index_mode,
+                sbox_top_superboxes=sbox_top_superboxes,
+                tier_policy=tier_policy,
+                host_ram_budget_mib=host_ram_budget_mib,
+                use_o_direct=use_o_direct,
+                unlink_on_close=unlink_on_close,
+            )
+            lyr._gen_pin = gen_pin.retain()
+            return lyr
+        finally:
+            gen_pin.release()
 
 
 # ---------------------------------------------------------------------------
@@ -6617,6 +6705,23 @@ class TorchHorizonMLASession:
                 )
         meta_path = sdir / "session_meta.json"
         replacing = meta_path.exists()
+        prev_root_files: list[str] = []
+        if replacing:
+            try:
+                prev_env = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(prev_env, dict):
+                    hf = prev_env.get("hot_state_file")
+                    if isinstance(hf, str) and hf and not hf.startswith("gen_"):
+                        prev_root_files.append(hf)
+                    for pl in prev_env.get("layers", []):
+                        if not isinstance(pl, dict):
+                            continue
+                        for fk in ("blk_file", "box_file", "sbox_file"):
+                            fv_p = pl.get(fk)
+                            if isinstance(fv_p, str) and fv_p and not fv_p.startswith("gen_"):
+                                prev_root_files.append(fv_p)
+            except Exception:
+                prev_root_files = []
         gen_prefix: Optional[str] = f"gen_{uuid.uuid4().hex[:8]}" if replacing else None
 
         save_cipher: Optional[Any] = None
@@ -6695,6 +6800,26 @@ class TorchHorizonMLASession:
                 )
             _atomic_write_text(meta_path, json.dumps(envelope, indent=2))
             committed = True
+            if all_inplace_cold and self.layers:
+                inplace_pin: Optional[SessionGenerationPin] = None
+                for lyr in self.layers:
+                    if lyr._base_readonly and getattr(lyr, "_gen_pin", None) is None:
+                        if inplace_pin is None:
+                            inplace_pin = SessionGenerationPin(sdir, "")
+                        lyr._gen_pin = inplace_pin.retain()
+                if inplace_pin is not None:
+                    inplace_pin.release()
+            keep_rels = [hot_file]
+            for lm_k in layer_metas:
+                for fk in ("blk_file", "box_file", "sbox_file"):
+                    if isinstance(lm_k.get(fk), str):
+                        keep_rels.append(str(lm_k[fk]))
+            reclaim_superseded_generations(
+                sdir,
+                active_gen=gen_prefix or "",
+                prev_root_files=prev_root_files,
+                keep_rel_paths=keep_rels,
+            )
             return sdir
         except Exception:
             if (not committed) and gen_prefix is not None:
@@ -6758,6 +6883,11 @@ class TorchHorizonMLASession:
                 "(encryption_key supplied or require_encryption=True)."
             )
 
+        loaded_gen = extract_generation_name(
+            [str(envelope.get("hot_state_file", ""))]
+            + [str(lm.get("blk_file", "")) for lm in envelope.get("layers", []) if isinstance(lm, dict)]
+        )
+        gen_pin: Optional[SessionGenerationPin] = SessionGenerationPin(sdir, loaded_gen)
         try:
             if sc is not None:
                 sc.verify_manifest(_canonical_manifest_bytes(envelope), enc_meta.get("manifest_mac_hex", ""))
@@ -6811,29 +6941,29 @@ class TorchHorizonMLASession:
                         eff_phase = int(lmeta["refresh_phase"])
                     else:
                         eff_phase = _staggered_refresh_phase(li, n_layers, eff_ri, base_phase=0)
-                    layers.append(
-                        TorchHorizonMLACache._from_exported_layer(
-                            sdir,
-                            lmeta,
-                            lhot,
-                            device=device,
-                            dtype=dtype,
-                            refresh_interval=eff_ri,
-                            refresh_phase=eff_phase,
-                            async_prefetch=async_prefetch,
-                            box_scan_device=box_scan_device,
-                            score_device=score_device,
-                            evict_box_page_cache=evict_box_page_cache,
-                            box_index_mode=box_index_mode,
-                            sbox_top_superboxes=sbox_top_superboxes,
-                            tier_policy=norm_policy,
-                            host_ram_budget_mib=per_layer_budget_mib,
-                            use_o_direct=norm_o_direct,
-                            unlink_on_close=unlink_on_close,
-                            _session_cipher=sc,
-                            _layer_cipher=sc.for_layer(li) if sc is not None else None,
-                        )
+                    lyr = TorchHorizonMLACache._from_exported_layer(
+                        sdir,
+                        lmeta,
+                        lhot,
+                        device=device,
+                        dtype=dtype,
+                        refresh_interval=eff_ri,
+                        refresh_phase=eff_phase,
+                        async_prefetch=async_prefetch,
+                        box_scan_device=box_scan_device,
+                        score_device=score_device,
+                        evict_box_page_cache=evict_box_page_cache,
+                        box_index_mode=box_index_mode,
+                        sbox_top_superboxes=sbox_top_superboxes,
+                        tier_policy=norm_policy,
+                        host_ram_budget_mib=per_layer_budget_mib,
+                        use_o_direct=norm_o_direct,
+                        unlink_on_close=unlink_on_close,
+                        _session_cipher=sc,
+                        _layer_cipher=sc.for_layer(li) if sc is not None else None,
                     )
+                    lyr._gen_pin = gen_pin.retain()
+                    layers.append(lyr)
             except Exception:
                 for lyr in layers:
                     try:
@@ -6842,6 +6972,8 @@ class TorchHorizonMLASession:
                         pass
                 raise
         finally:
+            if gen_pin is not None:
+                gen_pin.release()
             if sc is not None:
                 sc.release()
         # If a mid-decode session (e.g. v0.2.1) was saved with lock-step dec_age == 0 across all layers,

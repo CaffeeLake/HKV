@@ -46,6 +46,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from horizonkv._gen_gc import (
+    SessionGenerationPin,
+    extract_generation_name,
+    reclaim_superseded_generations,
+)
+
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 _IS_DARWIN = sys.platform == "darwin"
 _HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
@@ -402,6 +408,8 @@ class HorizonQwen4LayerCache:
         self._dec_age: int = 0
         self._refresh_count: int = 0                  # telemetry counter for live L4 refreshes!
         self._pending_prefetch: Optional[concurrent.futures.Future] = None
+        self._settled_prefetch: Optional[tuple[Any, ...]] = None
+        self._gen_pin: Optional[SessionGenerationPin] = None
         self._async_prefetch_hits: int = 0
         self._async_prefetch_wait_ms: float = 0.0
 
@@ -602,8 +610,22 @@ class HorizonQwen4LayerCache:
         self._io_read_ops = 0
         self._io_write_ops = 0
 
+    def _wait_prefetch_preserve(self) -> None:
+        """Wait for any pending background NVMe prefetch, clearing `_pending_prefetch` while
+        preserving its settled result in `_settled_prefetch` for transparent saves."""
+        fut = getattr(self, "_pending_prefetch", None)
+        if fut is not None:
+            self._pending_prefetch = None
+            concurrent.futures.wait([fut])
+            try:
+                self._settled_prefetch = fut.result()
+            except Exception as exc:
+                if type(exc).__name__ in ("L4IntegrityError", "L4ShreddedError"):
+                    raise
+
     def _drain_prefetch(self) -> None:
         """Cancel or wait on any pending background NVMe prefetch before FD close or state mutation."""
+        self._settled_prefetch = None
         fut = getattr(self, "_pending_prefetch", None)
         if fut is None:
             return
@@ -776,6 +798,13 @@ class HorizonQwen4LayerCache:
             self._session_cipher = None
             self._layer_cipher = None
             sc.release()
+        gpin = getattr(self, "_gen_pin", None)
+        if gpin is not None:
+            self._gen_pin = None
+            try:
+                gpin.release()
+            except Exception:
+                pass
         self._xq_codes = None
         self._xq_scale = None
         self._xq_rho = None
@@ -920,6 +949,8 @@ class HorizonQwen4LayerCache:
         ns._dec_max_pos = -1
         ns._dec_age = 0
         ns._pending_prefetch = None
+        ns._settled_prefetch = None
+        ns._gen_pin = self._gen_pin.retain() if getattr(self, "_gen_pin", None) is not None else None
         ns._async_prefetch_hits = 0
         ns._async_prefetch_wait_ms = 0.0
         ns._linux_dirty_bytes = 0
@@ -2965,14 +2996,22 @@ class HorizonQwen4Attention(nn.Module):
                 or (kv_len - 1 - cache._dec_max_pos) > cache.hot_window
             ):
                 cache._refresh_count += 1
-                if (not was_unprimed) and cache._pending_prefetch is not None:
-                    fut = cache._pending_prefetch
-                    t_w0 = time.perf_counter()
-                    try:
-                        recs, pf_u_blks, pf_n_blocks, _pf_offset, _pf_ms, pf_io = fut.result()
-                    finally:
-                        if cache._pending_prefetch is fut:
-                            cache._pending_prefetch = None
+                if (not was_unprimed) and (
+                    cache._pending_prefetch is not None or getattr(cache, "_settled_prefetch", None) is not None
+                ):
+                    if getattr(cache, "_settled_prefetch", None) is not None:
+                        recs, pf_u_blks, pf_n_blocks, _pf_offset, _pf_ms, pf_io = cache._settled_prefetch
+                        cache._settled_prefetch = None
+                        t_w0 = time.perf_counter()
+                    else:
+                        fut = cache._pending_prefetch
+                        assert fut is not None
+                        t_w0 = time.perf_counter()
+                        try:
+                            recs, pf_u_blks, pf_n_blocks, _pf_offset, _pf_ms, pf_io = fut.result()
+                        finally:
+                            if cache._pending_prefetch is fut:
+                                cache._pending_prefetch = None
                     cache._absorb_prefetch_io(pf_io)
                     cache._async_prefetch_wait_ms += (time.perf_counter() - t_w0) * 1000.0
                     k_pg, v_pg = cache.dequant_kv_recs(recs)
@@ -3597,13 +3636,30 @@ def save_qwen4_session(
         save_cipher = first_sc.spawn_resalted()
         owns_save_cipher = True
 
-    is_replacement = (sdir / "meta.json").exists()
+    meta_path = sdir / "meta.json"
+    is_replacement = meta_path.exists()
+    prev_root_files: list[str] = []
+    if is_replacement:
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict):
+                sf = prev_meta.get("state_file")
+                if isinstance(sf, str) and sf and not sf.startswith("gen_"):
+                    prev_root_files.append(sf)
+                for plm in prev_meta.get("layers", []):
+                    if isinstance(plm, dict):
+                        rp = plm.get("rel_disk_prefix")
+                        if isinstance(rp, str) and rp and not rp.startswith("gen_"):
+                            prev_root_files.extend([f"{rp}.kv", f"{rp}.idx", f"{rp}.sbox"])
+        except Exception:
+            prev_root_files = []
     gen_rel = f"gen_{uuid.uuid4().hex[:8]}" if is_replacement else ""
     target_dir = (sdir / gen_rel) if gen_rel else sdir
     if gen_rel:
         target_dir.mkdir(parents=True, exist_ok=True)
 
     inplace_caches: list[HorizonQwen4LayerCache] = []
+    keep_rel_paths: list[str] = []
     committed = False
     try:
         arrays: dict[str, np.ndarray] = {}
@@ -3612,10 +3668,11 @@ def save_qwen4_session(
 
         for li, c in enumerate(caches):
             if isinstance(c, HorizonQwen4LayerCache):
-                c._drain_prefetch()
+                c._wait_prefetch_preserve()
                 if not c.is_disk:
                     raise ValueError("save_qwen4_session requires disk-backed HorizonQwen4LayerCache (disk_dir != None)")
                 rel_prefix = f"{gen_rel}/L{li:02d}" if gen_rel else f"L{li:02d}"
+                keep_rel_paths.extend([f"{rel_prefix}.kv", f"{rel_prefix}.idx", f"{rel_prefix}.sbox"])
                 dst_base = sdir / rel_prefix
                 kv_dst = Path(f"{dst_base}.kv")
                 idx_dst = Path(f"{dst_base}.idx")
@@ -3838,8 +3895,20 @@ def save_qwen4_session(
             raise
         committed = True
         _fsync_dir(sdir)
-        for c in inplace_caches:
-            c._freeze_inplace_readonly()
+        if inplace_caches:
+            inplace_pin = SessionGenerationPin(sdir, gen_rel)
+            for c in inplace_caches:
+                c._freeze_inplace_readonly()
+                if getattr(c, "_gen_pin", None) is None:
+                    c._gen_pin = inplace_pin.retain()
+            inplace_pin.release()
+        keep_rel_paths.append(state_file)
+        reclaim_superseded_generations(
+            sdir,
+            active_gen=gen_rel,
+            prev_root_files=prev_root_files,
+            keep_rel_paths=keep_rel_paths,
+        )
         return sdir
     except Exception:
         if gen_rel and not committed:
@@ -3870,7 +3939,7 @@ def load_qwen4_session(
     session_dir: Path,
     refresh_interval: Optional[int] = None,
     expected_model_id: Optional[str] = None,
-    async_prefetch: bool = True,
+    async_prefetch: Optional[bool] = None,
     *,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
@@ -3880,6 +3949,21 @@ def load_qwen4_session(
 
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text())
+    v = meta.get("version")
+    if type(v) is not int or v not in (1, 2):
+        raise ValueError(
+            f"Unsupported Qwen4 session format version={v!r} (expected 2) in {sdir}"
+        )
+    if "format_version" in meta:
+        fv = meta["format_version"]
+        if type(fv) is not int or fv not in (1, 2):
+            raise ValueError(
+                f"Unsupported Qwen4 session format_version={fv!r} (expected 2) in {sdir}"
+            )
+    if meta.get("format") not in (None, "horizonkv_qwen4_session"):
+        raise ValueError(
+            f"Unsupported Qwen4 session format={meta.get('format')!r} in {sdir}"
+        )
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None
     if enc_meta is not None:
@@ -3899,6 +3983,15 @@ def load_qwen4_session(
         )
 
     caches: list[Any] = []
+    loaded_gen = extract_generation_name(
+        [str(meta.get("state_file", ""))]
+        + [
+            str(lm.get("rel_disk_prefix", ""))
+            for lm in meta.get("layers", [])
+            if isinstance(lm, dict)
+        ]
+    )
+    gen_pin: Optional[SessionGenerationPin] = SessionGenerationPin(sdir, loaded_gen)
     n_full = sum(1 for lm in meta["layers"] if lm["type"] == "hkv_full_attn")
     full_j = 0
     try:
@@ -3948,6 +4041,11 @@ def load_qwen4_session(
                     full_j += 1
                     dt_s = lm.get("dtype", "bfloat16")
                     dt_mx = mx.bfloat16 if "bfloat16" in dt_s else (mx.float16 if "float16" in dt_s else mx.float32)
+                    eff_async = (
+                        bool(lm.get("async_prefetch", True))
+                        if async_prefetch is None
+                        else bool(async_prefetch)
+                    )
                     c = HorizonQwen4LayerCache(
                         n_kv_heads=int(lm["n_kv_heads"]),
                         head_dim=int(lm["head_dim"]),
@@ -3960,10 +4058,11 @@ def load_qwen4_session(
                         unlink_on_close=False,
                         refresh_phase=phase_j,
                         flush_phase=flush_j,
-                        async_prefetch=async_prefetch,
+                        async_prefetch=eff_async,
                         _session_cipher=sc,
                         _layer_cipher=sc.for_layer(li) if sc is not None else None,
                     )
+                    c._gen_pin = gen_pin.retain()
                     if c._layer_cipher is not None and lm.get("crypto_state"):
                         c._layer_cipher.restore_state(lm.get("crypto_state"))
                     caches.append(c)
@@ -4084,6 +4183,8 @@ def load_qwen4_session(
         close_qwen4_cache(caches)
         raise
     finally:
+        if gen_pin is not None:
+            gen_pin.release()
         if sc is not None:
             sc.release()
     # Re-stagger mid-decode sessions (e.g. v0.2.1) saved with lock-step dec_age == 0 across all full-attn layers

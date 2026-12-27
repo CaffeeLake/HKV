@@ -45,6 +45,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from horizonkv._gen_gc import (
+    SessionGenerationPin,
+    extract_generation_name,
+    reclaim_superseded_generations,
+)
+
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 _IS_DARWIN = sys.platform == "darwin"
 _HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
@@ -723,6 +729,13 @@ class HorizonMLACache:
             self._session_cipher = None
             self._layer_cipher = None
             sc.release()
+        gpin = getattr(self, "_gen_pin", None)
+        if gpin is not None:
+            self._gen_pin = None
+            try:
+                gpin.release()
+            except Exception:
+                pass
 
     def __del__(self) -> None:
         self.close()
@@ -2681,7 +2694,23 @@ def save_mla_session(
 
     # Whenever replacing an existing saved session, isolate the entire new generation in a fresh
     # subdirectory so any failure leaves the prior generation 100% untouched!
-    gen_prefix: Optional[str] = f"gen_{uuid.uuid4().hex[:8]}" if meta_path.exists() else None
+    replacing = meta_path.exists()
+    prev_root_files: list[str] = []
+    if replacing:
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict):
+                sf = prev_meta.get("state_file")
+                if isinstance(sf, str) and sf and not sf.startswith("gen_"):
+                    prev_root_files.append(sf)
+                for plm in prev_meta.get("layers", []):
+                    if isinstance(plm, dict):
+                        rp = plm.get("disk_relpath")
+                        if isinstance(rp, str) and rp and not rp.startswith("gen_"):
+                            prev_root_files.extend([f"{rp}.mla.blk", f"{rp}.mla.box"])
+        except Exception:
+            prev_root_files = []
+    gen_prefix: Optional[str] = f"gen_{uuid.uuid4().hex[:8]}" if replacing else None
     gen_root = (sdir / gen_prefix) if gen_prefix is not None else sdir
     nvme_dir = gen_root / "nvme"
     nvme_dir.mkdir(parents=True, exist_ok=True)
@@ -2887,18 +2916,34 @@ def save_mla_session(
             raise
 
         # Freeze any live writer that saved in-place so future truncate()/append() cannot mutate saved files!
-        for c in freeze_after_commit:
-            if not c._base_readonly:
-                if c._blk_fd >= 0:
-                    os.close(c._blk_fd)
-                    c._blk_fd = os.open(str(c._blk_file), os.O_RDONLY)
-                    _enable_nocache(c._blk_fd)
-                if c._box_fd >= 0:
-                    os.close(c._box_fd)
-                    c._box_fd = os.open(str(c._box_file), os.O_RDONLY)
-                    _enable_nocache(c._box_fd)
-                c._base_readonly = True
-                c._base_n_blocks = c._n_blocks
+        if freeze_after_commit:
+            inplace_pin = SessionGenerationPin(sdir, gen_prefix or "")
+            for c in freeze_after_commit:
+                if not c._base_readonly:
+                    if c._blk_fd >= 0:
+                        os.close(c._blk_fd)
+                        c._blk_fd = os.open(str(c._blk_file), os.O_RDONLY)
+                        _enable_nocache(c._blk_fd)
+                    if c._box_fd >= 0:
+                        os.close(c._box_fd)
+                        c._box_fd = os.open(str(c._box_file), os.O_RDONLY)
+                        _enable_nocache(c._box_fd)
+                    c._base_readonly = True
+                    c._base_n_blocks = c._n_blocks
+                if getattr(c, "_gen_pin", None) is None:
+                    c._gen_pin = inplace_pin.retain()
+            inplace_pin.release()
+        keep_rel_paths = [state_file]
+        for lm_k in layers_meta:
+            rp = lm_k.get("disk_relpath")
+            if isinstance(rp, str) and rp:
+                keep_rel_paths.extend([f"{rp}.mla.blk", f"{rp}.mla.box"])
+        reclaim_superseded_generations(
+            sdir,
+            active_gen=gen_prefix or "",
+            prev_root_files=prev_root_files,
+            keep_rel_paths=keep_rel_paths,
+        )
         return sdir
     except Exception:
         if (not committed) and gen_prefix is not None:
@@ -2920,6 +2965,21 @@ def load_mla_session(
     """Re-open a persisted self-contained MLA NVMe L4 session immutably (O_RDONLY base + ephemeral delta)."""
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
+    v = meta.get("version")
+    if type(v) is not int or v not in (1, 2):
+        raise ValueError(
+            f"Unsupported MLA session format version={v!r} (expected 2) in {sdir}"
+        )
+    if "format_version" in meta:
+        fv = meta["format_version"]
+        if type(fv) is not int or fv not in (1, 2):
+            raise ValueError(
+                f"Unsupported MLA session format_version={fv!r} (expected 2) in {sdir}"
+            )
+    if meta.get("family") not in (None, "mla"):
+        raise ValueError(
+            f"Expected family='mla' in {sdir}, got {meta.get('family')!r}"
+        )
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None
     if enc_meta is not None:
@@ -2940,6 +3000,15 @@ def load_mla_session(
 
     npz = None
     caches: list[HorizonMLACache] = []
+    loaded_gen = extract_generation_name(
+        [str(meta.get("state_file", ""))]
+        + [
+            str(lm.get("disk_relpath", ""))
+            for lm in meta.get("layers", [])
+            if isinstance(lm, dict)
+        ]
+    )
+    gen_pin: Optional[SessionGenerationPin] = SessionGenerationPin(sdir, loaded_gen)
     try:
         if sc is not None:
             sc.verify_manifest(_canonical_mla_manifest_bytes(meta), enc_meta.get("manifest_mac_hex", ""))
@@ -3056,6 +3125,7 @@ def load_mla_session(
             c._owns_fds = True
             c._base_readonly = True
             c._base_n_blocks = n_blks
+            c._gen_pin = gen_pin.retain()
             B, dc, dpe = c.box_block_size, c.d_c, c.d_pe
             c._tail_c = np.empty((B, dc), dtype=np.int8)
             c._tail_pe = np.empty((B, dpe), dtype=np.int8)
@@ -3103,6 +3173,8 @@ def load_mla_session(
     finally:
         if npz is not None:
             npz.close()
+        if gen_pin is not None:
+            gen_pin.release()
         if sc is not None:
             sc.release()
     return caches

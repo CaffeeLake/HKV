@@ -463,6 +463,37 @@ class TestVerifyReceipts(unittest.TestCase):
             lambda d: d["arms"]["hkv_ri16_sync"]["tasks"]["task2_multihop_correction"]["turn_total_io"].__setitem__("l4_read_bytes", 12345),
             "l4_read_bytes != kv + idx + sbox",
         )
+        # Tampering underlying text / gen_ids while leaving recorded grade untouched MUST fail!
+        def mut_empty_t2(d):
+            t2 = d["arms"]["hkv_ri16_sync"]["tasks"]["task2_multihop_correction"]
+            t2["text"] = ""
+            t2["n_generated_tokens"] = 0
+            t2["gen_ids"] = []
+
+        self._assert_receipt_fails(
+            "phase12_v051_qwen4_long_gen_io_receipt.json",
+            mut_empty_t2,
+            "regraded text=0 != recorded checks_passed=6",
+        )
+
+        def mut_wrong_active_t2(d):
+            t2 = d["arms"]["stock_qsa"]["tasks"]["task2_multihop_correction"]
+            t2["text"] = (
+                "## 1. ACTIVE POLICY\n"
+                "- MAX_RETRY_BUDGET: 99\n"
+                "- PRIMARY_REGION: us-east-1\n"
+                "- TOKEN_TTL_SEC: 120\n"
+                "## 2. POLICY CHANGES\n"
+                "Erratum v2 changed 7->19, eu-west-2->ap-northeast-1, TOKEN_TTL_SEC=900, backoff_cap=76.\n"
+                "## 3. DERIVED COMPUTATION\n"
+                "backoff_cap = 396\n"
+            )
+
+        self._assert_receipt_fails(
+            "phase12_v051_qwen4_long_gen_io_receipt.json",
+            mut_wrong_active_t2,
+            "regraded text=",
+        )
 
 
 if __name__ == "__main__":

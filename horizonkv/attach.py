@@ -431,6 +431,7 @@ def attach(
 
                 gqa_sc = L4SessionCipher(master_key=norm_key)
             caches: list[Any] = []
+            shared_health: list[Optional[str]] = [None]
             try:
                 for li, spec in enumerate(layer_specs):
                     if spec is None:
@@ -446,23 +447,23 @@ def attach(
                     row_ep = k_ep_grid[fidx] if len(k_ep_grid[fidx]) == n_kv else [int(l2_slots)] * n_kv
                     row_l4 = l4_grid[fidx] if len(l4_grid[fidx]) == n_kv else [l4_frac > 0.0] * n_kv
                     layer_enc = bool(eff_encrypt and any(row_l4))
-                    caches.append(
-                        HorizonGQACache(
-                            n_q=n_q,
-                            n_kv=n_kv,
-                            head_dim=d_h,
-                            layer_idx=li,
-                            hot_window=hot_window,
-                            k_ep=row_ep,
-                            l4_mask=row_l4,
-                            disk_dir=sess_dir,
-                            refresh_interval=refresh_interval,
-                            sector_align=bool(sector_align),
-                            inv_freq=inv_freq,
-                            encrypt_l4=layer_enc,
-                            _session_cipher=gqa_sc if layer_enc else None,
-                        )
+                    hc = HorizonGQACache(
+                        n_q=n_q,
+                        n_kv=n_kv,
+                        head_dim=d_h,
+                        layer_idx=li,
+                        hot_window=hot_window,
+                        k_ep=row_ep,
+                        l4_mask=row_l4,
+                        disk_dir=sess_dir,
+                        refresh_interval=refresh_interval,
+                        sector_align=bool(sector_align),
+                        inv_freq=inv_freq,
+                        encrypt_l4=layer_enc,
+                        _session_cipher=gqa_sc if layer_enc else None,
                     )
+                    hc._session_health = shared_health
+                    caches.append(hc)
             except Exception:
                 close_cache(caches)
                 raise
@@ -789,6 +790,7 @@ def load_session(
     session_dir: Union[str, Path],
     refresh_interval: Optional[int] = None,
     *,
+    async_prefetch: Optional[bool] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -823,6 +825,7 @@ def load_session(
     return load_qwen4_session(
         sdir,
         refresh_interval=refresh_interval,
+        async_prefetch=async_prefetch,
         encryption_key=encryption_key,
         require_encryption=require_encryption,
     )

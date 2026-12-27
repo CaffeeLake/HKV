@@ -674,16 +674,92 @@ def grade_task1_code_gen(output_text: str) -> dict[str, Any]:
 _HIST_CUES_RE = re.compile(
     r"\b(?:was|were|earlier|initial|previous|previously|old|original|originally|"
     r"superseded|replaced|updated\s+from|changed\s+from|from\s+7|from\s+[\"']?eu-west-2|"
-    r"policy\s+v1|v1|formerly|prior|instead\s+of|rather\s+than|not\s+7|not\s+28)\b",
+    r"had\s+the|would\s+have\s+been|policy\s+v1|v1|formerly|prior|instead\s+of|rather\s+than|not\s+7|not\s+28)\b",
     flags=re.IGNORECASE,
 )
 
 
+def _strip_md_value(raw: str) -> str:
+    return raw.strip().strip("|").strip().strip("*_`\"' ")
+
+
+def _extract_active_int_bindings(blob: str, key: str) -> list[int]:
+    """Extract all explicit integer values bound to `key` in active (non-historical) lines."""
+    out: list[int] = []
+    esc_key = re.escape(key)
+    latex_key = esc_key.replace("_", r"\\_?")
+    table_re = re.compile(
+        rf"^\s*\|\s*[^|]*\b{esc_key}\b[^|]*\|\s*([^|]+)\|",
+        flags=re.IGNORECASE,
+    )
+    assign_re = re.compile(
+        rf"(?:\b{esc_key}\b|\\text\{{{latex_key}\}})[`*_\"' ]{{0,8}}(?:[:=]|->|\bis\b|\bof\b)\s*([^\n]+)",
+        flags=re.IGNORECASE,
+    )
+    for ln in blob.splitlines():
+        m_tbl = table_re.match(ln)
+        if m_tbl:
+            cell = _strip_md_value(m_tbl.group(1))
+            nums = re.findall(r"\b\d+\b", cell)
+            if nums:
+                out.append(int(nums[-1]))
+            continue
+        m_asg = assign_re.search(ln)
+        if m_asg:
+            if key != "backoff_cap" and re.search(r"backoff_cap\s*=", ln[: m_asg.start()], flags=re.IGNORECASE):
+                continue
+            rhs = m_asg.group(1)
+            # Ignore pure symbolic formula definitions like `backoff_cap = MAX_RETRY_BUDGET * 4`
+            if re.search(r"MAX\\?_RETRY\\?_BUDGET", rhs, flags=re.IGNORECASE) and "=" not in rhs:
+                continue
+            # Prefer boxed LaTeX answer or final `= <int>` on equation lines
+            m_box = re.search(r"\\boxed\{\s*(\d+)\s*\}", rhs)
+            if m_box:
+                out.append(int(m_box.group(1)))
+                continue
+            if "=" in rhs:
+                rhs_tail = rhs.rsplit("=", 1)[-1]
+                nums = re.findall(r"\b\d+\b", rhs_tail)
+                if nums:
+                    out.append(int(nums[0]))
+                    continue
+            # Only bind immediate numeric values (ignore prose like `is stated in Section 4.4`)
+            m_imm = re.match(r"^[`*_\"'$(\s]*(\d+)\b", rhs)
+            if m_imm:
+                out.append(int(m_imm.group(1)))
+    return out
+
+
+def _extract_active_region_bindings(blob: str) -> list[str]:
+    """Extract all explicit region slugs bound to `PRIMARY_REGION` in active (non-historical) lines."""
+    out: list[str] = []
+    table_re = re.compile(
+        r"^\s*\|\s*[^|]*\bPRIMARY_REGION\b[^|]*\|\s*([^|]+)\|",
+        flags=re.IGNORECASE,
+    )
+    assign_re = re.compile(
+        r"\bPRIMARY_REGION\b[^|\n]{0,40}?(?:[:=]|->|\bis\b|\bof\b)\s*([^\n]+)",
+        flags=re.IGNORECASE,
+    )
+    region_re = re.compile(r"\b([a-z]{2}-[a-z]+-\d+)\b", flags=re.IGNORECASE)
+    for ln in blob.splitlines():
+        m_tbl = table_re.match(ln)
+        if m_tbl:
+            regs = region_re.findall(_strip_md_value(m_tbl.group(1)))
+            if regs:
+                out.append(regs[-1].lower())
+            continue
+        m_asg = assign_re.search(ln)
+        if m_asg:
+            regs = region_re.findall(m_asg.group(1))
+            if regs:
+                out.append(regs[0].lower())
+    return out
+
+
 def grade_task2_multihop_correction(output_text: str) -> dict[str, Any]:
-    """Grade Task 2 active-value recall, correction awareness (no stale-as-active), and multi-hop backoff_cap=76."""
+    """Grade Task 2 active-value bindings (excluding historical sections), erratum awareness, and backoff_cap=76."""
     text = output_text or ""
-    # Split into lines with section-context awareness so quoting Policy v1 inside
-    # "## 2. POLICY CHANGES" is not falsely flagged as asserting stale values as active.
     lines = text.splitlines()
     active_lines: list[str] = []
     in_hist_section = False
@@ -691,7 +767,7 @@ def grade_task2_multihop_correction(output_text: str) -> dict[str, Any]:
         s = ln.strip()
         if re.match(r"^#{1,4}\s+.*(?:active\s+policy|derived\s+computation|summary|conclusion)", s, flags=re.IGNORECASE):
             in_hist_section = False
-        elif re.match(r"^#{1,4}\s+.*(?:policy\s+changes|change\s*log|history|policy\s+v1|initial\s+release)", s, flags=re.IGNORECASE):
+        elif re.match(r"^#{1,4}\s+.*(?:policy\s+changes|change\s*log|history|historical|policy\s+v1|initial\s+release)", s, flags=re.IGNORECASE):
             in_hist_section = True
         elif s.startswith("---"):
             in_hist_section = False
@@ -699,17 +775,20 @@ def grade_task2_multihop_correction(output_text: str) -> dict[str, Any]:
             active_lines.append(ln)
     active_blob = "\n".join(active_lines)
 
-    active_retry_19 = bool(
-        re.search(r"MAX_RETRY_BUDGET\b[^\n]{0,40}\b19\b", text, flags=re.IGNORECASE)
-        or re.search(r"\b19\b[^\n]{0,30}MAX_RETRY_BUDGET\b", text, flags=re.IGNORECASE)
-    )
-    active_region_ap_ne_1 = bool(
-        re.search(r"PRIMARY_REGION\b[^\n]{0,50}ap-northeast-1", text, flags=re.IGNORECASE)
-        or re.search(r"ap-northeast-1[^\n]{0,40}PRIMARY_REGION", text, flags=re.IGNORECASE)
-    )
-    unchanged_ttl_900 = bool(
-        re.search(r"TOKEN_TTL_SEC\b[^\n]{0,40}\b900\b", text, flags=re.IGNORECASE)
-    )
+    retry_vals = _extract_active_int_bindings(active_blob, "MAX_RETRY_BUDGET")
+    region_vals = _extract_active_region_bindings(active_blob)
+    ttl_vals = _extract_active_int_bindings(active_blob, "TOKEN_TTL_SEC")
+    backoff_vals = _extract_active_int_bindings(active_blob, "backoff_cap")
+    if not backoff_vals:
+        # Also allow standalone `19 * 4 = 76` in active derived section when no conflicting binding exists
+        if re.search(r"\b19\s*(?:[\*x×]|\\times)\s*4\s*=\s*(?:\\boxed\{)?76\b", active_blob):
+            backoff_vals = [76]
+
+    active_retry_19 = bool(retry_vals) and all(v == 19 for v in retry_vals)
+    active_region_ap_ne_1 = bool(region_vals) and all(v == "ap-northeast-1" for v in region_vals)
+    unchanged_ttl_900 = bool(ttl_vals) and all(v == 900 for v in ttl_vals)
+    multihop_backoff_76 = bool(backoff_vals) and all(v == 76 for v in backoff_vals)
+
     correction_explained = bool(
         re.search(r"(?:erratum|supersed|updat|chang|replac|overrid)", text, flags=re.IGNORECASE)
         and (
@@ -717,23 +796,25 @@ def grade_task2_multihop_correction(output_text: str) -> dict[str, Any]:
             or re.search(r"eu-west-2", text, flags=re.IGNORECASE)
         )
     )
-    multihop_backoff_76 = bool(
-        re.search(r"backoff_cap\b[^\n]{0,60}\b76\b", text, flags=re.IGNORECASE)
-        or re.search(r"19\s*[\*x×]\s*4\s*=\s*76\b", text, flags=re.IGNORECASE)
-    )
 
-    # Stale-as-active negative guard on lines that are NOT explaining historical Policy v1 changes
+    # Stale-or-conflicting active values guard strictly on active (non-historical) lines
     stale_retry_active = bool(
-        re.search(r"MAX_RETRY_BUDGET\s*(?:is|[:=]|->)\s*`?7\b", active_blob, flags=re.IGNORECASE)
+        any(v != 19 for v in retry_vals)
+        or re.search(r"MAX_RETRY_BUDGET\s*(?:is|[:=]|->)\s*`?7\b", active_blob, flags=re.IGNORECASE)
     )
     stale_region_active = bool(
-        re.search(r"PRIMARY_REGION\s*(?:is|[:=]|->)\s*[\"'`]*eu-west-2", active_blob, flags=re.IGNORECASE)
+        any(v != "ap-northeast-1" for v in region_vals)
+        or re.search(r"PRIMARY_REGION\s*(?:is|[:=]|->)\s*[\"'`]*eu-west-2", active_blob, flags=re.IGNORECASE)
     )
+    stale_ttl_active = bool(any(v != 900 for v in ttl_vals))
     stale_backoff_28 = bool(
-        re.search(r"backoff_cap\b[^\n]{0,50}\b28\b", active_blob, flags=re.IGNORECASE)
+        any(v != 76 for v in backoff_vals)
+        or re.search(r"backoff_cap\b[^\n]{0,50}\b28\b", active_blob, flags=re.IGNORECASE)
         or re.search(r"7\s*[\*x×]\s*4\s*=\s*28\b", active_blob, flags=re.IGNORECASE)
     )
-    no_stale_as_active = not (stale_retry_active or stale_region_active or stale_backoff_28)
+    no_stale_as_active = bool(text.strip()) and not (
+        stale_retry_active or stale_region_active or stale_ttl_active or stale_backoff_28
+    )
 
     checks = {
         "active_retry_19": active_retry_19,
@@ -749,9 +830,16 @@ def grade_task2_multihop_correction(output_text: str) -> dict[str, Any]:
         "checks_total": len(checks),
         "score_frac": round(passed / float(len(checks)), 4),
         "checks": checks,
+        "active_bindings": {
+            "MAX_RETRY_BUDGET": retry_vals,
+            "PRIMARY_REGION": region_vals,
+            "TOKEN_TTL_SEC": ttl_vals,
+            "backoff_cap": backoff_vals,
+        },
         "stale_flags": {
             "stale_retry_active": stale_retry_active,
             "stale_region_active": stale_region_active,
+            "stale_ttl_active": stale_ttl_active,
             "stale_backoff_28": stale_backoff_28,
         },
     }
@@ -1527,6 +1615,19 @@ _STALE_TASK2_OUTPUT = textwrap.dedent("""\
     `backoff_cap = 7 * 4 = 28`.
 """)
 
+_WRONG_ACTIVE_RIGHT_HIST_TASK2_OUTPUT = textwrap.dedent("""\
+    ## 1. ACTIVE POLICY
+    - `MAX_RETRY_BUDGET`: 99
+    - `PRIMARY_REGION`: "us-east-1"
+    - `TOKEN_TTL_SEC`: 120
+
+    ## 2. POLICY CHANGES
+    Erratum v2 superseded Policy v1 (7 -> 19, eu-west-2 -> ap-northeast-1, TOKEN_TTL_SEC = 900, backoff_cap = 76).
+
+    ## 3. DERIVED COMPUTATION
+    `backoff_cap = 99 * 4 = 396`.
+""")
+
 _GOLD_TASK3_OUTPUT = textwrap.dedent("""\
     Deployment readiness verified across all sections.
     ```json
@@ -1569,13 +1670,19 @@ def run_dry_run(context_tokens: int = 32768) -> dict[str, Any]:
     assert g1_gold["code_tests_passed"] == 6, f"Gold Task 1 failed: {g1_gold}"
     assert g1_bad["code_tests_passed"] < 6, f"Broken Task 1 should fail: {g1_bad}"
 
-    # Verify Task 2 semantic correction + multi-hop grader gold (6/6) & stale negative (< 6/6)
+    # Verify Task 2 semantic correction + multi-hop grader gold (6/6), stale negative, & wrong-active/right-history negative!
     g2_gold = grade_task2_multihop_correction(_GOLD_TASK2_OUTPUT)
     g2_stale = grade_task2_multihop_correction(_STALE_TASK2_OUTPUT)
+    g2_wrong_act = grade_task2_multihop_correction(_WRONG_ACTIVE_RIGHT_HIST_TASK2_OUTPUT)
     assert g2_gold["checks_passed"] == 6, f"Gold Task 2 failed: {g2_gold}"
     assert g2_stale["checks"]["no_stale_as_active"] is False, f"Stale Task 2 was not caught: {g2_stale}"
     assert g2_stale["checks"]["active_retry_19"] is False
     assert g2_stale["checks"]["multihop_backoff_cap_76"] is False
+    assert g2_wrong_act["checks"]["active_retry_19"] is False, f"Wrong active retry passed: {g2_wrong_act}"
+    assert g2_wrong_act["checks"]["active_region_ap_northeast_1"] is False, f"Wrong active region passed: {g2_wrong_act}"
+    assert g2_wrong_act["checks"]["unchanged_ttl_900"] is False, f"Wrong active ttl passed: {g2_wrong_act}"
+    assert g2_wrong_act["checks"]["multihop_backoff_cap_76"] is False, f"Wrong active backoff passed: {g2_wrong_act}"
+    assert g2_wrong_act["checks"]["no_stale_as_active"] is False, f"Wrong active not flagged: {g2_wrong_act}"
 
     # Verify Task 3 JSON runbook grader gold (6/6) & empty negative (0/6)
     g3_gold = grade_task3_runbook_json(_GOLD_TASK3_OUTPUT)

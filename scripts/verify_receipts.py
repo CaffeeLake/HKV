@@ -1564,6 +1564,22 @@ def verify_all(repo_root: Path) -> list[str]:
     )
 
     # v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O receipt internal integrity checks
+    import hashlib
+    import importlib.util
+
+    _s54_mod = globals().get("_CACHED_S54_MOD")
+    if _s54_mod is None:
+        _s54_path = Path(__file__).resolve().parent / "54_eval_qwen4_long_gen_io.py"
+        if _s54_path.exists():
+            _spec54 = importlib.util.spec_from_file_location("_hkv_s54_graders", _s54_path)
+            if _spec54 is not None and _spec54.loader is not None:
+                _m54 = importlib.util.module_from_spec(_spec54)
+                sys.modules[_spec54.name] = _m54
+                _spec54.loader.exec_module(_m54)
+                globals()["_CACHED_S54_MOD"] = _m54
+                _s54_mod = _m54
+    _t1_cache: dict[str, int] = globals().setdefault("_CACHED_S54_T1_GRADES", {})
+
     check(int(v51_lg.get("context_tokens", 0)) == 32768, "v0.5.1 long-gen receipt context_tokens != 32768")
     check(int(v51_lg.get("max_new_tokens", 0)) >= 512, "v0.5.1 long-gen receipt max_new_tokens < 512")
     for ak in ("stock_qsa", "hkv_ri1", "hkv_ri16_sync", "hkv_ri16_async", "hkv_ri32_sync", "hkv_ri32_async"):
@@ -1573,7 +1589,20 @@ def verify_all(repo_root: Path) -> list[str]:
             t1 = tasks["task1_code_gen"]
             t2 = tasks["task2_multihop_correction"]
             t3 = tasks["task3_cross_section_runbook"]
-            # Recompute passed test counts from per-test/per-check dictionaries
+            # Verify underlying generated token counts, gen_ids list lengths, and non-empty response texts
+            for tk, tv in (("task1", t1), ("task2", t2), ("task3", t3)):
+                txt = tv.get("text")
+                gids = tv.get("gen_ids")
+                ng = tv.get("n_generated_tokens")
+                check(
+                    isinstance(txt, str) and len(txt.strip()) > 0,
+                    f"v0.5.1 {ak}.{tk} has empty or missing response text",
+                )
+                check(
+                    isinstance(gids, list) and isinstance(ng, int) and ng > 0 and len(gids) == ng,
+                    f"v0.5.1 {ak}.{tk} gen_ids length {len(gids) if isinstance(gids, list) else None} != n_generated_tokens={ng}",
+                )
+            # Recompute passed test counts from per-test/per-check dictionaries AND re-grade underlying text
             t1_recomp = sum(1 for v in t1["grade"].get("tests", {}).values() if bool(v.get("passed")))
             check(
                 t1_recomp == int(t1["grade"]["code_tests_passed"]),
@@ -1589,6 +1618,25 @@ def verify_all(repo_root: Path) -> list[str]:
                 t3_recomp == int(t3["grade"]["checks_passed"]),
                 f"v0.5.1 {ak}.task3 recomputed checks={t3_recomp} != checks_passed={t3['grade']['checks_passed']}",
             )
+            if _s54_mod is not None:
+                t1_txt = str(t1.get("text") or "")
+                t1_h = hashlib.sha256(t1_txt.encode("utf-8")).hexdigest()
+                if t1_h not in _t1_cache:
+                    _t1_cache[t1_h] = int(_s54_mod.grade_task1_code_gen(t1_txt)["code_tests_passed"])
+                check(
+                    _t1_cache[t1_h] == int(t1["grade"]["code_tests_passed"]),
+                    f"v0.5.1 {ak}.task1 regraded text={_t1_cache[t1_h]} != recorded code_tests_passed={t1['grade']['code_tests_passed']}",
+                )
+                t2_regraded = int(_s54_mod.grade_task2_multihop_correction(str(t2.get("text") or ""))["checks_passed"])
+                check(
+                    t2_regraded == int(t2["grade"]["checks_passed"]),
+                    f"v0.5.1 {ak}.task2 regraded text={t2_regraded} != recorded checks_passed={t2['grade']['checks_passed']}",
+                )
+                t3_regraded = int(_s54_mod.grade_task3_runbook_json(str(t3.get("text") or ""))["checks_passed"])
+                check(
+                    t3_regraded == int(t3["grade"]["checks_passed"]),
+                    f"v0.5.1 {ak}.task3 regraded text={t3_regraded} != recorded checks_passed={t3['grade']['checks_passed']}",
+                )
             for tk, tv in (("task1", t1), ("task2", t2), ("task3", t3)):
                 io = tv["turn_total_io"]
                 check(
