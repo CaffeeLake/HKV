@@ -14,10 +14,12 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+
+pytest.importorskip("mlx", reason="Apple Silicon MLX backend not available on this platform")
+import mlx.core as mx  # noqa: E402
+import mlx.nn as nn  # noqa: E402
 
 
 def _make_fake_qwen3_next_attn(
