@@ -6183,6 +6183,11 @@ def _install_hf_model_forward_wrapper(
                 active_session = fresh
             elif isinstance(passed_cache, TorchHorizonMLASession):
                 active_session = passed_cache
+                if cache_param is not None and bound.arguments.get(cache_param) is None:
+                    bound.arguments[cache_param] = active_session
+                    if var_kw_name and var_kw_name in bound.arguments:
+                        bound.arguments[var_kw_name].pop("cache", None)
+                        bound.arguments[var_kw_name].pop("past_key_values", None)
         else:
             # use_cache=False: guarantee stateless execution, zero cache mutation,
             # unshifted RoPE positions, and None returned cache even if caller passed a non-empty session!

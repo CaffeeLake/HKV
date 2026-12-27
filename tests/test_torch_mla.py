@@ -843,6 +843,13 @@ def test_box_bound_adversarial_127_over_128_zero_underestimation(tmp_path: Path)
     assert np.all(sc_test.astype(np.float64) * 127.0 >= amax_test)
 
 
+def _output_cache(out: Any) -> Any:
+    """Return HF model output cache across transformers 4.x/5.x (`cache` vs `past_key_values`)."""
+    if hasattr(out, "cache"):
+        return out.cache
+    return getattr(out, "past_key_values", None)
+
+
 def test_hf_padding_mask_use_cache_implicit_cache_and_batch_rejection():
     """Verify ALL HF DeepseekV3Model wrapper semantics from HKV-review checks.py:
       1. 2D padding mask & 4D additive mask: masked_input_delta_hkv == 0.0 (prefill + decode)
@@ -870,7 +877,11 @@ def test_hf_padding_mask_use_cache_implicit_cache_and_batch_rejection():
         try:
             out_pre = m(torch.tensor([[first, 2, 3, 4, 5, 6]]), **kwargs_pre)
             if not wrapped:
-                kwargs_dec["cache"] = out_pre.cache
+                import inspect as _inspect
+
+                _params = _inspect.signature(m.forward).parameters
+                _ckw = "cache" if "cache" in _params else "past_key_values"
+                kwargs_dec[_ckw] = _output_cache(out_pre)
             out_dec = m(torch.tensor([[7]]), **kwargs_dec)
             return out_pre.last_hidden_state[0, -1], out_dec.last_hidden_state[0, -1]
         finally:
@@ -918,19 +929,21 @@ def test_hf_padding_mask_use_cache_implicit_cache_and_batch_rejection():
     with torch.no_grad():
         implicit = wrap_hf_deepseek_mla(model, dtype=torch.float32)
         ret = model(tokens, use_cache=True)
-        assert ret.cache.get_seq_length() == 3
+        ret_cache = _output_cache(ret)
+        assert ret_cache.get_seq_length() == 3
         assert implicit.get_seq_length() == 0
-        # Continuing with ret.cache works cleanly
-        ret2 = model(torch.tensor([[7]]), cache=ret.cache, use_cache=True)
-        assert ret2.cache.get_seq_length() == 4
+        # Continuing with ret_cache works cleanly
+        ret2 = model(torch.tensor([[7]]), cache=ret_cache, use_cache=True)
+        assert _output_cache(ret2).get_seq_length() == 4
         assert implicit.get_seq_length() == 0
-        ret.cache.close()
+        ret_cache.close()
 
         # Empty HF DynamicCache is also handled cleanly without mutating `implicit`
         ret_dc = model(tokens, cache=DynamicCache(), use_cache=True)
-        assert ret_dc.cache.get_seq_length() == 3
+        ret_dc_cache = _output_cache(ret_dc)
+        assert ret_dc_cache.get_seq_length() == 3
         assert implicit.get_seq_length() == 0
-        ret_dc.cache.close()
+        ret_dc_cache.close()
         implicit.close()
 
     # 4. batch_size > 1 raises NotImplementedError BEFORE mutating session state
@@ -951,9 +964,10 @@ def test_hf_padding_mask_use_cache_implicit_cache_and_batch_rejection():
         _ = lm(tokens, use_cache=False)
         assert lm_sess.get_seq_length() == 0
         out_lm = lm(tokens, use_cache=True)
-        assert out_lm.cache.get_seq_length() == 3
+        out_lm_cache = _output_cache(out_lm)
+        assert out_lm_cache.get_seq_length() == 3
         assert lm_sess.get_seq_length() == 0
-        out_lm.cache.close()
+        out_lm_cache.close()
     lm_sess.close()
 
 
@@ -1173,12 +1187,12 @@ def test_p0_2_use_cache_false_with_nonempty_session_stateless_and_unshifted():
             assert sess.get_seq_length() == 8
 
             ref_stateless = lm(probe_ids, use_cache=False)
-            assert ref_stateless.cache is None
+            assert _output_cache(ref_stateless) is None
             assert sess.get_seq_length() == 8
 
             # Pass non-empty session via `cache=` with `use_cache=False`
             out_cache = lm(probe_ids, cache=sess, use_cache=False)
-            assert out_cache.cache is None
+            assert _output_cache(out_cache) is None
             assert sess.get_seq_length() == 8
             assert float((out_cache.logits - ref_stateless.logits).abs().max().item()) == 0.0
 
@@ -1186,7 +1200,7 @@ def test_p0_2_use_cache_false_with_nonempty_session_stateless_and_unshifted():
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 out_pkv = lm(probe_ids, past_key_values=sess, use_cache=False)
-            assert out_pkv.cache is None
+            assert _output_cache(out_pkv) is None
             assert sess.get_seq_length() == 8
             assert float((out_pkv.logits - ref_stateless.logits).abs().max().item()) == 0.0
     finally:
