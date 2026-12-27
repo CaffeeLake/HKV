@@ -9,16 +9,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 import horizonkv
 try:
-    from horizonkv.attach import attach, cache_stats, close_cache
+    from horizonkv.attach import attach, cache_stats, close_cache, prefill
 except ImportError:
     attach = None  # type: ignore[assignment]
     cache_stats = None  # type: ignore[assignment]
     close_cache = None  # type: ignore[assignment]
+    prefill = None  # type: ignore[assignment]
 
 
 def get_sitehook_dir() -> Path:
@@ -37,6 +39,7 @@ def build_wrap_env(
     sector_align: bool = False,
     encrypt_l4: bool = False,
     encryption_key_env: Optional[str] = None,
+    prefill_mode: str = "auto",
     quiet: bool = False,
     base_env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
@@ -76,6 +79,8 @@ def build_wrap_env(
         env["HKV_ENCRYPT_L4"] = "1"
     else:
         env.pop("HKV_L4_KEY_ENV", None)
+    if prefill_mode is not None and str(prefill_mode).strip():
+        env["HKV_PREFILL_MODE"] = str(prefill_mode).strip()
     if quiet:
         env["HKV_QUIET"] = "1"
     return env
@@ -169,6 +174,13 @@ def _format_prompt(tokenizer: Any, prompt: str, system: Optional[str], use_chat_
         return prompt
 
 
+def _encode_prompt_ids(tokenizer: Any, prompt_str: str) -> list[int]:
+    """Tokenize a formatted prompt string cleanly without injecting duplicate BOS tokens."""
+    bos = getattr(tokenizer, "bos_token", None)
+    add_special = (bos is None) or (not isinstance(bos, str)) or (not prompt_str.startswith(bos))
+    return [int(t) for t in tokenizer.encode(prompt_str, add_special_tokens=add_special)]
+
+
 def _encode_chat_prompt_ids(tokenizer: Any, messages: Sequence[Mapping[str, str]]) -> list[int]:
     """Format `messages` and tokenize cleanly without injecting duplicate BOS tokens."""
     if getattr(tokenizer, "chat_template", None):
@@ -179,9 +191,54 @@ def _encode_chat_prompt_ids(tokenizer: Any, messages: Sequence[Mapping[str, str]
         prompt_str = (
             "\n".join(f"{m['role'].title()}: {m['content']}" for m in messages) + "\nAssistant:"
         )
-    bos = getattr(tokenizer, "bos_token", None)
-    add_special = (bos is None) or (not isinstance(bos, str)) or (not prompt_str.startswith(bos))
-    return [int(t) for t in tokenizer.encode(prompt_str, add_special_tokens=add_special)]
+    return _encode_prompt_ids(tokenizer, prompt_str)
+
+
+def _maybe_layerwise_prefill_prefix(
+    model: Any,
+    caches: list[Any],
+    prompt_ids: Sequence[int],
+    args: argparse.Namespace,
+) -> tuple[list[int], int, float]:
+    """Run zero-drift layerwise Flash L4 prefill on `prompt_ids[:-1]` when eligible.
+
+    Returns `(stream_prompt_ids, prefilled_tokens, prefill_elapsed_sec)`.
+    When triggered, returns `([prompt_ids[-1]], len(prompt_ids) - 1, elapsed)` so
+    `stream_generate(..., prompt_cache=caches)` evaluates the final prompt token and starts
+    decoding immediately with zero streaming drift.
+    """
+    ids_list = [int(t) for t in prompt_ids]
+    prefill_mode = str(getattr(args, "prefill_mode", "auto"))
+    info = getattr(model, "_horizonkv_info", {}) or {}
+    family = info.get("family")
+    hot_window = int(info.get("hot_window", getattr(args, "hot_window", 512)))
+    is_fresh = (
+        cache_stats is not None
+        and cache_stats(caches)["offset"] == 0
+        and all(
+            c.empty()
+            for c in caches
+            if c is not None and hasattr(c, "empty") and callable(c.empty)
+        )
+    )
+    if (
+        prefill is not None
+        and prefill_mode in ("auto", "layerwise")
+        and family in ("gqa", "mla")
+        and is_fresh
+        and len(ids_list) > hot_window + 1
+    ):
+        t0 = time.perf_counter()
+        prefill(
+            model,
+            ids_list[:-1],
+            caches,
+            mode=prefill_mode,
+            q_chunk=int(args.prefill_step_size),
+        )
+        elapsed = time.perf_counter() - t0
+        return [ids_list[-1]], len(ids_list) - 1, elapsed
+    return ids_list, 0, 0.0
 
 
 def _plan_chat_turn_ids(
@@ -285,15 +342,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
     )
 
     prompt_text = _format_prompt(tokenizer, args.prompt, args.system, not args.no_chat_template)
+    prompt_ids = _encode_prompt_ids(tokenizer, prompt_text)
     caches = model.make_cache()
     sampler = make_sampler(temp=float(args.temp))
 
     last_resp = None
     try:
+        stream_prompt_ids, lw_prefilled, lw_elapsed = _maybe_layerwise_prefill_prefix(
+            model, caches, prompt_ids, args
+        )
+        stream_prompt: Any = stream_prompt_ids if stream_prompt_ids else prompt_text
         for resp in stream_generate(
             model,
             tokenizer,
-            prompt=prompt_text,
+            prompt=stream_prompt,
             max_tokens=int(args.max_tokens),
             sampler=sampler,
             prompt_cache=caches,
@@ -309,6 +371,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         gen_tps = getattr(last_resp, "generation_tps", 0.0) if last_resp else 0.0
         gen_toks = getattr(last_resp, "generation_tokens", 0) if last_resp else 0
         prompt_toks = getattr(last_resp, "prompt_tokens", 0) if last_resp else 0
+        if lw_prefilled > 0:
+            rem_toks = prompt_toks if prompt_toks > 0 else len(stream_prompt_ids)
+            rem_time = (rem_toks / prompt_tps) if prompt_tps > 0.0 else 0.0
+            prompt_toks = lw_prefilled + rem_toks
+            tot_pre_time = lw_elapsed + rem_time
+            prompt_tps = (prompt_toks / tot_pre_time) if tot_pre_time > 0.0 else 0.0
         dropped_s = _dropped_kv_suffix(stats)
         print(
             f"\n[HorizonKV Telemetry] "
@@ -409,6 +477,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 cached_ids = []
                 delta_ids = full_ids
 
+            stream_delta_ids, _, _ = _maybe_layerwise_prefill_prefix(
+                model, caches, delta_ids, args
+            )
+
             print("Assistant> ", end="", flush=True)
             reply_parts: list[str] = []
             turn_token_ids: list[int] = []
@@ -416,7 +488,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             for resp in stream_generate(
                 model,
                 tokenizer,
-                prompt=delta_ids,
+                prompt=stream_delta_ids,
                 max_tokens=int(args.max_tokens),
                 sampler=sampler,
                 prompt_cache=caches,
@@ -466,6 +538,7 @@ def _cmd_serve(args: argparse.Namespace, extra: Sequence[str]) -> int:
         sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
         encryption_key_env=getattr(args, "encryption_key_env", None),
+        prefill_mode=str(getattr(args, "prefill_mode", "auto")),
     )
     cmd = [
         sys.executable,
@@ -504,6 +577,7 @@ def _cmd_wrap(args: argparse.Namespace, cmd: Sequence[str]) -> int:
         sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
         encryption_key_env=getattr(args, "encryption_key_env", None),
+        prefill_mode=str(getattr(args, "prefill_mode", "auto")),
         quiet=args.quiet,
     )
     return subprocess.call(command, env=env)
@@ -683,6 +757,15 @@ def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help="Environment variable holding a 256-bit hex/base64 L4 master key (implies --encrypt-l4; enables encrypted cold resume).",
+    )
+    p.add_argument(
+        "--prefill-mode",
+        choices=("auto", "layerwise", "streaming"),
+        default="auto",
+        help=(
+            "Prefill execution mode for GQA/MLA models: 'auto' runs zero-drift layerwise Flash L4 "
+            "prefill when prompt exceeds hot_window on a fresh cache (default: auto)."
+        ),
     )
 
 

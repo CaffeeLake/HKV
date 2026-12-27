@@ -2131,3 +2131,623 @@ def test_l4_frac_cli_help_and_telemetry():
     assert _dropped_kv_suffix({"dropped_kv_tokens": 0}) == ""
     assert _dropped_kv_suffix({}) == ""
     assert _dropped_kv_suffix({"dropped_kv_tokens": 425472}) == " | Dropped GQA KV entries (cache total): 425,472"
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Universal Zero-Drift Layerwise Flash L4 Prefill (GQA, Qwen3.5 Hybrid, MLA) & CLI
+# ---------------------------------------------------------------------------
+
+
+def _make_standard_gqa_lm(
+    *,
+    vocab: int = 128,
+    dim: int = 64,
+    n_heads: int = 4,
+    n_kv_heads: int = 2,
+    head_dim: int = 32,
+    gemma_style_layer1: bool = True,
+) -> nn.Module:
+    """Tiny GQA LM with standard layer 0 (q/k/v + QK-norm) and optional Gemma-style or fused-QKV layer 1."""
+    class _StdAttn(nn.Module):
+        def __init__(self, fused_qkv: bool = False):
+            super().__init__()
+            self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.head_dim = head_dim
+            self.scale = head_dim ** -0.5
+            self.fused_qkv = fused_qkv
+            if fused_qkv:
+                self.qkv_proj = nn.Linear(dim, (n_heads + 2 * n_kv_heads) * head_dim, bias=False)
+            else:
+                self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
+                self.k_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
+                self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
+            self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
+            self.q_norm = nn.RMSNorm(head_dim)
+            self.k_norm = nn.RMSNorm(head_dim)
+            self.rope = nn.RoPE(head_dim, traditional=False, base=1000000.0)
+
+        def __call__(self, x, mask=None, cache=None):
+            B, L, _ = x.shape
+            if self.fused_qkv:
+                qkv = self.qkv_proj(x)
+                q_end = self.n_heads * self.head_dim
+                k_end = q_end + self.n_kv_heads * self.head_dim
+                q, k, v = mx.split(qkv, [q_end, k_end], axis=-1)
+            else:
+                q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            q = self.q_norm(q.reshape(B, L, self.n_heads, self.head_dim)).transpose(0, 2, 1, 3)
+            k = self.k_norm(k.reshape(B, L, self.n_kv_heads, self.head_dim)).transpose(0, 2, 1, 3)
+            v = v.reshape(B, L, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
+            off = cache.offset if cache is not None else 0
+            q = self.rope(q, offset=off)
+            k = self.rope(k, offset=off)
+            if cache is not None:
+                k, v = cache.update_and_fetch(k, v)
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
+            return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+    class _StdLayer(nn.Module):
+        def __init__(self, fused_qkv: bool = False):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(dim)
+            self.self_attn = _StdAttn(fused_qkv=fused_qkv)
+            self.post_attention_layernorm = nn.RMSNorm(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+        def __call__(self, x, mask=None, cache=None):
+            h = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+            return h + self.mlp(self.post_attention_layernorm(h))
+
+    class _GemmaStyleLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(dim)
+            self.self_attn = _StdAttn(fused_qkv=True)
+            self.post_attention_layernorm = nn.RMSNorm(dim)
+            self.pre_feedforward_layernorm = nn.RMSNorm(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+            self.post_feedforward_layernorm = nn.RMSNorm(dim)
+
+        def __call__(self, x, mask=None, cache=None):
+            r = self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+            h = x + self.post_attention_layernorm(r)
+            f = self.mlp(self.pre_feedforward_layernorm(h))
+            return h + self.post_feedforward_layernorm(f)
+
+    class _Inner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, dim)
+            self.layers = [
+                _StdLayer(fused_qkv=False),
+                _GemmaStyleLayer() if gemma_style_layer1 else _StdLayer(fused_qkv=True),
+            ]
+            self.norm = nn.RMSNorm(dim)
+
+    class _Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _Inner()
+            self.lm_head = nn.Linear(dim, vocab, bias=False)
+
+        def make_cache(self):
+            from mlx_lm.models.cache import KVCache
+
+            return [KVCache() for _ in self.model.layers]
+
+        def __call__(self, inputs: mx.array, cache=None):
+            h = self.model.embed_tokens(inputs)
+            if cache is None:
+                cache = [None] * len(self.model.layers)
+            mask = (
+                cache[0].make_mask(h.shape[1])
+                if cache[0] is not None
+                else ("causal" if h.shape[1] > 1 else None)
+            )
+            for layer, c in zip(self.model.layers, cache):
+                h = layer(h, mask=mask, cache=c)
+            return self.lm_head(self.model.norm(h))
+
+    return _Model()
+
+
+def _make_qwen35_hybrid_lm(vocab: int = 128, dim: int = 64) -> nn.Module:
+    """Real `mlx_lm.models.qwen3_next.model.Model` with 3 hybrid layers: [GatedDeltaNet, Gated-GQA, GatedDeltaNet]."""
+    q3n_cfg = pytest.importorskip("mlx_lm.models.qwen3_next.config")
+    q3n_mod = pytest.importorskip("mlx_lm.models.qwen3_next.model")
+    args = q3n_cfg.ModelArgs(
+        model_type="qwen3_next",
+        hidden_size=dim,
+        num_hidden_layers=3,
+        intermediate_size=dim * 2,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        num_experts=0,
+        num_experts_per_tok=0,
+        decoder_sparse_step=1,
+        shared_expert_intermediate_size=0,
+        mlp_only_layers=[0, 1, 2],
+        moe_intermediate_size=0,
+        rms_norm_eps=1e-6,
+        vocab_size=vocab,
+        num_key_value_heads=2,
+        rope_theta=1000000.0,
+        partial_rotary_factor=0.25,
+        max_position_embeddings=32768,
+        head_dim=32,
+        full_attention_interval=2,
+    )
+    return q3n_mod.Model(args)
+
+
+def test_prefill_gqa_layerwise_exact_parity_standard_and_qwen35_hybrid(tmp_path: Path):
+    """Exact parity of `prefill_gqa_layerwise_l4` on BOTH standard GQA (incl. Gemma-style + fused QKV)
+    and Qwen3.5/Qwen3-Next gated-GQA + hybrid `ArraysCache`, covering short context, long NVMe+AEAD+sector_align,
+    `l4_frac<1.0` L2_ep population, subsequent decode, and `save_session`/`load_session` parity.
+    """
+    from mlx_lm.models.cache import ArraysCache
+    from horizonkv.gqa_cache import prefill_gqa_layerwise_l4
+
+    key = b"H" * 32
+    rng = np.random.default_rng(2026)
+    toks_short = mx.array(rng.integers(0, 128, size=(1, 24), dtype=np.int32))
+    toks_long = mx.array(rng.integers(0, 128, size=(1, 96), dtype=np.int32))
+    next_tok = mx.array([[17]], dtype=mx.int32)
+
+    # --- Part A: Standard GQA (Layer 0 standard q/k/v, Layer 1 Gemma-style norms + fused qkv_proj) ---
+    mx.random.seed(11)
+    std_model = _make_standard_gqa_lm(gemma_style_layer1=True)
+    std_model.set_dtype(mx.bfloat16)
+    mx.eval(std_model.parameters())
+
+    # Stock exact reference BEFORE attach()
+    stock_logits_short = std_model(toks_short)[:, -1:, :]
+    stock_logits_long = std_model(toks_long)[:, -1:, :]
+    mx.eval(stock_logits_short, stock_logits_long)
+
+    attach(
+        std_model,
+        nvme_dir=tmp_path / "std_nvme",
+        hot_window=64,
+        l2_slots=16,
+        l4_frac=1.0,
+        refresh_interval=4,
+    )
+    c_short = std_model.make_cache()
+    try:
+        lw_logits_short = prefill_gqa_layerwise_l4(
+            std_model, toks_short, c_short, chunk_q=24, kv_proj_chunk=12
+        )
+        mx.eval(lw_logits_short)
+        assert lw_logits_short.shape == (1, 1, 128)
+        assert all(c.offset == 24 for c in c_short)
+        diff = float(mx.max(mx.abs(lw_logits_short.astype(mx.float32) - stock_logits_short.astype(mx.float32))).item())
+        assert diff < 1e-3, f"Standard GQA short-context layerwise drift={diff}"
+        assert int(mx.argmax(lw_logits_short[0, 0]).item()) == int(mx.argmax(stock_logits_short[0, 0]).item())
+
+        # Non-empty cache guardrail
+        with pytest.raises(ValueError, match="fresh empty caches"):
+            prefill_gqa_layerwise_l4(std_model, toks_short, c_short)
+    finally:
+        close_cache(c_short)
+
+    # Long context T=96, hot_window=16, NVMe + AES-256-GCM + sector_align=True, l4_frac=1.0
+    attach(
+        std_model,
+        nvme_dir=tmp_path / "std_nvme_long",
+        hot_window=16,
+        l2_slots=8,
+        l4_frac=1.0,
+        refresh_interval=4,
+        sector_align=True,
+        encrypt_l4=True,
+        encryption_key=key,
+    )
+    c_long = std_model.make_cache()
+    reloaded = None
+    try:
+        lw_long = prefill_gqa_layerwise_l4(
+            std_model, toks_long, c_long, chunk_q=16, kv_proj_chunk=24
+        )
+        mx.eval(lw_long)
+        assert lw_long.shape == (1, 1, 128)
+        # Zero streaming drift even at T=96 (6x hot_window=16)!
+        long_diff = float(mx.max(mx.abs(lw_long.astype(mx.float32) - stock_logits_long.astype(mx.float32))).item())
+        assert long_diff < 1e-3, f"Standard GQA long-context layerwise drift={long_diff}"
+        assert int(mx.argmax(lw_long[0, 0]).item()) == int(mx.argmax(stock_logits_long[0, 0]).item())
+        st_long = cache_stats(c_long)
+        assert st_long["offset"] == 96
+        assert st_long["dropped_kv_tokens"] == 0
+        assert st_long["l4_nvme_bytes"] > 0
+        assert st_long["l4_host_bytes"] < 8 * 1024
+        for c in c_long:
+            for arch in c.layer_state.l4_archives:
+                assert arch is not None
+                assert arch._sorted is True
+                assert arch.n_tok == 96 - c.layer_state.SINK - 16
+                assert arch._n_blocks > 0
+                assert arch._disk_blk_bytes % 4096 == 0
+                assert arch._blk_file.stat().st_size % 4096 == 0
+
+        # Save encrypted session & compare subsequent decode step between live and cold-resumed caches!
+        sdir = horizonkv.save_session(c_long, tmp_path / "std_sess", encryption_key=key)
+        reloaded = horizonkv.load_session(sdir, encryption_key=key)
+        y_live = std_model(next_tok, cache=c_long)
+        y_res = std_model(next_tok, cache=reloaded)
+        mx.eval(y_live, y_res)
+        dec_diff = float(mx.max(mx.abs(y_live.astype(mx.float32) - y_res.astype(mx.float32))).item())
+        assert dec_diff < 1e-4, f"Standard GQA post-save/load decode mismatch={dec_diff}"
+        assert c_long[0].offset == 97 and reloaded[0].offset == 97
+    finally:
+        close_cache(c_long)
+        if reloaded is not None:
+            close_cache(reloaded)
+
+    # Verify l4_frac=0.5 populates L2_ep on non-L4 groups and matches oracle dropped accounting
+    attach(
+        std_model,
+        nvme_dir=tmp_path / "std_half_l4",
+        hot_window=16,
+        l2_slots=8,
+        l4_frac=0.5,
+        refresh_interval=4,
+    )
+    c_half = std_model.make_cache()
+    try:
+        prefill_gqa_layerwise_l4(std_model, toks_long, c_half, chunk_q=16, kv_proj_chunk=32)
+        non_l4_found = 0
+        for c in c_half:
+            st = c.layer_state
+            assert st.dropped_kv_tokens_per_group() == _oracle_dropped_per_group(st, 96)
+            for g, arch in enumerate(st.l4_archives):
+                if arch is None:
+                    non_l4_found += 1
+                    live_ep = [p for p in st.ep_pos[g].tolist() if p >= st.SINK]
+                    assert len(live_ep) == st.K_ep_g[g]
+        assert non_l4_found > 0
+    finally:
+        close_cache(c_half)
+
+    # --- Part B: Qwen3.5 / Qwen3-Next Hybrid (GatedDeltaNet ArraysCache + Gated-GQA partial RoPE) ---
+    mx.random.seed(22)
+    hyb_model = _make_qwen35_hybrid_lm(vocab=128, dim=64)
+    hyb_model.set_dtype(mx.bfloat16)
+    mx.eval(hyb_model.parameters())
+
+    stock_hyb_short = hyb_model(toks_short)[:, -1:, :]
+    stock_hyb_long = hyb_model(toks_long)[:, -1:, :]
+    mx.eval(stock_hyb_short, stock_hyb_long)
+
+    assert detect_architecture(hyb_model) == "gqa"
+    attach(
+        hyb_model,
+        nvme_dir=tmp_path / "hyb_short_nvme",
+        hot_window=64,
+        l2_slots=16,
+        l4_frac=1.0,
+        refresh_interval=4,
+    )
+    assert hyb_model._horizonkv_info["gated_q_proj"] is True
+    hc_short = hyb_model.make_cache()
+    try:
+        assert isinstance(hc_short[0], ArraysCache)
+        assert isinstance(hc_short[1], HorizonGQACache)
+        assert isinstance(hc_short[2], ArraysCache)
+
+        lw_hyb_short = prefill_gqa_layerwise_l4(
+            hyb_model, toks_short, hc_short, chunk_q=24, kv_proj_chunk=12
+        )
+        mx.eval(lw_hyb_short)
+        assert lw_hyb_short.shape == (1, 1, 128)
+        assert hc_short[1].offset == 24
+        assert not hc_short[0].empty() and not hc_short[2].empty()
+        hyb_diff = float(mx.max(mx.abs(lw_hyb_short.astype(mx.float32) - stock_hyb_short.astype(mx.float32))).item())
+        assert hyb_diff < 1e-3, f"Qwen3.5 hybrid short-context layerwise drift={hyb_diff}"
+        assert int(mx.argmax(lw_hyb_short[0, 0]).item()) == int(mx.argmax(stock_hyb_short[0, 0]).item())
+    finally:
+        close_cache(hc_short)
+
+    # Long context T=96 on Qwen3.5 hybrid with hot_window=16, NVMe + AES-256-GCM + sector_align=True
+    attach(
+        hyb_model,
+        nvme_dir=tmp_path / "hyb_long_nvme",
+        hot_window=16,
+        l2_slots=8,
+        l4_frac=1.0,
+        refresh_interval=4,
+        sector_align=True,
+        encrypt_l4=True,
+        encryption_key=key,
+    )
+    hc_long = hyb_model.make_cache()
+    hc_reloaded = None
+    try:
+        lw_hyb_long = prefill_gqa_layerwise_l4(
+            hyb_model, toks_long, hc_long, chunk_q=16, kv_proj_chunk=24
+        )
+        mx.eval(lw_hyb_long)
+        assert lw_hyb_long.shape == (1, 1, 128)
+        hyb_long_diff = float(mx.max(mx.abs(lw_hyb_long.astype(mx.float32) - stock_hyb_long.astype(mx.float32))).item())
+        assert hyb_long_diff < 1e-3, f"Qwen3.5 hybrid long-context layerwise drift={hyb_long_diff}"
+        assert int(mx.argmax(lw_hyb_long[0, 0]).item()) == int(mx.argmax(stock_hyb_long[0, 0]).item())
+        st_hyb = cache_stats(hc_long)
+        assert st_hyb["offset"] == 96
+        assert st_hyb["dropped_kv_tokens"] == 0
+        assert st_hyb["l4_nvme_bytes"] > 0
+        assert st_hyb["l4_host_bytes"] < 8 * 1024
+        for arch in hc_long[1].layer_state.l4_archives:
+            assert arch is not None and arch._sorted is True
+            assert arch.n_tok == 96 - hc_long[1].layer_state.SINK - 16
+            assert arch._disk_blk_bytes % 4096 == 0
+
+        sdir_hyb = horizonkv.save_session(hc_long, tmp_path / "hyb_sess", encryption_key=key)
+        hc_reloaded = horizonkv.load_session(sdir_hyb, encryption_key=key)
+        assert isinstance(hc_reloaded[0], ArraysCache)
+        assert isinstance(hc_reloaded[1], HorizonGQACache)
+        assert isinstance(hc_reloaded[2], ArraysCache)
+
+        # Two consecutive decode steps verifying live vs cold-resumed exact parity!
+        for tok_val in (17, 42):
+            step_in = mx.array([[tok_val]], dtype=mx.int32)
+            yh_live = hyb_model(step_in, cache=hc_long)
+            yh_res = hyb_model(step_in, cache=hc_reloaded)
+            mx.eval(yh_live, yh_res)
+            h_dec_diff = float(mx.max(mx.abs(yh_live.astype(mx.float32) - yh_res.astype(mx.float32))).item())
+            assert h_dec_diff < 1e-4, f"Hybrid post-save/load decode mismatch={h_dec_diff}"
+    finally:
+        close_cache(hc_long)
+        if hc_reloaded is not None:
+            close_cache(hc_reloaded)
+
+
+def test_universal_prefill_auto_routing_gqa_and_mla(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify `horizonkv.attach.prefill(..., mode='auto'|'layerwise'|'streaming')` routing on GQA & MLA."""
+    import importlib
+    from horizonkv.attach import prefill
+
+    attach_mod = importlib.import_module("horizonkv.attach")
+
+    # --- 1. GQA routing (1D list & 2D mx.array, auto short vs auto long, layerwise, streaming, invalid mode) ---
+    mx.random.seed(33)
+    gqa_model = _make_standard_gqa_lm(gemma_style_layer1=False)
+    mx.eval(gqa_model.parameters())
+    attach(gqa_model, nvme_dir=tmp_path / "route_gqa", hot_window=16, l2_slots=8, l4_frac=1.0)
+
+    calls = {"gqa_lw": 0, "mla_lw": 0}
+    real_gqa_lw = attach_mod.prefill_gqa_layerwise_l4
+    real_mla_lw = attach_mod.prefill_mla_layerwise_l4
+
+    def _spy_gqa_lw(*args, **kwargs):
+        calls["gqa_lw"] += 1
+        return real_gqa_lw(*args, **kwargs)
+
+    def _spy_mla_lw(*args, **kwargs):
+        calls["mla_lw"] += 1
+        return real_mla_lw(*args, **kwargs)
+
+    monkeypatch.setattr(attach_mod, "prefill_gqa_layerwise_l4", _spy_gqa_lw)
+    monkeypatch.setattr(attach_mod, "prefill_mla_layerwise_l4", _spy_mla_lw)
+
+    # Reject invalid mode
+    c_err = gqa_model.make_cache()
+    try:
+        with pytest.raises(ValueError, match="Invalid prefill mode"):
+            prefill(gqa_model, [1, 2, 3], c_err, mode="bogus")
+    finally:
+        close_cache(c_err)
+
+    # GQA auto with T=12 <= hot_window=16 -> streaming (does NOT invoke layerwise)
+    c1 = gqa_model.make_cache()
+    try:
+        out_short = prefill(gqa_model, list(range(12)), c1, mode="auto", q_chunk=8)
+        assert out_short.shape == (1, 1, 128)
+        assert c1[0].offset == 12
+        assert calls["gqa_lw"] == 0
+        # Multi-turn continuation on non-fresh cache with mode="auto" -> streaming even if T > hot_window
+        out_cont = prefill(gqa_model, list(range(20)), c1, mode="auto", q_chunk=8)
+        assert out_cont.shape == (1, 1, 128)
+        assert c1[0].offset == 32
+        assert calls["gqa_lw"] == 0
+    finally:
+        close_cache(c1)
+
+    # GQA auto with T=40 > hot_window=16 on fresh cache -> layerwise!
+    c2 = gqa_model.make_cache()
+    try:
+        out_auto = prefill(gqa_model, list(range(40)), c2, mode="auto", q_chunk=16)
+        assert out_auto.shape == (1, 1, 128)
+        assert c2[0].offset == 40
+        assert calls["gqa_lw"] == 1
+        assert all(a._sorted for a in c2[0].layer_state.l4_archives if a is not None)
+    finally:
+        close_cache(c2)
+
+    # GQA explicit mode="layerwise" even when T <= hot_window -> layerwise!
+    c3 = gqa_model.make_cache()
+    try:
+        out_lw = prefill(gqa_model, mx.array([list(range(10))], dtype=mx.int32), c3, mode="layerwise", q_chunk=8)
+        assert out_lw.shape == (1, 1, 128)
+        assert c3[0].offset == 10
+        assert calls["gqa_lw"] == 2
+    finally:
+        close_cache(c3)
+
+    # GQA explicit mode="streaming" even when T > hot_window -> streaming!
+    c4 = gqa_model.make_cache()
+    try:
+        out_st = prefill(gqa_model, list(range(40)), c4, mode="streaming", q_chunk=16)
+        assert out_st.shape == (1, 1, 128)
+        assert c4[0].offset == 40
+        assert calls["gqa_lw"] == 2
+    finally:
+        close_cache(c4)
+
+    # --- 2. MLA routing (full LM-style MLA model with embed_tokens + norm + lm_head) ---
+    class _TinyMLALM(nn.Module):
+        def __init__(self, vocab: int = 128, hidden: int = 64, num_heads: int = 4, d_c: int = 32, d_nope: int = 16, d_pe: int = 16, d_v: int = 16):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, hidden)
+
+            class _Attn(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.num_heads = num_heads
+                    self.q_lora_rank = None
+                    self.kv_lora_rank = d_c
+                    self.qk_nope_head_dim = d_nope
+                    self.qk_rope_head_dim = d_pe
+                    self.v_head_dim = d_v
+                    self.q_head_dim = d_nope + d_pe
+                    self.scale = self.q_head_dim ** -0.5
+                    self.q_proj = nn.Linear(hidden, num_heads * self.q_head_dim, bias=False)
+                    self.kv_a_proj_with_mqa = nn.Linear(hidden, d_c + d_pe, bias=False)
+                    self.kv_a_layernorm = nn.RMSNorm(d_c)
+                    self.kv_b_proj = nn.Linear(d_c, num_heads * (d_nope + d_v), bias=False)
+                    self.o_proj = nn.Linear(num_heads * d_v, hidden, bias=False)
+                    self.rope = nn.RoPE(d_pe, traditional=True)
+
+                def __call__(self, x, mask=None, cache=None):
+                    B, L, _ = x.shape
+                    q = self.q_proj(x).reshape(B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
+                    q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
+                    ckv, k_pe = mx.split(self.kv_a_proj_with_mqa(x), [self.kv_lora_rank], axis=-1)
+                    k_pe = k_pe.reshape(B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
+                    kv = self.kv_b_proj(self.kv_a_layernorm(ckv)).reshape(B, L, self.num_heads, -1).transpose(0, 2, 1, 3)
+                    k_nope, values = mx.split(kv, [self.qk_nope_head_dim], axis=-1)
+                    q_pe = self.rope(q_pe)
+                    k_pe = mx.repeat(self.rope(k_pe), self.num_heads, axis=1)
+                    out = mx.fast.scaled_dot_product_attention(
+                        mx.concatenate([q_nope, q_pe], axis=-1),
+                        mx.concatenate([k_nope, k_pe], axis=-1),
+                        values,
+                        scale=self.scale,
+                        mask="causal" if L > 1 else None,
+                    )
+                    return self.o_proj(out.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+            class _Layer(nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.input_layernorm = nn.RMSNorm(hidden)
+                    self.self_attn = _Attn()
+                    self.post_attention_layernorm = nn.RMSNorm(hidden)
+                    self.mlp = nn.Linear(hidden, hidden, bias=False)
+
+                def __call__(self, x, mask=None, cache=None):
+                    h = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+                    return h + self.mlp(self.post_attention_layernorm(h))
+
+            self.layers = [_Layer(), _Layer()]
+            self.norm = nn.RMSNorm(hidden)
+            self.lm_head = nn.Linear(hidden, vocab, bias=False)
+
+        def __call__(self, inputs: mx.array, cache=None):
+            h = self.embed_tokens(inputs)
+            if cache is None:
+                cache = [None] * len(self.layers)
+            for layer, c in zip(self.layers, cache):
+                h = layer(h, mask=c.make_mask(h.shape[1]) if c is not None else "causal", cache=c)
+            return self.lm_head(self.norm(h))
+
+    mx.random.seed(44)
+    mla_model = _TinyMLALM()
+    mla_model.set_dtype(mx.bfloat16)
+    mx.eval(mla_model.parameters())
+    stock_mla_48 = mla_model(mx.array([list(range(48))], dtype=mx.int32))[:, -1:, :]
+    mx.eval(stock_mla_48)
+    assert detect_architecture(mla_model) == "mla"
+    attach(mla_model, nvme_dir=tmp_path / "route_mla", hot_window=16, refresh_interval=4)
+
+    # MLA auto with T=48 > hot_window=16 -> invokes prefill_mla_layerwise_l4 with zero drift!
+    mc_auto = mla_model.make_cache()
+    try:
+        out_mla_auto = prefill(mla_model, list(range(48)), mc_auto, mode="auto", q_chunk=16)
+        assert out_mla_auto.shape == (1, 1, 128)
+        assert mc_auto[0].offset == 48
+        assert calls["mla_lw"] == 1
+        mla_diff = float(mx.max(mx.abs(out_mla_auto.astype(mx.float32) - stock_mla_48.astype(mx.float32))).item())
+        assert mla_diff < 1e-3, f"MLA auto layerwise drift={mla_diff}"
+    finally:
+        close_cache(mc_auto)
+
+    # MLA explicit mode="layerwise" with T=10 <= hot_window -> invokes prefill_mla_layerwise_l4!
+    mc_lw = mla_model.make_cache()
+    try:
+        out_mla_lw = prefill(mla_model, mx.array([list(range(10))], dtype=mx.int32), mc_lw, mode="layerwise", q_chunk=8)
+        assert out_mla_lw.shape == (1, 1, 128)
+        assert mc_lw[0].offset == 10
+        assert calls["mla_lw"] == 2
+    finally:
+        close_cache(mc_lw)
+
+    # MLA explicit mode="streaming" with T=48 > hot_window -> does NOT invoke layerwise!
+    mc_st = mla_model.make_cache()
+    try:
+        out_mla_st = prefill(mla_model, list(range(48)), mc_st, mode="streaming", q_chunk=16)
+        assert out_mla_st.shape == (1, 1, 128)
+        assert mc_st[0].offset == 48
+        assert calls["mla_lw"] == 2
+    finally:
+        close_cache(mc_st)
+
+
+def test_cli_prefill_mode_flag(tmp_path: Path):
+    """Verify `--prefill-mode` parses cleanly on `run`, `chat`, `serve`, `wrap` with default `'auto'`,
+    and `_maybe_layerwise_prefill_prefix` triggers zero-drift prefill only when eligible.
+    """
+    from horizonkv.cli import _maybe_layerwise_prefill_prefix, build_parser
+
+    parser = build_parser()
+    sub_choices = next(a for a in parser._actions if a.dest == "command").choices
+    for sub in ("run", "chat", "serve", "wrap"):
+        pm_action = next(a for a in sub_choices[sub]._actions if a.dest == "prefill_mode")
+        assert pm_action.default == "auto"
+        assert tuple(pm_action.choices) == ("auto", "layerwise", "streaming")
+
+    # Parse defaults and explicit modes across all 4 subcommands
+    assert parser.parse_args(["run", "m", "-p", "hi"]).prefill_mode == "auto"
+    assert parser.parse_args(["run", "m", "-p", "hi", "--prefill-mode", "layerwise"]).prefill_mode == "layerwise"
+    assert parser.parse_args(["chat", "m", "--prefill-mode", "streaming"]).prefill_mode == "streaming"
+    assert parser.parse_args(["serve", "m", "--prefill-mode", "layerwise"]).prefill_mode == "layerwise"
+    assert parser.parse_args(["wrap", "--prefill-mode", "streaming", "--", "echo", "ok"]).prefill_mode == "streaming"
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "m", "-p", "hi", "--prefill-mode", "invalid_mode"])
+
+    # build_wrap_env cleanly propagates HKV_PREFILL_MODE
+    env = build_wrap_env(prefill_mode="layerwise", base_env={"PATH": ""})
+    assert env["HKV_PREFILL_MODE"] == "layerwise"
+
+    # End-to-end check of `_maybe_layerwise_prefill_prefix` used by `_cmd_run` & `_cmd_chat`
+    mx.random.seed(55)
+    m = _make_standard_gqa_lm(gemma_style_layer1=False)
+    mx.eval(m.parameters())
+    attach(m, nvme_dir=tmp_path / "cli_lw", hot_window=16, l2_slots=8, l4_frac=1.0)
+    args_auto = parser.parse_args(["run", "m", "-p", "hi", "--hot-window", "16", "--prefill-step-size", "16"])
+    args_stream = parser.parse_args(
+        ["run", "m", "-p", "hi", "--hot-window", "16", "--prefill-step-size", "16", "--prefill-mode", "streaming"]
+    )
+
+    prompt_ids = list(range(40))
+    cs = m.make_cache()
+    try:
+        # streaming mode skips layerwise prefill and returns full prompt_ids
+        rem_s, n_pre_s, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_stream)
+        assert rem_s == prompt_ids and n_pre_s == 0 and cs[0].offset == 0
+
+        # auto mode with len=40 > hot_window+1=17 runs layerwise prefill on prompt_ids[:-1] and returns [prompt_ids[-1]]
+        rem_a, n_pre_a, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_auto)
+        assert rem_a == [prompt_ids[-1]]
+        assert n_pre_a == 39
+        assert cs[0].offset == 39
+
+        # Second call on non-fresh cache (offset=39) skips layerwise prefill!
+        rem_2, n_pre_2, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_auto)
+        assert rem_2 == prompt_ids and n_pre_2 == 0
+    finally:
+        close_cache(cs)

@@ -36,10 +36,14 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from palimpsest.mlx_x0.admission_gate import build_l1_exit_features
 from palimpsest.mlx_x0.engine import (
     X0Config,
     X0LayerParams,
     X0LayerState,
+    _inverse_rope,
+    _l2_norm,
+    _span_max_pool_1d,
     extract_rope_inv_freq,
     make_default_layer_params,
 )
@@ -738,6 +742,482 @@ def extract_layer_inv_freq(attn: nn.Module, head_dim: int) -> Optional[mx.array]
         return extract_rope_inv_freq(rope, head_dim)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Zero-Drift Universal Layerwise Flash L4 Prefill (Standard GQA, Gated GQA, Hybrid)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_gqa_inner_and_layers(model: Any) -> tuple[Any, list[nn.Module]]:
+    """Resolve the inner backbone holding `(embed_tokens, layers, norm)` across MLX model wrappers."""
+    candidates = [
+        model,
+        getattr(model, "model", None),
+        getattr(model, "language_model", None),
+        getattr(getattr(model, "model", None), "language_model", None),
+        getattr(getattr(model, "language_model", None), "model", None),
+    ]
+    for obj in candidates:
+        if obj is not None:
+            layers = getattr(obj, "layers", None)
+            if layers is not None and getattr(obj, "embed_tokens", None) is not None:
+                return obj, list(layers)
+    for obj in candidates:
+        if obj is not None:
+            layers = getattr(obj, "layers", None)
+            if layers is not None:
+                return obj, list(layers)
+    inner = getattr(model, "model", model)
+    return inner, list(getattr(inner, "layers", []))
+
+
+def _is_gemma_embedding_scaled(model: Any, inner: Any) -> bool:
+    for obj in (inner, model):
+        if obj is None:
+            continue
+        if "gemma" in type(obj).__name__.lower():
+            return True
+        args = getattr(obj, "args", None)
+        mt = getattr(args, "model_type", None) if args is not None else None
+        if isinstance(mt, str) and "gemma" in mt.lower():
+            return True
+    return False
+
+
+def _clip_residual_fp16(x: mx.array, y: mx.array) -> mx.array:
+    if x.dtype != mx.float16:
+        return x + y
+    bound = mx.finfo(mx.float16).max
+    return mx.clip(x.astype(mx.float32) + y.astype(mx.float32), -bound, bound).astype(mx.float16)
+
+
+def _is_recurrent_or_ssm_layer(layer: Any, cache: Any) -> bool:
+    if getattr(layer, "is_linear", False) or hasattr(layer, "linear_attn"):
+        return True
+    if getattr(layer, "layer_type", None) in ("linear_attention", "mamba", "ssm", "recurrent"):
+        return True
+    if cache is not None and hasattr(cache, "cache") and isinstance(cache.cache, list) and not hasattr(cache, "keys"):
+        return True
+    return False
+
+
+def _make_non_hkv_layer_mask(layer: Any, inner: Any, cache: Any, seq_len: int) -> Any:
+    """Compute exact per-tile mask for non-HorizonKV layers (DeltaNet/SSM, sliding-window, or standard KVCache)."""
+    if _is_recurrent_or_ssm_layer(layer, cache):
+        if cache is not None and hasattr(cache, "make_mask"):
+            return cache.make_mask(seq_len)
+        return None
+    if seq_len <= 1:
+        if cache is not None and hasattr(cache, "make_mask"):
+            try:
+                return cache.make_mask(seq_len)
+            except TypeError:
+                return None
+        return None
+
+    attn = getattr(layer, "self_attn", None)
+    orig_attn = getattr(attn, "_orig", attn) if attn is not None else None
+    need_array = bool(getattr(orig_attn, "attn_logit_softcapping", None))
+    is_sliding = bool(
+        getattr(layer, "use_sliding", False)
+        or getattr(layer, "is_sliding", False)
+        or getattr(layer, "layer_type", None) in ("sliding_attention", "local_attention")
+    )
+    win_sz: Optional[int] = None
+    if is_sliding:
+        for obj in (layer, orig_attn, inner):
+            if obj is None:
+                continue
+            w = getattr(obj, "sliding_window", None) or getattr(obj, "window_size", None)
+            if w is not None:
+                win_sz = int(w)
+                break
+
+    if cache is not None and hasattr(cache, "make_mask"):
+        try:
+            if win_sz is not None:
+                return cache.make_mask(seq_len, return_array=need_array, window_size=win_sz)
+            if need_array:
+                return cache.make_mask(seq_len, return_array=True)
+            return cache.make_mask(seq_len)
+        except TypeError:
+            return cache.make_mask(seq_len)
+    return "causal"
+
+
+def prefill_gqa_layerwise_l4(
+    model: nn.Module,
+    input_ids: mx.array,
+    caches: list[Any],
+    *,
+    chunk_q: int = 2048,
+    kv_proj_chunk: int = 4096,
+) -> mx.array:
+    """Zero-drift Layer-by-Layer Flash L4 Prefill for ALL GQA & Hybrid MLX models.
+
+    Computes exact causal Metal SDPA one layer at a time so only ONE layer's transient
+    `(K_l, V_l)` buffer is ever live on GPU (~1/L of stock KV!), directly populates each
+    `HorizonGQACache` (`L0` sinks, `L1_hot`, optional `L1_med`, chronological int8 `L4`
+    archives on RAM/NVMe/sector-aligned/AES-256-GCM, and `L2_ep` on non-L4 groups) with
+    zero array slices pinning `K_l`/`V_l`, and runs non-HorizonKV hybrid layers (e.g.,
+    Qwen3.5/Qwen3-Next `GatedDeltaNet` `ArraysCache` or sliding-window `RotatingKVCache`)
+    in exact causal chunks. Returns last-token logits of shape `(1, 1, V)`.
+    """
+    if input_ids.ndim != 2:
+        raise ValueError(f"Expected 2D input_ids of shape (1, T), got shape {tuple(input_ids.shape)}")
+    if int(input_ids.shape[0]) != 1:
+        raise NotImplementedError(
+            f"prefill_gqa_layerwise_l4 currently supports batch_size == 1 only; received batch_size={int(input_ids.shape[0])}"
+        )
+    T = int(input_ids.shape[1])
+    if T <= 0:
+        raise ValueError("prefill_gqa_layerwise_l4 requires non-empty input_ids (T >= 1).")
+    chunk_q = int(chunk_q)
+    kv_proj_chunk = int(kv_proj_chunk)
+    if chunk_q <= 0 or kv_proj_chunk <= 0:
+        raise ValueError(f"chunk_q ({chunk_q}) and kv_proj_chunk ({kv_proj_chunk}) must be >= 1.")
+
+    inner, layers = _resolve_gqa_inner_and_layers(model)
+    n_layers = len(layers)
+    if len(caches) != n_layers:
+        raise ValueError(f"Expected {n_layers} caches for {n_layers} layers, got {len(caches)}")
+    for li, c in enumerate(caches):
+        if c is None:
+            continue
+        if isinstance(c, HorizonGQACache):
+            if c.offset != 0:
+                raise ValueError(
+                    f"prefill_gqa_layerwise_l4 requires fresh empty caches (all offset == 0); "
+                    f"layer {li} HorizonGQACache has offset={c.offset}."
+                )
+        else:
+            off = getattr(c, "offset", 0)
+            if isinstance(off, int) and off != 0:
+                raise ValueError(
+                    f"prefill_gqa_layerwise_l4 requires fresh empty caches (all offset == 0); "
+                    f"layer {li} {type(c).__name__} has offset={off}."
+                )
+            empty_fn = getattr(c, "empty", None)
+            if callable(empty_fn) and not empty_fn():
+                raise ValueError(
+                    f"prefill_gqa_layerwise_l4 requires fresh empty caches; "
+                    f"layer {li} {type(c).__name__} is non-empty."
+                )
+
+    h = inner.embed_tokens(input_ids)
+    if _is_gemma_embedding_scaled(model, inner):
+        args_obj = getattr(inner, "args", None) or getattr(model, "args", None)
+        h_sz = getattr(args_obj, "hidden_size", None) if args_obj is not None else None
+        if h_sz is not None:
+            h = h * mx.array(float(h_sz) ** 0.5, mx.bfloat16).astype(h.dtype)
+    mx.eval(h)
+
+    for li, layer in enumerate(layers):
+        cache = caches[li]
+        if isinstance(cache, HorizonGQACache):
+            st = cache.layer_state
+            if st.l2_bits != 8:
+                raise ValueError(
+                    f"prefill_gqa_layerwise_l4 requires 8-bit L2/L4 quantization, got l2_bits={st.l2_bits}"
+                )
+            raw_attn = layer.self_attn
+            attn = raw_attn._orig if isinstance(raw_attn, HorizonGQAAttention) else raw_attn
+            n_q, n_kv, d_h = cache.n_q, cache.n_kv, cache.head_dim
+            is_gated = is_qwen3_5_gated_gqa_attention(attn)
+            has_qkv = hasattr(attn, "qkv_proj")
+            rope = getattr(attn, "rope", None)
+            k_norm = getattr(attn, "k_norm", None)
+            q_norm = getattr(attn, "q_norm", None)
+            in_norm = getattr(layer, "input_layernorm", None)
+            post_attn_norm = getattr(layer, "post_attention_layernorm", None)
+            pre_ffn_norm = getattr(layer, "pre_feedforward_layernorm", None)
+            post_ffn_norm = getattr(layer, "post_feedforward_layernorm", None)
+            ffn = (
+                getattr(layer, "mlp", None)
+                or getattr(layer, "block_sparse_moe", None)
+                or getattr(layer, "feed_forward", None)
+            )
+            use_clip_res = bool(pre_ffn_norm is not None and h.dtype == mx.float16)
+            attn_scale = float(getattr(attn, "scale", d_h**-0.5))
+            act_dtype = h.dtype
+
+            # 1. Build transient layer K_l, V_l in kv_proj_chunk slices (only 1/L of full KV on GPU!)
+            k_chunks: list[mx.array] = []
+            v_chunks: list[mx.array] = []
+            for c0 in range(0, T, kv_proj_chunk):
+                c1 = min(c0 + kv_proj_chunk, T)
+                Lc = c1 - c0
+                hc = h[:, c0:c1, :]
+                x = in_norm(hc) if in_norm is not None else hc
+                if is_gated:
+                    kc_raw = attn.k_proj(x).reshape(1, Lc, n_kv, d_h)
+                    vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                elif has_qkv:
+                    qkv = attn.qkv_proj(x)
+                    q_end = n_q * d_h
+                    k_end = q_end + n_kv * d_h
+                    _, kc_flat, vc_flat = mx.split(qkv, [q_end, k_end], axis=-1)
+                    kc_raw = kc_flat.reshape(1, Lc, n_kv, d_h)
+                    vc = vc_flat.reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                else:
+                    kc_raw = attn.k_proj(x).reshape(1, Lc, n_kv, d_h)
+                    vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                if k_norm is not None:
+                    kc_raw = k_norm(kc_raw)
+                kc_t = kc_raw.transpose(0, 2, 1, 3)  # (1, n_kv, Lc, d_h)
+                kc = rope(kc_t, offset=c0) if rope is not None else kc_t
+                mx.eval(kc, vc)
+                k_chunks.append(kc)
+                v_chunks.append(vc)
+            K_l = k_chunks[0] if len(k_chunks) == 1 else mx.concatenate(k_chunks, axis=2)  # (1, n_kv, T, d_h)
+            V_l = v_chunks[0] if len(v_chunks) == 1 else mx.concatenate(v_chunks, axis=2)  # (1, n_kv, T, d_h)
+            del k_chunks, v_chunks
+            mx.eval(K_l, V_l)
+
+            # 2. Populate L0 sinks, L1_hot ring, L1_med with explicit copies (ZERO slices pinning K_l/V_l!)
+            n_sk = min(st.SINK, T)
+            n_rg = min(st.W, T)
+            rg_start = T - n_rg
+            med_end = max(0, rg_start)
+            med_start = max(0, med_end - st.W_med) if st.W_med > 0 else med_end
+            n_med = med_end - med_start
+
+            if n_sk > 0:
+                st.sink_k = mx.array(np.array(K_l[0, :, :n_sk, :].astype(mx.float32)), dtype=st.sdtype)
+                st.sink_v = mx.array(np.array(V_l[0, :, :n_sk, :].astype(mx.float32)), dtype=st.sdtype)
+                if n_sk < st.SINK:
+                    pad_z = mx.zeros((n_kv, st.SINK - n_sk, d_h), dtype=st.sdtype)
+                    st.sink_k = mx.concatenate([st.sink_k, pad_z], axis=1)
+                    st.sink_v = mx.concatenate([st.sink_v, pad_z], axis=1)
+            else:
+                st.sink_k = mx.zeros((n_kv, st.SINK, d_h), dtype=st.sdtype)
+                st.sink_v = mx.zeros((n_kv, st.SINK, d_h), dtype=st.sdtype)
+            st.n_sink = n_sk
+
+            if n_rg > 0:
+                st.ring_k = mx.array(np.array(K_l[0, :, rg_start:T, :].astype(mx.float32)), dtype=st.sdtype)
+                st.ring_v = mx.array(np.array(V_l[0, :, rg_start:T, :].astype(mx.float32)), dtype=st.sdtype)
+            else:
+                st.ring_k = mx.zeros((n_kv, 0, d_h), dtype=st.sdtype)
+                st.ring_v = mx.zeros((n_kv, 0, d_h), dtype=st.sdtype)
+            st.ring_pos = mx.arange(rg_start, T, dtype=mx.int32)
+            st.ring_ep = mx.zeros((n_kv, n_rg), dtype=mx.float32)
+            st.ring_hh = mx.zeros((n_kv, n_rg), dtype=mx.float32)
+
+            if st.W_med > 0 and n_med > 0:
+                mk_f = K_l[0, :, med_start:med_end, :].astype(mx.float32)
+                mv_f = V_l[0, :, med_start:med_end, :].astype(mx.float32)
+                mks = mx.clip(mx.max(mx.abs(mk_f), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
+                mk = mx.clip(mx.round(mk_f / mks.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+                mvs = mx.clip(mx.max(mx.abs(mv_f), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
+                mv = mx.clip(mx.round(mv_f / mvs.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+                mx.eval(mk, mv, mks, mvs)
+                st.med_k = mx.array(np.array(mk), dtype=mx.int8)
+                st.med_v = mx.array(np.array(mv), dtype=mx.int8)
+                st.med_ks = mx.array(np.array(mks), dtype=mx.float16)
+                st.med_vs = mx.array(np.array(mvs), dtype=mx.float16)
+                st.med_pos = mx.arange(med_start, med_end, dtype=mx.int32)
+                st.med_ep = mx.zeros((n_kv, n_med), dtype=mx.float32)
+                st.med_hh = mx.zeros((n_kv, n_med), dtype=mx.float32)
+
+            # 3. Spill chronological [st.SINK .. med_start) int8 K/V into L4 archives & populate L2_ep on non-L4 groups
+            mid_lo = st.SINK
+            mid_hi = med_start
+            if mid_hi > mid_lo:
+                has_non_l4_ep = any(
+                    (st.l4_archives[g] is None and st.K_ep_g[g] > 0) for g in range(n_kv)
+                )
+                for b0 in range(mid_lo, mid_hi, 8192):
+                    b1 = min(b0 + 8192, mid_hi)
+                    M = b1 - b0
+                    kf = K_l[0, :, b0:b1, :].astype(mx.float32)
+                    vf = V_l[0, :, b0:b1, :].astype(mx.float32)
+                    ks_c = mx.clip(mx.max(mx.abs(kf), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
+                    ki_c = mx.clip(mx.round(kf / ks_c.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+                    vs_c = mx.clip(mx.max(mx.abs(vf), axis=-1, keepdims=True) / 127.0, 6e-8, 65504.0).astype(mx.float16)
+                    vi_c = mx.clip(mx.round(vf / vs_c.astype(mx.float32)), -127.0, 127.0).astype(mx.int8)
+                    mx.eval(ki_c, ks_c, vi_c, vs_c)
+
+                    pos_blk = np.arange(b0, b1, dtype=np.int32)
+                    ki_np = np.array(ki_c)
+                    ks_np = np.array(ks_c)[:, :, 0]
+                    vi_np = np.array(vi_c)
+                    vs_np = np.array(vs_c)[:, :, 0]
+                    for g in range(n_kv):
+                        arch = st.l4_archives[g]
+                        if arch is not None:
+                            arch.append_evicted(ki_np[g], vi_np[g], ks_np[g], vs_np[g], pos_blk)
+
+                    if has_non_l4_ep:
+                        p_sub = mx.arange(b0, b1, dtype=mx.int32)
+                        k_raw_sub = (
+                            _inverse_rope(kf, p_sub, st._inv_freq)
+                            if (rope is not None and st._inv_freq is not None)
+                            else kf
+                        )
+                        if st.use_gate_v2:
+                            feats_v2 = build_l1_exit_features(k_raw_sub, vf, M)
+                            sc_all = st.params.adm_gate.score(feats_v2)  # (n_kv, M)
+                        else:
+                            sc_parts: list[mx.array] = []
+                            for sb0 in range(0, M, 256):
+                                sb1 = min(sb0 + 256, M)
+                                k_sb = k_raw_sub[:, sb0:sb1, :]
+                                sc_parts.append(st._compute_novelty(k_sb))
+                                if st.cfg.nov_mode == "kept":
+                                    bsz = st.cfg.bank_size
+                                    head_sz = bsz // 4
+                                    tail_sz = bsz - head_sz
+                                    kn = _l2_norm(k_sb).astype(mx.bfloat16)
+                                    prev = st._bank_raw_k
+                                    if prev.shape[1] == 0:
+                                        st._bank_raw_k = kn[:, -min(sb1 - sb0, bsz) :, :]
+                                    elif prev.shape[1] + (sb1 - sb0) <= bsz:
+                                        st._bank_raw_k = mx.concatenate([prev, kn], axis=1)
+                                    else:
+                                        head = prev[:, :head_sz, :]
+                                        tail = mx.concatenate([prev[:, head_sz:, :], kn], axis=1)[:, -tail_sz:, :]
+                                        st._bank_raw_k = mx.concatenate([head, tail], axis=1)
+                            sc_all = sc_parts[0] if len(sc_parts) == 1 else mx.concatenate(sc_parts, axis=1)
+
+                        for g in range(n_kv):
+                            n_ep = st.K_ep_g[g]
+                            if st.l4_archives[g] is not None or n_ep <= 0:
+                                continue
+                            sc_g = (
+                                _span_max_pool_1d(sc_all[g], st.cfg.span_pool_k, right_decay=st.cfg.span_pool_alpha)
+                                if st.cfg.span_pool_k > 1
+                                else sc_all[g]
+                            )
+                            cand_k = mx.concatenate([st.ep_k[g], ki_c[g]], axis=0)
+                            cand_v = mx.concatenate([st.ep_v[g], vi_c[g]], axis=0)
+                            cand_ks = mx.concatenate([st.ep_ks[g], ks_c[g]], axis=0)
+                            cand_vs = mx.concatenate([st.ep_vs[g], vs_c[g]], axis=0)
+                            cand_pos = mx.concatenate([st.ep_pos[g], p_sub], axis=0)
+                            cand_sc = mx.concatenate([st.ep_score[g], sc_g], axis=0)
+                            order = mx.argpartition(-cand_sc, n_ep)[:n_ep]
+                            st.ep_k[g] = cand_k[order]
+                            st.ep_v[g] = cand_v[order]
+                            st.ep_ks[g] = cand_ks[order]
+                            st.ep_vs[g] = cand_vs[order]
+                            st.ep_pos[g] = cand_pos[order]
+                            st.ep_score[g] = cand_sc[order]
+
+            st.t = T
+            cache.offset = T
+            st._l2_dirty = True
+            st._l4_cache = None
+            st._l4_cache_pos_sets = [set() for _ in range(n_kv)]
+            st._l4_cache_age = 0
+            mx.eval(*st.eval_tensors())
+
+            # 4. Exact causal Flash-SDPA + residual + MLP in chunk_q tiles, then free K_l/V_l immediately!
+            # On the final layer, only the final tile ending at T is needed for final norm + lm_head
+            # (cache is already populated), preserving the exact Steel FlashAttention tile dispatch.
+            tile_ranges = [(max(0, T - chunk_q), T)] if li == n_layers - 1 else [
+                (s0, min(s0 + chunk_q, T)) for s0 in range(0, T, chunk_q)
+            ]
+            h_next_chunks: list[mx.array] = []
+            for s0, s1 in tile_ranges:
+                L_c = s1 - s0
+                hc = h[:, s0:s1, :]
+                x = in_norm(hc) if in_norm is not None else hc
+
+                gate: Optional[mx.array] = None
+                if is_gated:
+                    q_proj_out = attn.q_proj(x)
+                    qc_raw, gate = mx.split(q_proj_out.reshape(1, L_c, n_q, 2 * d_h), 2, axis=-1)
+                    gate = gate.reshape(1, L_c, n_q * d_h)
+                elif has_qkv:
+                    qkv = attn.qkv_proj(x)
+                    qc_raw = qkv[..., : n_q * d_h].reshape(1, L_c, n_q, d_h)
+                else:
+                    qc_raw = attn.q_proj(x).reshape(1, L_c, n_q, d_h)
+
+                if q_norm is not None:
+                    qc_raw = q_norm(qc_raw)
+                qs = qc_raw.transpose(0, 2, 1, 3)  # (1, n_q, L_c, d_h)
+                if rope is not None:
+                    qs = rope(qs, offset=s0)
+
+                o = mx.fast.scaled_dot_product_attention(
+                    qs,
+                    K_l[:, :, :s1, :],
+                    V_l[:, :, :s1, :],
+                    scale=attn_scale,
+                    mask="causal" if L_c > 1 else None,
+                )
+                out = o.transpose(0, 2, 1, 3).reshape(1, L_c, n_q * d_h).astype(act_dtype)
+                if gate is not None:
+                    out = (out * mx.sigmoid(gate)).astype(act_dtype)
+                attn_out = attn.o_proj(out)
+
+                if pre_ffn_norm is not None:
+                    if post_attn_norm is not None:
+                        attn_out = post_attn_norm(attn_out)
+                    h_res = _clip_residual_fp16(hc, attn_out) if use_clip_res else (hc + attn_out)
+                    if ffn is not None:
+                        ffn_out = ffn(pre_ffn_norm(h_res))
+                        if post_ffn_norm is not None:
+                            ffn_out = post_ffn_norm(ffn_out)
+                        h_out = _clip_residual_fp16(h_res, ffn_out) if use_clip_res else (h_res + ffn_out)
+                    else:
+                        h_out = h_res
+                else:
+                    h_res = hc + attn_out
+                    if ffn is not None:
+                        ffn_in = post_attn_norm(h_res) if post_attn_norm is not None else h_res
+                        ffn_out = ffn(ffn_in)
+                        if post_ffn_norm is not None:
+                            ffn_out = post_ffn_norm(ffn_out)
+                        h_out = h_res + ffn_out
+                    else:
+                        h_out = h_res
+
+                mx.eval(h_out)
+                h_next_chunks.append(h_out)
+
+            del K_l, V_l
+            h = h_next_chunks[0] if len(h_next_chunks) == 1 else mx.concatenate(h_next_chunks, axis=1)
+            del h_next_chunks
+            mx.eval(h)
+            mx.clear_cache()
+        else:
+            # Case B: non-HorizonKV layer (e.g., Qwen3.5 GatedDeltaNet ArraysCache or sliding-window KVCache)
+            h_next_chunks = []
+            for s0 in range(0, T, chunk_q):
+                s1 = min(s0 + chunk_q, T)
+                L_c = s1 - s0
+                m_c = _make_non_hkv_layer_mask(layer, inner, cache, L_c)
+                h_c = layer(h[:, s0:s1, :], mask=m_c, cache=cache)
+                if cache is not None and hasattr(cache, "state"):
+                    mx.eval(h_c, cache.state)
+                else:
+                    mx.eval(h_c)
+                h_next_chunks.append(h_c)
+            h = h_next_chunks[0] if len(h_next_chunks) == 1 else mx.concatenate(h_next_chunks, axis=1)
+            del h_next_chunks
+            mx.eval(h)
+            mx.clear_cache()
+
+    norm_fn = getattr(inner, "norm", None)
+    h_last = norm_fn(h[:, -1:, :]) if norm_fn is not None else h[:, -1:, :]
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None and inner is not model:
+        lm_head = getattr(inner, "lm_head", None)
+    if lm_head is None and hasattr(model, "language_model"):
+        lm_head = getattr(model.language_model, "lm_head", None)
+    if lm_head is not None:
+        logits = lm_head(h_last)
+    else:
+        logits = inner.embed_tokens.as_linear(h_last)
+    final_cap = getattr(model, "final_logit_softcapping", None)
+    if final_cap is not None and float(final_cap) > 0.0:
+        cap = float(final_cap)
+        logits = mx.tanh(logits / cap) * cap
+    mx.eval(logits)
+    return logits
 
 
 # ---------------------------------------------------------------------------
@@ -1479,3 +1959,17 @@ def load_gqa_session(
     finally:
         if sc is not None:
             sc.release()
+
+
+__all__ = [
+    "HorizonGQACache",
+    "HorizonGQAAttention",
+    "infer_gqa_dims",
+    "is_standard_gqa_attention",
+    "is_qwen3_5_gated_gqa_attention",
+    "is_supported_gqa_attention",
+    "extract_layer_inv_freq",
+    "prefill_gqa_layerwise_l4",
+    "save_gqa_session",
+    "load_gqa_session",
+]

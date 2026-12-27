@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 import weakref
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -30,6 +30,7 @@ from horizonkv.gqa_cache import (
     is_standard_gqa_attention,
     is_supported_gqa_attention,
     load_gqa_session,
+    prefill_gqa_layerwise_l4,
     save_gqa_session,
 )
 from horizonkv.mla import (
@@ -39,6 +40,7 @@ from horizonkv.mla import (
     load_mla_session,
     make_mla_horizonkv_cache,
     patch_mla_with_horizonkv,
+    prefill_mla_layerwise_l4,
     save_mla_session,
 )
 from palimpsest.mlx_x0.l4_archive import L4Config, select_l4_groups
@@ -446,6 +448,103 @@ def attach(
     )
 
 
+def _caches_are_fresh(caches: Sequence[Any]) -> bool:
+    for c in caches:
+        if c is None:
+            continue
+        off = getattr(c, "offset", 0)
+        if isinstance(off, int) and off != 0:
+            return False
+        empty_fn = getattr(c, "empty", None)
+        if callable(empty_fn) and not empty_fn():
+            return False
+    return True
+
+
+def prefill(
+    model: nn.Module,
+    input_ids: Any,
+    caches: list[Any],
+    *,
+    mode: str = "auto",
+    q_chunk: int = 1024,
+) -> mx.array:
+    """Universal zero-drift prompt prefill across GQA, Hybrid Qwen3.5, DeepSeek MLA, and Qwen4.
+
+    Parameters
+    ----------
+    model : nn.Module
+        Attached MLX language model.
+    input_ids : Sequence[int] | np.ndarray | mx.array
+        1D sequence of token IDs `(T,)` or 2D `(1, T)` array.
+    caches : list[Any]
+        Per-layer caches returned by `model.make_cache()`.
+    mode : {"auto", "layerwise", "streaming"}
+        - `"auto"`: automatically runs zero-drift layerwise Flash L4 prefill on fresh GQA or
+          MLA caches when `T > hot_window`, and chunked streaming otherwise (including Qwen4,
+          where `S > 1` is already exact causal, short prompts, and multi-turn continuations).
+        - `"layerwise"`: forces zero-drift layerwise Flash L4 prefill on GQA / MLA caches
+          (requires fresh empty caches). Qwen4/other caches run exact causal chunked forward.
+        - `"streaming"`: always runs chunked `model(ids[:, s0:s1], cache=caches)`.
+    q_chunk : int
+        Query / forward tile size (default: 1024).
+
+    Returns
+    -------
+    mx.array
+        Last-token logits of shape `(1, 1, V)`.
+    """
+    if mode not in ("auto", "layerwise", "streaming"):
+        raise ValueError(
+            f"Invalid prefill mode {mode!r}; expected one of 'auto', 'layerwise', or 'streaming'."
+        )
+    q_chunk = int(q_chunk)
+    if q_chunk <= 0:
+        raise ValueError(f"q_chunk must be >= 1, got {q_chunk}")
+
+    ids = input_ids.astype(mx.int32) if isinstance(input_ids, mx.array) else mx.array(input_ids, dtype=mx.int32)
+    if ids.ndim == 1:
+        ids = ids[None, :]
+    elif ids.ndim == 2:
+        if int(ids.shape[0]) != 1:
+            raise NotImplementedError(
+                f"prefill currently supports batch_size == 1 only; received batch_size={int(ids.shape[0])}"
+            )
+    else:
+        raise ValueError(f"Expected 1D or 2D input_ids, got shape {tuple(ids.shape)}")
+    T = int(ids.shape[1])
+    if T <= 0:
+        raise ValueError("prefill requires non-empty input_ids (T >= 1).")
+
+    gqa_caches = [c for c in caches if isinstance(c, HorizonGQACache)]
+    if gqa_caches:
+        hot_window = min(int(c.layer_state.W) for c in gqa_caches)
+        if mode == "layerwise" or (mode == "auto" and _caches_are_fresh(caches) and T > hot_window):
+            return prefill_gqa_layerwise_l4(model, ids, caches, chunk_q=q_chunk)
+
+    mla_caches = [c for c in caches if isinstance(c, HorizonMLACache)]
+    if mla_caches:
+        hot_window = min(int(c.hot_window) for c in mla_caches)
+        if mode == "layerwise" or (mode == "auto" and _caches_are_fresh(caches) and T > hot_window):
+            return prefill_mla_layerwise_l4(model, ids, caches, q_chunk=q_chunk)
+
+    # Streaming fallback (short prompts, multi-turn continuations, Qwen4 exact-causal S>1, or mode="streaming")
+    logits: Optional[mx.array] = None
+    for s0 in range(0, T, q_chunk):
+        s1 = min(s0 + q_chunk, T)
+        out = model(ids[:, s0:s1], cache=caches)
+        eval_items: list[Any] = [c.state for c in caches if c is not None and hasattr(c, "state")]
+        if s1 == T:
+            logits = out[:, -1:, :]
+            eval_items.append(logits)
+        else:
+            eval_items.append(out)
+        mx.eval(*eval_items)
+        mx.clear_cache()
+    assert logits is not None
+    return logits
+
+
 def cache_stats(caches: list[Any]) -> dict[str, Any]:
     """Honest byte breakdown across ALL HorizonKV cache families.
 
@@ -653,3 +752,14 @@ def load_session(
         encryption_key=encryption_key,
         require_encryption=require_encryption,
     )
+
+
+__all__ = [
+    "attach",
+    "prefill",
+    "detect_architecture",
+    "cache_stats",
+    "close_cache",
+    "save_session",
+    "load_session",
+]
