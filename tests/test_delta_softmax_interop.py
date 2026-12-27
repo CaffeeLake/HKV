@@ -16,10 +16,12 @@ import types
 from pathlib import Path
 from typing import Optional, Tuple
 
-import mlx.core as mx
-import mlx.nn as nn
 import numpy as np
 import pytest
+
+pytest.importorskip("mlx", reason="Apple Silicon MLX backend not available on this platform")
+import mlx.core as mx  # noqa: E402
+import mlx.nn as nn  # noqa: E402
 
 import horizonkv
 from horizonkv.crypto import L4IntegrityError, generate_l4_key

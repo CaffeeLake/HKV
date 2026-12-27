@@ -53,7 +53,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import enum
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import inspect
 import json
@@ -61,8 +64,10 @@ import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
+import atexit
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -82,6 +87,57 @@ from horizonkv.torch_mla import (
 
 # Public alias matching naming used across HorizonKV design docs
 HorizonTorchMLACache = TorchHorizonMLACache
+
+# ---------------------------------------------------------------------------
+# Cross-platform advisory file locking (POSIX fcntl.flock / Windows msvcrt.locking)
+# ---------------------------------------------------------------------------
+
+_IS_WINDOWS = sys.platform == "win32"
+
+# flock() compatibility constants (POSIX fcntl semantics)
+LOCK_SH = 1  # shared lock
+LOCK_EX = 2  # exclusive lock
+LOCK_NB = 4  # non-blocking
+LOCK_UN = 8  # unlock
+
+if _IS_WINDOWS:
+    import msvcrt
+
+    def _flock(fd: int, operation: int) -> None:
+        """POSIX flock() equivalent on Windows using msvcrt.locking.
+
+        msvcrt.locking locks a byte range; we lock byte 0 for 1 byte to emulate
+        whole-file advisory locking. Semantics match flock() closely enough for
+        the reader-pin / registry-lock patterns used here.
+        """
+        if operation & LOCK_UN:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return
+        if operation & LOCK_NB:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise BlockingIOError
+            return
+        if operation & LOCK_EX:
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            return
+        if operation & LOCK_SH:
+            # msvcrt has no shared lock; emulate with exclusive (conservative).
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            return
+        raise ValueError(f"Unsupported lock operation: {operation}")
+
+else:
+    if fcntl is None:
+        raise ImportError("fcntl is required on POSIX platforms")
+
+    def _flock(fd: int, operation: int) -> None:
+        fcntl.flock(fd, operation)
+
 
 # ---------------------------------------------------------------------------
 # Optional vLLM v1 Base Class & Standalone Protocol Fallback
@@ -411,6 +467,73 @@ _ACTIVE_READER_LOCK = threading.Lock()
 _ACTIVE_READER_COUNTS: dict[Path, int] = {}
 _DEFERRED_UNLINK_DIRS: set[Path] = set()
 
+# --- Windows deferred-cleanup machinery -------------------------------------
+# Windows has no POSIX "unlink an open file" semantics: a directory (or file)
+# holding an open handle cannot be deleted or renamed until every handle closes.
+# `shutil.rmtree(..., ignore_errors=True)` therefore silently leaves residue.
+# We register the directory for deferred reaping and, once the last reader
+# releases its pin (or a tracked NVMe FD closes), retry the removal. An atexit
+# hook is a last-resort backstop for sessions that outlive explicit release.
+_DEFERRED_CLEANUP_HOOK_WIRED = False
+
+
+def _release_lock_fd(lock_fd: int) -> None:
+    """Unlock and close a lock fd, ignoring already-closed / unlocked races."""
+    try:
+        _flock(lock_fd, LOCK_UN)
+    except OSError:
+        pass
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
+
+
+def _on_nvme_fd_closed(path: str) -> None:
+    """torch_mla `_close_tracked` hook: retry deferred cleanup if `path` lives
+    under a directory awaiting reaping and no reader still pins it."""
+    if not _DEFERRED_UNLINK_DIRS:
+        return
+    parent = Path(path).resolve().parent
+    with _ACTIVE_READER_LOCK:
+        if parent not in _DEFERRED_UNLINK_DIRS or _ACTIVE_READER_COUNTS.get(parent, 0) > 0:
+            return
+    _try_unlink_superseded_dir(parent)
+
+
+def _install_deferred_cleanup_hook() -> None:
+    """Wire the torch_mla FD-close hook once, and register an atexit backstop."""
+    global _DEFERRED_CLEANUP_HOOK_WIRED
+    if _DEFERRED_CLEANUP_HOOK_WIRED:
+        return
+    _DEFERRED_CLEANUP_HOOK_WIRED = True
+    try:
+        import horizonkv.torch_mla as _t
+
+        _orig_close_tracked = _t._close_tracked
+
+        def _close_tracked_with_retry(fd: int) -> None:
+            # Resolve fd -> path BEFORE the original close drops the tracking
+            # entry, then close the handle, then retry deferred cleanup so the
+            # directory is only reaped once its handle is actually released.
+            with _t._FD_PATHS_LOCK:
+                path = _t._FD_PATHS.get(fd)
+            _orig_close_tracked(fd)
+            if path is not None:
+                _on_nvme_fd_closed(path)
+
+        _t._close_tracked = _close_tracked_with_retry
+    except Exception:
+        pass
+
+    def _atexit_reap() -> None:
+        with _ACTIVE_READER_LOCK:
+            pending = list(_DEFERRED_UNLINK_DIRS)
+        for d in pending:
+            shutil.rmtree(d, ignore_errors=True)
+
+    atexit.register(_atexit_reap)
+
 
 def _acquire_reader_pin(session_dir: Path) -> Optional[int]:
     """Pin `session_dir` so superseded/evicted cleanup never unlinks live reader files.
@@ -419,45 +542,53 @@ def _acquire_reader_pin(session_dir: Path) -> Optional[int]:
     cross-process shared advisory `fcntl.flock(LOCK_SH)` on `session_dir/.reader.lock`.
     Verifies inode identity after acquiring `LOCK_SH` (retrying if unlinked/replaced)
     so an open-before-flock race cannot pin a deleted lock file.
+
+    On Windows, `msvcrt.locking` has no shared-lock mode, so the cross-process file
+    lock is skipped and the in-process refcount alone guards the pin. NVMe session
+    directories are single-process on Windows anyway, so the refcount is sufficient.
     """
     resolved = session_dir.resolve()
     if not resolved.is_dir():
         raise FileNotFoundError(f"Session directory does not exist: {resolved}")
 
-    lock_path = resolved / ".reader.lock"
-    lock_fd: Optional[int] = None
-    for _ in range(8):
-        fd: Optional[int] = None
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            fd_ino = os.fstat(fd).st_ino
-            path_st = lock_path.stat()
-            if path_st.st_ino == fd_ino:
-                lock_fd = fd
-                fd = None
-                break
-        except FileNotFoundError:
-            if not resolved.is_dir():
-                raise
-            continue
-        except OSError:
-            lock_fd = None
-            break
-        finally:
-            if fd is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+    if _IS_WINDOWS:
+        # Windows: in-process refcount only (no cross-process file lock).
+        lock_fd: Optional[int] = None
     else:
-        raise FileNotFoundError(
-            f"Session directory {resolved} was concurrently unlinked while acquiring reader pin"
-        )
+        lock_path = resolved / ".reader.lock"
+        lock_fd = None
+        for _ in range(8):
+            fd: Optional[int] = None
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                _flock(fd, LOCK_SH)
+                fd_ino = os.fstat(fd).st_ino
+                path_st = lock_path.stat()
+                if path_st.st_ino == fd_ino:
+                    lock_fd = fd
+                    fd = None
+                    break
+            except FileNotFoundError:
+                if not resolved.is_dir():
+                    raise
+                continue
+            except OSError:
+                lock_fd = None
+                break
+            finally:
+                if fd is not None:
+                    try:
+                        _flock(fd, LOCK_UN)
+                    except OSError:
+                        pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        else:
+            raise FileNotFoundError(
+                f"Session directory {resolved} was concurrently unlinked while acquiring reader pin"
+            )
 
     with _ACTIVE_READER_LOCK:
         _ACTIVE_READER_COUNTS[resolved] = _ACTIVE_READER_COUNTS.get(resolved, 0) + 1
@@ -468,14 +599,7 @@ def _release_reader_pin(session_dir: Path, lock_fd: Optional[int]) -> None:
     """Release a reader pin on `session_dir`, reaping it if superseded/evicted and now unused."""
     resolved = session_dir.resolve()
     if lock_fd is not None and lock_fd >= 0:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(lock_fd)
-        except OSError:
-            pass
+        _release_lock_fd(lock_fd)
 
     should_reap = False
     with _ACTIVE_READER_LOCK:
@@ -510,7 +634,7 @@ def _try_unlink_superseded_dir(session_dir: Path) -> bool:
         if resolved.is_dir():
             try:
                 lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _flock(lock_fd, LOCK_EX | LOCK_NB)
                 try:
                     if lock_path.stat().st_ino != os.fstat(lock_fd).st_ino:
                         return False
@@ -541,7 +665,21 @@ def _try_unlink_superseded_dir(session_dir: Path) -> bool:
                 _DEFERRED_UNLINK_DIRS.add(resolved)
                 return False
             _DEFERRED_UNLINK_DIRS.discard(resolved)
+        # Windows: release the .reader.lock handle BEFORE rmtree, because
+        # Windows cannot delete a file that still has an open handle (POSIX
+        # can). Without this, rmtree silently leaves `.reader.lock` behind.
+        if _IS_WINDOWS and lock_fd is not None:
+            _release_lock_fd(lock_fd)
+            lock_fd = None
         shutil.rmtree(resolved, ignore_errors=True)
+        # Windows: the directory may still hold open handles (no POSIX
+        # open-file unlink semantics), so rmtree silently leaves residue.
+        # Re-register for deferred reaping; the torch_mla FD-close hook and
+        # the atexit backstop retry once every handle is released.
+        if _IS_WINDOWS and resolved.exists():
+            with _ACTIVE_READER_LOCK:
+                _DEFERRED_UNLINK_DIRS.add(resolved)
+            return False
         parent = resolved.parent
         if parent.name == "sessions" and parent.is_dir():
             try:
@@ -552,14 +690,11 @@ def _try_unlink_superseded_dir(session_dir: Path) -> bool:
         return not resolved.exists()
     finally:
         if lock_fd is not None:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+            _release_lock_fd(lock_fd)
+
+
+# Wire the Windows deferred-cleanup machinery once at import time.
+_install_deferred_cleanup_hook()
 
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +1210,7 @@ class SessionRegistry:
         with self._lock:
             if self._flock_depth > 0:
                 if exclusive and not self._flock_exclusive:
-                    fcntl.flock(self._flock_fd, fcntl.LOCK_EX)
+                    _flock(self._flock_fd, LOCK_EX)
                     self._flock_exclusive = True
                 self._flock_depth += 1
                 try:
@@ -1088,7 +1223,7 @@ class SessionRegistry:
             fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
             acquired = False
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                _flock(fd, LOCK_EX if exclusive else LOCK_SH)
                 acquired = True
                 self._flock_fd = fd
                 self._flock_exclusive = exclusive
@@ -1102,7 +1237,7 @@ class SessionRegistry:
             finally:
                 if acquired:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
+                        _flock(fd, LOCK_UN)
                     except OSError:
                         pass
                 try:
