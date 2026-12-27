@@ -1,0 +1,145 @@
+# Running HorizonKV on Windows
+
+This guide documents what works, what does not, and how to verify HorizonKV on
+Windows 11. It is based on a full test-suite and benchmark run on
+**Windows 11, Python 3.13, torch 2.11.0+cu128, NVIDIA RTX 5070 (12 GB)**.
+
+The PyTorch/CUDA MLA backend in
+[`horizonkv/torch_mla.py`](horizonkv/torch_mla.py) with persistent NVMe `L4`
+cold storage (including Level-2 `.mla.sbox` Super-Boxes in `v0.4.0+`) works on
+Windows after the portability fixes from PR #15 / PR #17. The Apple Silicon MLX
+path (`horizonkv.attach`, `hkv` CLI attach flow) does not apply on Windows; see
+[Limitations](#limitations) below.
+
+## What works
+
+| Component | Status on Windows | Verified |
+|---|---|---|
+| `horizonkv.torch_mla` (PyTorch/CUDA MLA backend) | Works, including NVMe L4 layout, `.mla.sbox` Super-Boxes, async prefetch, and session save/resume | Yes (full test suite) |
+| `scripts/bench_cuda_mla.py --device cuda` | Works on NVIDIA GPUs | Yes: RTX 5070 receipt at [`reports/win_rtx5070_mla_receipt.json`](reports/win_rtx5070_mla_receipt.json) |
+| `scripts/verify_receipts.py` | Works | Yes |
+| Test suite (`pytest tests/`) | Passes with POSIX-only files ignored (see below) | Yes (70 passed, 5 skipped on v0.3.0 baseline before PR #7/#16 fixes landed in v0.4.1) |
+
+## Installation
+
+Python 3.10+ is required (`requires-python = ">=3.10"` in `pyproject.toml`).
+The `mlx` and `mlx-lm` dependencies are gated to
+`sys_platform == 'darwin' and platform_machine == 'arm64'`, so a plain
+install on Windows skips them automatically:
+
+```powershell
+git clone https://github.com/ashhart/HKV.git
+cd HKV
+python -m pip install -e .
+```
+
+For the PyTorch/CUDA MLA backend, install a CUDA-enabled torch build. On
+Windows, use the official PyTorch index for your CUDA version (`cu128` works on
+RTX 50-series / Blackwell):
+
+```powershell
+python -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+```
+
+Optional extras:
+
+```powershell
+python -m pip install -e ".[dev]"      # pytest + cryptography
+python -m pip install -e ".[cuda]"     # torch (CPU-only build from PyPI is fine for CPU tests)
+```
+
+Note: the `hkv` CLI's `attach()` entry point targets Apple Silicon MLX and is
+not usable on Windows; the CLI itself imports and runs, while MLX execution
+requires Apple Silicon.
+
+## Running the tests
+
+```powershell
+python -m pytest tests/ -q `
+  --ignore=tests/test_audit_regressions.py `
+  --ignore=tests/test_vllm_connector.py
+```
+
+The two ignored files import POSIX-only modules (`fcntl`, `resource`)
+transitively and are Linux/macOS test targets. `tests/test_direct_io.py` skips
+automatically on Windows when `os.pread`/`os.pwrite` are absent.
+
+### Resolved Windows platform gaps (merged in `v0.4.1`)
+
+The initial Windows 11 test run on `v0.3.0` (`70 passed, 2 failed, 5 skipped`
+in ~20 s) surfaced two cross-platform failures, both now fixed in `v0.4.1`:
+
+1. **`tests/test_qbox.py::test_qbox_torch_numpy_parity`** (fixed via PR #7):
+   float32 BLAS reduction order on x86_64 Windows differs from NumPy by up to
+   `~2.4e-4` absolute on values around `~1e3` (`~2.4e-7` relative). Fixed with
+   `rtol=1e-5, atol=1e-4`; float64 parity remains `< 1e-11`.
+
+2. **`tests/test_crypto.py::test_cli_sitehook_attach_and_engine_fail_closed_security`**
+   (fixed via PR #16): `sitecustomize.py` now validates `HKV_L4_KEY_ENV` before
+   importing `horizonkv.attach` (which imports `mlx`), so fail-closed key
+   validation works on Linux and Windows without `mlx`.
+
+## Running the CUDA benchmark
+
+```powershell
+python scripts/bench_cuda_mla.py --device cuda --tokens 610000 --layers 60 `
+  --out reports/win_rtx5070_mla_receipt.json
+```
+
+Reference run on RTX 5070 (12 GB), Windows 11, torch `2.11.0+cu128` (`v0.3.0`
+flat `.mla.box` baseline), headline numbers from
+[`reports/win_rtx5070_mla_receipt.json`](reports/win_rtx5070_mla_receipt.json):
+
+- Prefill + NVMe stream: `252.58 s` (`2,415.1 tok/s`)
+- Dense fp16 Full KV `40,209.96 MiB` vs HorizonKV GPU KV `50.228 MiB` (`800.56×`)
+- Permanent Host RAM: `0 B`; NVMe disk: `22,886.24 MiB`
+- Cold session open: `117.89 ms`; first query: `14,021.40 ms`; mean query: `6,853.23 ms`
+- Planted-needle recall: `480/480` (`100.0%`), cross-block span `480/480` (`100.0%`)
+
+As with the CPU receipt, this is a synthetic absorbed-MLA lookup
+microbenchmark (zero Transformer layer compute); it validates indexing,
+storage layout, cold open, and retrieval plumbing on real NVIDIA hardware,
+not end-to-end LLM accuracy or serving latency. On `v0.4.0+`, `--sbox-size 8`
+is enabled by default to cut cold `.mla.box` scan I/O.
+
+## Windows-specific implementation notes
+
+The NVMe `L4` path in `horizonkv/torch_mla.py` needed three Windows-specific
+fixes (PR #15 / PR #17), documented here so future contributors do not
+re-discover them:
+
+1. **POSIX-only imports.** `fcntl` and `resource` are imported conditionally by
+   platform; on Windows they are unavailable and must not be imported at module
+   load.
+
+2. **`O_BINARY` on every binary open.** Windows `os.open` defaults to text
+   mode, which truncates reads and writes at the first `0x1A` (Ctrl-Z) byte.
+   KV payloads are raw binary and routinely contain that byte, so every
+   `os.open` on NVMe session files (`.mla.blk`, `.mla.box`, and `.mla.sbox`)
+   carries `O_BINARY` through `_open_tracked()`.
+
+3. **No `os.pread` / `os.pwrite` on Windows.** Fallback emulation must not use
+   `os.dup` + `os.lseek`: on Windows a duplicated handle shares the file offset
+   with the original, so concurrent NVMe thread-pool readers race on that
+   shared offset and silently read or write the wrong region. `torch_mla.py`
+   tracks `fd -> path` in `_FD_PATHS` (cleaned on `_close_tracked()`) and
+   reopens an independent handle per call on Windows.
+
+## Limitations
+
+- **Apple Silicon MLX path is not available on Windows.** `horizonkv.attach`,
+  the `hkv` CLI attach flow, GQA dense models (Llama, Qwen2/3, Mistral, Phi3),
+  and the fused Metal FlashDecoding kernels are MLX/Metal-specific. The
+  PyTorch/CUDA MLA backend covers DeepSeek-V2/V3/R1 and Kimi-K2 MLA models on
+  NVIDIA GPUs instead.
+- **NVMe Direct-I/O page-cache bypass differs.** macOS uses `F_NOCACHE` and
+  Linux uses `fdatasync` + `POSIX_FADV_DONTNEED`. On Windows the cold-stream
+  path uses standard binary file I/O with explicit sync; the persistent cold
+  Host RAM accounting (`0 B`) still holds on chronological NVMe streams
+  (verified in the RTX 5070 receipt), though OS page-cache accounting differs
+  from POSIX Direct-I/O semantics.
+- **Linux-only benchmarks and Zig POSIX core.** The Linux `O_DIRECT` A/B
+  microbenchmark (`scripts/bench_direct_io_ab.py`) targets Linux, and the
+  optional Zig native shared library (`horizonkv/_native/hkv_native.zig`)
+  targets macOS and Linux POSIX hosts; Windows uses the automatic Python/NumPy
+  and PyTorch paths.
