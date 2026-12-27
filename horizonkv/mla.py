@@ -2669,7 +2669,7 @@ def save_mla_session(
     caches: list[HorizonMLACache],
     session_dir: Path,
     *,
-    model_fingerprint: Optional[dict[str, Any]] = None,
+    model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
     """Persist self-contained MLA NVMe L4 block/box files + lossless GPU L0/L1_hot + decode working set.
@@ -2880,7 +2880,12 @@ def save_mla_session(
                     pass
                 raise
 
-        fingerprint = _build_mla_config_fingerprint(layers_meta, model_fingerprint=model_fingerprint)
+        norm_model_fp: Optional[dict[str, Any]] = None
+        if model_fingerprint is not None:
+            from horizonkv.handoff import normalize_model_fingerprint
+
+            norm_model_fp = normalize_model_fingerprint(model_fingerprint)
+        fingerprint = _build_mla_config_fingerprint(layers_meta, model_fingerprint=norm_model_fp)
         meta_payload: dict[str, Any] = {
             "version": 2,
             "family": "mla",
@@ -2889,6 +2894,9 @@ def save_mla_session(
             "config_fingerprint": fingerprint,
             "layers": layers_meta,
         }
+        if norm_model_fp is not None:
+            meta_payload["model_fingerprint"] = norm_model_fp
+            meta_payload["model_hash"] = norm_model_fp["sha256"]
         if state_save_id is not None:
             meta_payload["state_save_id"] = state_save_id
         if state_sha256 is not None:
@@ -2959,6 +2967,7 @@ def load_mla_session(
     refresh_interval: Optional[int] = None,
     *,
     expected_fingerprint: Optional[dict[str, Any]] = None,
+    expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[HorizonMLACache]:
@@ -2980,6 +2989,9 @@ def load_mla_session(
         raise ValueError(
             f"Expected family='mla' in {sdir}, got {meta.get('family')!r}"
         )
+    from horizonkv.handoff import require_session_model_fingerprint
+
+    require_session_model_fingerprint(meta, sdir, expected_model_fingerprint)
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None
     if enc_meta is not None:

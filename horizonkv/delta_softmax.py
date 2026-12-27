@@ -2200,6 +2200,7 @@ def save_delta_softmax_session(
     caches: Sequence[Any],
     session_dir: Union[str, Path],
     *,
+    model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
     """Atomically persist a HorizonKV Delta-Softmax (+ hybrid `ArraysCache`) session.
@@ -2465,6 +2466,12 @@ def save_delta_softmax_session(
             "encodings": encodings,
             "layers": layer_metas,
         }
+        if model_fingerprint is not None:
+            from horizonkv.handoff import normalize_model_fingerprint
+
+            norm_fp = normalize_model_fingerprint(model_fingerprint)
+            meta["model_fingerprint"] = norm_fp
+            meta["model_hash"] = norm_fp["sha256"]
         if hot_save_id is not None:
             meta["hot_state_save_id"] = hot_save_id
         if hot_sha256 is not None:
@@ -2501,6 +2508,7 @@ def load_delta_softmax_session(
     top_cold_pages: Optional[int] = None,
     refresh_interval: Optional[int] = None,
     nvme_dir: Optional[Union[str, Path]] = None,
+    expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -2523,6 +2531,9 @@ def load_delta_softmax_session(
         raise ValueError(
             f"Expected family='delta_softmax' in {sdir}, got {meta.get('family')!r}"
         )
+    from horizonkv.handoff import require_session_model_fingerprint
+
+    require_session_model_fingerprint(meta, sdir, expected_model_fingerprint)
 
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None

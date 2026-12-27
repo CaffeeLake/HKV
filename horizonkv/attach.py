@@ -750,6 +750,7 @@ def save_session(
     caches: list[Any],
     session_dir: Union[str, Path],
     *,
+    model_fingerprint: Optional[Union[str, dict[str, Any]]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
     """Persist a disk-backed HorizonKV session (Qwen4, DeepSeek MLA, or GQA / Qwen3.5) for zero-prefill cold resume."""
@@ -761,7 +762,12 @@ def save_session(
             raise ValueError(
                 f"Refusing to save session with skewed MLA layer offsets: {sorted(offsets)}"
             )
-        return save_mla_session(caches, sdir, encryption_key=encryption_key)
+        return save_mla_session(
+            caches,
+            sdir,
+            model_fingerprint=model_fingerprint,
+            encryption_key=encryption_key,
+        )
     from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache, save_qwen4_session
 
     qwen4_layers = [c for c in caches if isinstance(c, HorizonQwen4LayerCache)]
@@ -771,10 +777,20 @@ def save_session(
             raise ValueError(
                 f"Refusing to save session with skewed Qwen4 layer offsets: {sorted(offsets)}"
             )
-        return save_qwen4_session(caches, sdir, encryption_key=encryption_key)
+        return save_qwen4_session(
+            caches,
+            sdir,
+            model_fingerprint=model_fingerprint,
+            encryption_key=encryption_key,
+        )
     ds_layers = [c for c in caches if isinstance(c, HorizonDeltaSoftmaxL4Cache)]
     if ds_layers:
-        return save_delta_softmax_session(caches, sdir, encryption_key=encryption_key)
+        return save_delta_softmax_session(
+            caches,
+            sdir,
+            model_fingerprint=model_fingerprint,
+            encryption_key=encryption_key,
+        )
     gqa_layers = [c for c in caches if isinstance(c, HorizonGQACache)]
     if gqa_layers:
         offsets = {int(c.offset) for c in gqa_layers}
@@ -782,7 +798,12 @@ def save_session(
             raise ValueError(
                 f"Refusing to save session with skewed GQA layer offsets: {sorted(offsets)}"
             )
-        return save_gqa_session(caches, sdir, encryption_key=encryption_key)
+        return save_gqa_session(
+            caches,
+            sdir,
+            model_fingerprint=model_fingerprint,
+            encryption_key=encryption_key,
+        )
     raise ValueError("save_session supports Qwen4, DeepSeek MLA, Delta-Softmax Qwen3.5, and GQA/Qwen3.5 caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
 
 
@@ -791,6 +812,7 @@ def load_session(
     refresh_interval: Optional[int] = None,
     *,
     async_prefetch: Optional[bool] = None,
+    expected_model_fingerprint: Optional[Union[str, dict[str, Any]]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -803,6 +825,7 @@ def load_session(
         return load_delta_softmax_session(
             sdir,
             refresh_interval=refresh_interval,
+            expected_model_fingerprint=expected_model_fingerprint,
             encryption_key=encryption_key,
             require_encryption=require_encryption,
         )
@@ -810,6 +833,7 @@ def load_session(
         return load_gqa_session(
             sdir,
             refresh_interval=refresh_interval,
+            expected_model_fingerprint=expected_model_fingerprint,
             encryption_key=encryption_key,
             require_encryption=require_encryption,
         )
@@ -817,6 +841,7 @@ def load_session(
         return load_mla_session(
             sdir,
             refresh_interval=refresh_interval,
+            expected_model_fingerprint=expected_model_fingerprint,
             encryption_key=encryption_key,
             require_encryption=require_encryption,
         )
@@ -826,6 +851,7 @@ def load_session(
         sdir,
         refresh_interval=refresh_interval,
         async_prefetch=async_prefetch,
+        expected_model_fingerprint=expected_model_fingerprint,
         encryption_key=encryption_key,
         require_encryption=require_encryption,
     )

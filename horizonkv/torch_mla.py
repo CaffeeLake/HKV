@@ -6128,6 +6128,7 @@ class TorchHorizonMLACache:
         self,
         session_dir: str | Path,
         *,
+        model_fingerprint: Optional[str | dict[str, Any]] = None,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     ) -> Path:
         """Persist this layer cache to `session_dir` (tiny JSON + O(1) hot state + NVMe `.blk`/`.box`).
@@ -6226,6 +6227,12 @@ class TorchHorizonMLACache:
                 "hot_state_file": hot_file,
                 "layer": layer_meta,
             }
+            if model_fingerprint is not None:
+                from horizonkv.handoff import normalize_model_fingerprint
+
+                norm_fp = normalize_model_fingerprint(model_fingerprint)
+                envelope["model_fingerprint"] = norm_fp
+                envelope["model_hash"] = norm_fp["sha256"]
             if hot_save_id is not None:
                 envelope["hot_state_save_id"] = hot_save_id
             if hot_sha256 is not None:
@@ -6279,6 +6286,7 @@ class TorchHorizonMLACache:
         host_ram_budget_mib: Optional[float] = None,
         use_o_direct: bool | str = False,
         unlink_on_close: bool = False,
+        expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         require_encryption: bool = False,
     ) -> "TorchHorizonMLACache":
@@ -6292,6 +6300,9 @@ class TorchHorizonMLACache:
             raise FileNotFoundError(f"No session_meta.json found in {sdir}")
         envelope = json.loads(meta_path.read_text(encoding="utf-8"))
         _require_session_format_version(envelope, sdir)
+        from horizonkv.handoff import require_session_model_fingerprint
+
+        require_session_model_fingerprint(envelope, sdir, expected_model_fingerprint)
         if envelope.get("session_type") != "single_layer":
             raise ValueError(
                 f"Expected single_layer session in {sdir}, found {envelope.get('session_type')!r}. "
@@ -6692,6 +6703,7 @@ class TorchHorizonMLASession:
         self,
         session_dir: str | Path,
         *,
+        model_fingerprint: Optional[str | dict[str, Any]] = None,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     ) -> Path:
         """Persist all layers to `session_dir` (single JSON + single O(1) hot_state + NVMe `.blk`/`.box`)."""
@@ -6788,6 +6800,12 @@ class TorchHorizonMLASession:
                 "hot_state_file": hot_file,
                 "layers": layer_metas,
             }
+            if model_fingerprint is not None:
+                from horizonkv.handoff import normalize_model_fingerprint
+
+                norm_fp = normalize_model_fingerprint(model_fingerprint)
+                envelope["model_fingerprint"] = norm_fp
+                envelope["model_hash"] = norm_fp["sha256"]
             if hot_save_id is not None:
                 envelope["hot_state_save_id"] = hot_save_id
             if hot_sha256 is not None:
@@ -6848,6 +6866,7 @@ class TorchHorizonMLASession:
         host_ram_budget_mib: Optional[float] = None,
         use_o_direct: bool | str = False,
         unlink_on_close: bool = False,
+        expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         require_encryption: bool = False,
     ) -> "TorchHorizonMLASession":
@@ -6861,6 +6880,9 @@ class TorchHorizonMLASession:
             raise FileNotFoundError(f"No session_meta.json found in {sdir}")
         envelope = json.loads(meta_path.read_text(encoding="utf-8"))
         _require_session_format_version(envelope, sdir)
+        from horizonkv.handoff import require_session_model_fingerprint
+
+        require_session_model_fingerprint(envelope, sdir, expected_model_fingerprint)
         if envelope.get("session_type") != "multi_layer":
             raise ValueError(
                 f"Expected multi_layer session in {sdir}, found {envelope.get('session_type')!r}."

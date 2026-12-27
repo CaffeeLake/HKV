@@ -1679,6 +1679,7 @@ def save_gqa_session(
     caches: Sequence[Any],
     session_dir: Union[str, Path],
     *,
+    model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
     """Atomically persist a HorizonKV GQA or Hybrid GQA+DeltaNet (Qwen3.5/Llama/Qwen2/Qwen3) session.
@@ -1938,6 +1939,12 @@ def save_gqa_session(
             "encodings": encodings,
             "layers": layer_metas,
         }
+        if model_fingerprint is not None:
+            from horizonkv.handoff import normalize_model_fingerprint
+
+            norm_fp = normalize_model_fingerprint(model_fingerprint)
+            meta["model_fingerprint"] = norm_fp
+            meta["model_hash"] = norm_fp["sha256"]
         if hot_save_id is not None:
             meta["hot_state_save_id"] = hot_save_id
         if hot_sha256 is not None:
@@ -1970,6 +1977,7 @@ def load_gqa_session(
     session_dir: Union[str, Path],
     refresh_interval: Optional[int] = None,
     *,
+    expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -1990,6 +1998,9 @@ def load_gqa_session(
         )
     if meta.get("family") != "gqa":
         raise ValueError(f"Expected family='gqa' in {sdir}, got {meta.get('family')!r}")
+    from horizonkv.handoff import require_session_model_fingerprint
+
+    require_session_model_fingerprint(meta, sdir, expected_model_fingerprint)
 
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None

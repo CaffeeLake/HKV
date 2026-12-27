@@ -30,6 +30,20 @@ _LIB_PATH: Optional[Path] = None
 
 _NATIVE_DIR = Path(__file__).resolve().parent / "_native"
 _SRC_FILE = _NATIVE_DIR / "hkv_native.zig"
+_HAS_RADIX = False
+
+
+def _latest_src_mtime() -> float:
+    m = 0.0
+    if _NATIVE_DIR.is_dir():
+        for p in _NATIVE_DIR.glob("*.zig"):
+            try:
+                mt = p.stat().st_mtime
+                if mt > m:
+                    m = mt
+            except OSError:
+                pass
+    return m
 
 
 def _find_zig() -> Optional[str]:
@@ -62,7 +76,7 @@ def _default_lib_paths() -> list[Path]:
     arch = platform.machine() or "unknown"
     return [
         _NATIVE_DIR / name,
-        Path.home() / ".cache" / "horizonkv" / f"zig_native_v040_{sys.platform}_{arch}" / name,
+        Path.home() / ".cache" / "horizonkv" / f"zig_native_v054_{sys.platform}_{arch}" / name,
     ]
 
 
@@ -82,11 +96,11 @@ def build_native(output_path: Optional[Path] = None, *, force: bool = False) -> 
             target = cand
         else:
             arch = platform.machine() or "unknown"
-            target = Path.home() / ".cache" / "horizonkv" / f"zig_native_v040_{sys.platform}_{arch}" / _lib_filename()
+            target = Path.home() / ".cache" / "horizonkv" / f"zig_native_v054_{sys.platform}_{arch}" / _lib_filename()
 
     if target.is_file() and not force:
         try:
-            if target.stat().st_mtime >= _SRC_FILE.stat().st_mtime:
+            if target.stat().st_mtime >= _latest_src_mtime():
                 return target
         except OSError:
             pass
@@ -196,9 +210,88 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.hkv_sbox_score_qwen4.restype = ctypes.c_int
 
+    if hasattr(lib, "hkv_radix_abi_version"):
+        lib.hkv_radix_abi_version.argtypes = []
+        lib.hkv_radix_abi_version.restype = ctypes.c_int
+
+        lib.hkv_radix_root_key.argtypes = [
+            ctypes.c_uint32,  # format_version
+            ctypes.c_uint32,  # page_tokens
+            ctypes.c_void_p,  # model_fp32
+            ctypes.c_void_p,  # schema_hash32
+            ctypes.c_void_p,  # out_key32
+        ]
+        lib.hkv_radix_root_key.restype = ctypes.c_int
+
+        lib.hkv_radix_chain_key.argtypes = [
+            ctypes.c_void_p,  # parent_key32
+            ctypes.c_void_p,  # token_ids (u32*)
+            ctypes.c_size_t,  # n_tokens
+            ctypes.c_void_p,  # out_key32
+        ]
+        lib.hkv_radix_chain_key.restype = ctypes.c_int
+
+        lib.hkv_radix_chain_pages.argtypes = [
+            ctypes.c_void_p,  # root_key32
+            ctypes.c_void_p,  # token_ids (u32*)
+            ctypes.c_size_t,  # n_tokens
+            ctypes.c_uint32,  # page_tokens
+            ctypes.c_void_p,  # out_keys32
+            ctypes.c_size_t,  # max_pages
+        ]
+        lib.hkv_radix_chain_pages.restype = ctypes.c_ssize_t
+
+        lib.hkv_radix_encode_header.argtypes = [
+            ctypes.c_void_p,  # header_out160
+            ctypes.c_uint32,  # format_version
+            ctypes.c_uint32,  # page_tokens
+            ctypes.c_uint32,  # n_tokens
+            ctypes.c_uint32,  # flags
+            ctypes.c_uint32,  # depth_pages
+            ctypes.c_uint64,  # prefix_tokens
+            ctypes.c_uint64,  # kv_bytes
+            ctypes.c_uint64,  # index_bytes
+            ctypes.c_uint64,  # recurrent_bytes
+            ctypes.c_void_p,  # node_key32
+            ctypes.c_void_p,  # parent_key32
+            ctypes.c_void_p,  # payload
+            ctypes.c_size_t,  # payload_len
+        ]
+        lib.hkv_radix_encode_header.restype = ctypes.c_int
+
+        lib.hkv_radix_verify_record.argtypes = [
+            ctypes.c_void_p,  # record
+            ctypes.c_size_t,  # record_len
+            ctypes.c_void_p,  # expected_node_key32 (nullable)
+            ctypes.POINTER(ctypes.c_uint32),  # out_page_tokens
+            ctypes.POINTER(ctypes.c_uint32),  # out_n_tokens
+            ctypes.POINTER(ctypes.c_uint32),  # out_flags
+            ctypes.POINTER(ctypes.c_uint32),  # out_depth_pages
+            ctypes.POINTER(ctypes.c_uint64),  # out_prefix_tokens
+            ctypes.POINTER(ctypes.c_uint64),  # out_kv_bytes
+            ctypes.POINTER(ctypes.c_uint64),  # out_index_bytes
+            ctypes.POINTER(ctypes.c_uint64),  # out_recurrent_bytes
+            ctypes.c_void_p,  # out_node_key32
+            ctypes.c_void_p,  # out_parent_key32
+        ]
+        lib.hkv_radix_verify_record.restype = ctypes.c_int
+
+        lib.hkv_radix_score_xq_bounds.argtypes = [
+            ctypes.c_void_p,  # q_f
+            ctypes.c_int,     # h_idx
+            ctypes.c_int,     # di
+            ctypes.c_void_p,  # raw_xq
+            ctypes.c_size_t,  # rec_stride
+            ctypes.c_size_t,  # n_keys
+            ctypes.c_double,  # inv_sq
+            ctypes.c_void_p,  # out_lo
+            ctypes.c_void_p,  # out_hi
+        ]
+        lib.hkv_radix_score_xq_bounds.restype = ctypes.c_int
+
 
 def _load_once() -> Optional[ctypes.CDLL]:
-    global _LIB, _LOADED, _HAS_AEAD, _HAS_SIMD, _LIB_PATH
+    global _LIB, _LOADED, _HAS_AEAD, _HAS_SIMD, _HAS_RADIX, _LIB_PATH
     if _LOADED:
         return _LIB
     with _LOCK:
@@ -208,10 +301,11 @@ def _load_once() -> Optional[ctypes.CDLL]:
             _LOADED = True
             return None
         cand_path: Optional[Path] = None
+        src_mtime = _latest_src_mtime()
         for p in _default_lib_paths():
             if p.is_file():
                 try:
-                    if (not _SRC_FILE.is_file()) or (p.stat().st_mtime >= _SRC_FILE.stat().st_mtime):
+                    if (src_mtime == 0.0) or (p.stat().st_mtime >= src_mtime):
                         cand_path = p
                         break
                 except OSError:
@@ -227,10 +321,14 @@ def _load_once() -> Optional[ctypes.CDLL]:
                     _LIB_PATH = cand_path
                     _HAS_SIMD = bool(lib.hkv_has_simd())
                     _HAS_AEAD = bool(lib.hkv_has_aead())
+                    _HAS_RADIX = bool(
+                        hasattr(lib, "hkv_radix_abi_version") and int(lib.hkv_radix_abi_version()) >= 1
+                    )
             except Exception:
                 _LIB = None
                 _HAS_AEAD = False
                 _HAS_SIMD = False
+                _HAS_RADIX = False
         _LOADED = True
         return _LIB
 
@@ -252,6 +350,8 @@ def native_info() -> dict[str, Any]:
         "version": int(lib.hkv_native_version()) if lib is not None else 0,
         "simd": bool(_HAS_SIMD),
         "aead": bool(_HAS_AEAD),
+        "radix": bool(_HAS_RADIX),
+        "radix_abi": int(lib.hkv_radix_abi_version()) if (lib is not None and _HAS_RADIX) else 0,
         "path": str(_LIB_PATH) if _LIB_PATH is not None else None,
     }
 
@@ -473,6 +573,250 @@ def native_dcbox_score_mla(
     return ub, mid
 
 
+def native_radix_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_RADIX
+
+
+def native_radix_root_key(
+    format_version: int,
+    page_tokens: int,
+    model_fp32: bytes,
+    schema_hash32: bytes,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(model_fp32) != 32 or len(schema_hash32) != 32 or page_tokens <= 0:
+        return None
+    out = np.empty((32,), dtype=np.uint8)
+    m_keep, m_ptr, _ = _ptr_from_bytes_or_buf(model_fp32)
+    s_keep, s_ptr, _ = _ptr_from_bytes_or_buf(schema_hash32)
+    rc = int(
+        lib.hkv_radix_root_key(
+            int(format_version),
+            int(page_tokens),
+            m_ptr,
+            s_ptr,
+            int(out.ctypes.data),
+        )
+    )
+    del m_keep, s_keep
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_radix_chain_key(parent_key32: bytes, token_ids: Sequence[int] | np.ndarray) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(parent_key32) != 32:
+        return None
+    tids = np.ascontiguousarray(token_ids, dtype=np.uint32)
+    if tids.ndim != 1 or tids.size == 0:
+        return None
+    out = np.empty((32,), dtype=np.uint8)
+    p_keep, p_ptr, _ = _ptr_from_bytes_or_buf(parent_key32)
+    rc = int(
+        lib.hkv_radix_chain_key(
+            p_ptr,
+            int(tids.ctypes.data),
+            int(tids.size),
+            int(out.ctypes.data),
+        )
+    )
+    del p_keep, tids
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_radix_chain_pages(
+    root_key32: bytes,
+    token_ids: Sequence[int] | np.ndarray,
+    page_tokens: int,
+) -> Optional[list[bytes]]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(root_key32) != 32 or page_tokens <= 0:
+        return None
+    tids = np.ascontiguousarray(token_ids, dtype=np.uint32)
+    if tids.ndim != 1:
+        return None
+    if tids.size == 0:
+        return []
+    n_pages = (int(tids.size) + int(page_tokens) - 1) // int(page_tokens)
+    out = np.empty((n_pages, 32), dtype=np.uint8)
+    r_keep, r_ptr, _ = _ptr_from_bytes_or_buf(root_key32)
+    got = int(
+        lib.hkv_radix_chain_pages(
+            r_ptr,
+            int(tids.ctypes.data),
+            int(tids.size),
+            int(page_tokens),
+            int(out.ctypes.data),
+            n_pages,
+        )
+    )
+    del r_keep, tids
+    if got != n_pages:
+        return None
+    return [out[i].tobytes() for i in range(n_pages)]
+
+
+def native_radix_encode_header(
+    *,
+    format_version: int,
+    page_tokens: int,
+    n_tokens: int,
+    flags: int,
+    depth_pages: int,
+    prefix_tokens: int,
+    kv_bytes: int,
+    index_bytes: int,
+    recurrent_bytes: int,
+    node_key32: bytes,
+    parent_key32: bytes,
+    payload: bytes | bytearray | memoryview,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(node_key32) != 32 or len(parent_key32) != 32:
+        return None
+    hdr = np.empty((160,), dtype=np.uint8)
+    nk_keep, nk_ptr, _ = _ptr_from_bytes_or_buf(node_key32)
+    pk_keep, pk_ptr, _ = _ptr_from_bytes_or_buf(parent_key32)
+    p_keep, p_ptr, p_len = _ptr_from_bytes_or_buf(payload)
+    rc = int(
+        lib.hkv_radix_encode_header(
+            int(hdr.ctypes.data),
+            int(format_version),
+            int(page_tokens),
+            int(n_tokens),
+            int(flags),
+            int(depth_pages),
+            int(prefix_tokens),
+            int(kv_bytes),
+            int(index_bytes),
+            int(recurrent_bytes),
+            nk_ptr,
+            pk_ptr,
+            p_ptr,
+            p_len,
+        )
+    )
+    del nk_keep, pk_keep, p_keep
+    if rc != 0:
+        return None
+    return hdr.tobytes()
+
+
+def native_radix_verify_record(
+    record: bytes | bytearray | memoryview,
+    expected_node_key32: Optional[bytes] = None,
+) -> Optional[tuple[int, dict[str, Any]]]:
+    """Return `(rc, header_dict)` or `None` if native radix ABI is unavailable."""
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    r_keep, r_ptr, r_len = _ptr_from_bytes_or_buf(record)
+    if expected_node_key32 is not None:
+        if len(expected_node_key32) != 32:
+            return -6, {}
+        ek_keep, ek_ptr, _ = _ptr_from_bytes_or_buf(expected_node_key32)
+    else:
+        ek_keep, ek_ptr = None, 0
+
+    pt = ctypes.c_uint32(0)
+    nt = ctypes.c_uint32(0)
+    fl = ctypes.c_uint32(0)
+    dp = ctypes.c_uint32(0)
+    px = ctypes.c_uint64(0)
+    kb = ctypes.c_uint64(0)
+    ib = ctypes.c_uint64(0)
+    rb = ctypes.c_uint64(0)
+    out_nk = np.empty((32,), dtype=np.uint8)
+    out_pk = np.empty((32,), dtype=np.uint8)
+    rc = int(
+        lib.hkv_radix_verify_record(
+            r_ptr,
+            r_len,
+            ek_ptr,
+            ctypes.byref(pt),
+            ctypes.byref(nt),
+            ctypes.byref(fl),
+            ctypes.byref(dp),
+            ctypes.byref(px),
+            ctypes.byref(kb),
+            ctypes.byref(ib),
+            ctypes.byref(rb),
+            int(out_nk.ctypes.data),
+            int(out_pk.ctypes.data),
+        )
+    )
+    del r_keep, ek_keep
+    if rc != 0:
+        return rc, {}
+    return 0, {
+        "page_tokens": int(pt.value),
+        "n_tokens": int(nt.value),
+        "flags": int(fl.value),
+        "depth_pages": int(dp.value),
+        "prefix_tokens": int(px.value),
+        "kv_bytes": int(kb.value),
+        "index_bytes": int(ib.value),
+        "recurrent_bytes": int(rb.value),
+        "node_key": out_nk.tobytes(),
+        "parent_key": out_pk.tobytes(),
+    }
+
+
+def native_radix_score_xq_bounds(
+    q_f: np.ndarray,
+    raw_xq: np.ndarray | bytes | memoryview,
+    di: int,
+    n_keys: int,
+    inv_sq: float,
+    rec_stride: Optional[int] = None,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Zero-unpack Zig SIMD certified `[lo, hi]` screening over packed `Di + 4` byte `.xq` slices."""
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if n_keys <= 0:
+        return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
+    stride = int(di + 4) if rec_stride is None else int(rec_stride)
+    qf_c = np.ascontiguousarray(q_f, dtype=np.float32)
+    if qf_c.ndim != 2 or int(qf_c.shape[1]) != int(di):
+        return None
+    h_idx = int(qf_c.shape[0])
+    lo = np.empty((n_keys,), dtype=np.float64)
+    hi = np.empty((n_keys,), dtype=np.float64)
+    x_keep, x_ptr, x_len = _ptr_from_bytes_or_buf(raw_xq)
+    if x_len < int(n_keys) * stride:
+        return None
+    rc = int(
+        lib.hkv_radix_score_xq_bounds(
+            int(qf_c.ctypes.data),
+            h_idx,
+            int(di),
+            x_ptr,
+            stride,
+            int(n_keys),
+            float(inv_sq),
+            int(lo.ctypes.data),
+            int(hi.ctypes.data),
+        )
+    )
+    del x_keep, qf_c
+    if rc != 0:
+        return None
+    return lo, hi
+
+
 def native_sbox_score_qwen4(
     q_f: np.ndarray,
     raw_sboxes: np.ndarray | bytes | memoryview,
@@ -508,3 +852,247 @@ def native_sbox_score_qwen4(
     if rc != 0:
         return None
     return ub, mid
+
+
+def native_radix_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_RADIX
+
+
+def native_radix_root_key(
+    format_version: int,
+    page_tokens: int,
+    model_fp32: bytes,
+    schema_hash32: bytes,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(model_fp32) != 32 or len(schema_hash32) != 32 or page_tokens <= 0:
+        return None
+    out = np.empty((32,), dtype=np.uint8)
+    m_keep, m_ptr, _ = _ptr_from_bytes_or_buf(model_fp32)
+    s_keep, s_ptr, _ = _ptr_from_bytes_or_buf(schema_hash32)
+    rc = int(
+        lib.hkv_radix_root_key(
+            int(format_version),
+            int(page_tokens),
+            m_ptr,
+            s_ptr,
+            int(out.ctypes.data),
+        )
+    )
+    del m_keep, s_keep
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_radix_chain_key(parent_key32: bytes, token_ids: Sequence[int] | np.ndarray) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(parent_key32) != 32:
+        return None
+    tids = np.ascontiguousarray(token_ids, dtype=np.uint32)
+    if tids.ndim != 1 or tids.size == 0:
+        return None
+    out = np.empty((32,), dtype=np.uint8)
+    p_keep, p_ptr, _ = _ptr_from_bytes_or_buf(parent_key32)
+    rc = int(
+        lib.hkv_radix_chain_key(
+            p_ptr,
+            int(tids.ctypes.data),
+            int(tids.size),
+            int(out.ctypes.data),
+        )
+    )
+    del p_keep, tids
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_radix_chain_pages(
+    root_key32: bytes,
+    token_ids: Sequence[int] | np.ndarray,
+    page_tokens: int,
+) -> Optional[list[bytes]]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(root_key32) != 32 or page_tokens <= 0:
+        return None
+    tids = np.ascontiguousarray(token_ids, dtype=np.uint32)
+    if tids.ndim != 1:
+        return None
+    if tids.size == 0:
+        return []
+    n_pages = (int(tids.size) + int(page_tokens) - 1) // int(page_tokens)
+    out = np.empty((n_pages, 32), dtype=np.uint8)
+    r_keep, r_ptr, _ = _ptr_from_bytes_or_buf(root_key32)
+    got = int(
+        lib.hkv_radix_chain_pages(
+            r_ptr,
+            int(tids.ctypes.data),
+            int(tids.size),
+            int(page_tokens),
+            int(out.ctypes.data),
+            n_pages,
+        )
+    )
+    del r_keep, tids
+    if got != n_pages:
+        return None
+    return [out[i].tobytes() for i in range(n_pages)]
+
+
+def native_radix_encode_header(
+    *,
+    format_version: int,
+    page_tokens: int,
+    n_tokens: int,
+    flags: int,
+    depth_pages: int,
+    prefix_tokens: int,
+    kv_bytes: int,
+    index_bytes: int,
+    recurrent_bytes: int,
+    node_key32: bytes,
+    parent_key32: bytes,
+    payload: bytes | bytearray | memoryview,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if len(node_key32) != 32 or len(parent_key32) != 32:
+        return None
+    hdr = np.empty((160,), dtype=np.uint8)
+    nk_keep, nk_ptr, _ = _ptr_from_bytes_or_buf(node_key32)
+    pk_keep, pk_ptr, _ = _ptr_from_bytes_or_buf(parent_key32)
+    p_keep, p_ptr, p_len = _ptr_from_bytes_or_buf(payload)
+    rc = int(
+        lib.hkv_radix_encode_header(
+            int(hdr.ctypes.data),
+            int(format_version),
+            int(page_tokens),
+            int(n_tokens),
+            int(flags),
+            int(depth_pages),
+            int(prefix_tokens),
+            int(kv_bytes),
+            int(index_bytes),
+            int(recurrent_bytes),
+            nk_ptr,
+            pk_ptr,
+            p_ptr,
+            p_len,
+        )
+    )
+    del nk_keep, pk_keep, p_keep
+    if rc != 0:
+        return None
+    return hdr.tobytes()
+
+
+def native_radix_verify_record(
+    record: bytes | bytearray | memoryview,
+    expected_node_key32: Optional[bytes] = None,
+) -> Optional[tuple[int, dict[str, Any]]]:
+    """Return `(rc, header_dict)` or `None` if native radix ABI is unavailable."""
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    r_keep, r_ptr, r_len = _ptr_from_bytes_or_buf(record)
+    if expected_node_key32 is not None:
+        if len(expected_node_key32) != 32:
+            return -6, {}
+        ek_keep, ek_ptr, _ = _ptr_from_bytes_or_buf(expected_node_key32)
+    else:
+        ek_keep, ek_ptr = None, 0
+
+    pt = ctypes.c_uint32(0)
+    nt = ctypes.c_uint32(0)
+    fl = ctypes.c_uint32(0)
+    dp = ctypes.c_uint32(0)
+    px = ctypes.c_uint64(0)
+    kb = ctypes.c_uint64(0)
+    ib = ctypes.c_uint64(0)
+    rb = ctypes.c_uint64(0)
+    out_nk = np.empty((32,), dtype=np.uint8)
+    out_pk = np.empty((32,), dtype=np.uint8)
+    rc = int(
+        lib.hkv_radix_verify_record(
+            r_ptr,
+            r_len,
+            ek_ptr,
+            ctypes.byref(pt),
+            ctypes.byref(nt),
+            ctypes.byref(fl),
+            ctypes.byref(dp),
+            ctypes.byref(px),
+            ctypes.byref(kb),
+            ctypes.byref(ib),
+            ctypes.byref(rb),
+            int(out_nk.ctypes.data),
+            int(out_pk.ctypes.data),
+        )
+    )
+    del r_keep, ek_keep
+    if rc != 0:
+        return rc, {}
+    return 0, {
+        "page_tokens": int(pt.value),
+        "n_tokens": int(nt.value),
+        "flags": int(fl.value),
+        "depth_pages": int(dp.value),
+        "prefix_tokens": int(px.value),
+        "kv_bytes": int(kb.value),
+        "index_bytes": int(ib.value),
+        "recurrent_bytes": int(rb.value),
+        "node_key": out_nk.tobytes(),
+        "parent_key": out_pk.tobytes(),
+    }
+
+
+def native_radix_score_xq_bounds(
+    q_f: np.ndarray,
+    raw_xq: np.ndarray | bytes | memoryview,
+    di: int,
+    n_keys: int,
+    inv_sq: float,
+    rec_stride: Optional[int] = None,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Zero-unpack Zig SIMD certified `[lo, hi]` screening over packed `Di + 4` byte `.xq` slices."""
+    lib = _load_once()
+    if lib is None or not _HAS_RADIX:
+        return None
+    if n_keys <= 0:
+        return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
+    stride = int(di + 4) if rec_stride is None else int(rec_stride)
+    qf_c = np.ascontiguousarray(q_f, dtype=np.float32)
+    if qf_c.ndim != 2 or int(qf_c.shape[1]) != int(di):
+        return None
+    h_idx = int(qf_c.shape[0])
+    lo = np.empty((n_keys,), dtype=np.float64)
+    hi = np.empty((n_keys,), dtype=np.float64)
+    x_keep, x_ptr, x_len = _ptr_from_bytes_or_buf(raw_xq)
+    if x_len < int(n_keys) * stride:
+        return None
+    rc = int(
+        lib.hkv_radix_score_xq_bounds(
+            int(qf_c.ctypes.data),
+            h_idx,
+            int(di),
+            x_ptr,
+            stride,
+            int(n_keys),
+            float(inv_sq),
+            int(lo.ctypes.data),
+            int(hi.ctypes.data),
+        )
+    )
+    del x_keep, qf_c
+    if rc != 0:
+        return None
+    return lo, hi

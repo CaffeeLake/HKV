@@ -3603,6 +3603,7 @@ def save_qwen4_session(
     session_dir: Path,
     model_id: str = "",
     *,
+    model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
     """Persist a self-contained, immutable Qwen4 + HorizonKV NVMe L4 session with lossless bf16 bits.
@@ -3873,6 +3874,12 @@ def save_qwen4_session(
             },
             "layers": layers_meta,
         }
+        if model_fingerprint is not None:
+            from horizonkv.handoff import normalize_model_fingerprint
+
+            norm_fp = normalize_model_fingerprint(model_fingerprint)
+            payload["model_fingerprint"] = norm_fp
+            payload["model_hash"] = norm_fp["sha256"]
         if state_save_id is not None:
             payload["state_save_id"] = state_save_id
         if state_sha256 is not None:
@@ -3941,6 +3948,7 @@ def load_qwen4_session(
     expected_model_id: Optional[str] = None,
     async_prefetch: Optional[bool] = None,
     *,
+    expected_model_fingerprint: Optional[str | dict[str, Any]] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -3964,6 +3972,9 @@ def load_qwen4_session(
         raise ValueError(
             f"Unsupported Qwen4 session format={meta.get('format')!r} in {sdir}"
         )
+    from horizonkv.handoff import require_session_model_fingerprint
+
+    require_session_model_fingerprint(meta, sdir, expected_model_fingerprint)
     enc_meta = meta.get("encryption")
     sc: Optional[Any] = None
     if enc_meta is not None:

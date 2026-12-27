@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -19,11 +19,30 @@ from horizonkv.direct_io import (
     DirectIOFile,
     supports_o_direct,
 )
-from horizonkv.native import native_available, native_info
+from horizonkv.handoff import (
+    compute_layer_schema_hash,
+    compute_model_fingerprint,
+    model_fingerprint_bytes32,
+    normalize_model_fingerprint,
+    require_session_model_fingerprint,
+    validate_session_handoff,
+)
+from horizonkv.native import native_available, native_info, native_radix_available
 from horizonkv.qbox import (
     ClusteredBallBoxIndex,
     build_clustered_ball_box_index,
     select_candidate_mla_sboxes_chunk,
+)
+from horizonkv.radix import (
+    RadixColdStore,
+    RadixNodePin,
+    RadixNodeRecord,
+    RecurrentResumePlan,
+    pack_xq_int8_index,
+    radix_chain_key,
+    radix_chain_pages,
+    radix_root_key,
+    score_xq_bounds,
 )
 
 __all__: list[str] = [
@@ -43,6 +62,22 @@ __all__: list[str] = [
     "supports_o_direct",
     "native_available",
     "native_info",
+    "native_radix_available",
+    "compute_model_fingerprint",
+    "normalize_model_fingerprint",
+    "model_fingerprint_bytes32",
+    "compute_layer_schema_hash",
+    "require_session_model_fingerprint",
+    "validate_session_handoff",
+    "RadixColdStore",
+    "RadixNodePin",
+    "RadixNodeRecord",
+    "RecurrentResumePlan",
+    "radix_root_key",
+    "radix_chain_key",
+    "radix_chain_pages",
+    "pack_xq_int8_index",
+    "score_xq_bounds",
     "ClusteredBallBoxIndex",
     "build_clustered_ball_box_index",
     "select_candidate_mla_sboxes_chunk",
