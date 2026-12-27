@@ -49,6 +49,7 @@ import hashlib
 import inspect
 import io
 import json
+import math
 import os
 import shutil
 import sys
@@ -356,11 +357,19 @@ def _save_hot_state(
     return hot_rel, save_id, hot_sha256
 
 
-def _copy_fd_prefix(src_fd: int, dst: Path, n_bytes: int, *, drop_cache: bool = True) -> None:
+def _copy_fd_prefix(
+    src_fd: int,
+    dst: Path,
+    n_bytes: int,
+    *,
+    drop_cache: bool = True,
+    pread_fn: Optional[Callable[..., bytes]] = None,
+) -> None:
     """Atomically stream exact `n_bytes` from a pinned open FD into `dst` (never reopens by path!)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     out_fd = _open_tracked(tmp_dst, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    reader = _pread_all if pread_fn is None else pread_fn
     if drop_cache:
         _enable_direct_io_hints(out_fd)
     try:
@@ -368,7 +377,7 @@ def _copy_fd_prefix(src_fd: int, dst: Path, n_bytes: int, *, drop_cache: bool = 
         off = 0
         while off < n_bytes:
             take = min(chunk_sz, n_bytes - off)
-            buf = _pread_all(src_fd, take, off, drop_cache=drop_cache, parallel=False)
+            buf = reader(src_fd, take, off, drop_cache=drop_cache, parallel=False)
             _pwrite_all(out_fd, buf, off, drop_cache=drop_cache)
             off += len(buf)
         _fdatasync_and_drop_cache(out_fd, drop_cache=drop_cache)
@@ -388,11 +397,13 @@ def _copy_concat_fd_prefixes(
     dst: Path,
     *,
     drop_cache: bool = True,
+    pread_fn: Optional[Callable[..., bytes]] = None,
 ) -> None:
     """Atomically stream & concatenate exact byte prefixes from pinned open FDs into `dst`."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     out_fd = _open_tracked(tmp_dst, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    reader = _pread_all if pread_fn is None else pread_fn
     if drop_cache:
         _enable_direct_io_hints(out_fd)
     try:
@@ -404,7 +415,7 @@ def _copy_concat_fd_prefixes(
             off = 0
             while off < n_bytes:
                 take = min(chunk_sz, n_bytes - off)
-                buf = _pread_all(src_fd, take, off, drop_cache=drop_cache, parallel=False)
+                buf = reader(src_fd, take, off, drop_cache=drop_cache, parallel=False)
                 _pwrite_all(out_fd, buf, dst_off, drop_cache=drop_cache)
                 off += len(buf)
                 dst_off += len(buf)
@@ -811,6 +822,66 @@ def _quant_int8_rows_torch(
     return q.cpu().numpy(), scale.squeeze(-1).cpu().numpy()
 
 
+_VALID_TIER_POLICIES = ("nvme", "ram_first", "auto")
+_VALID_BOX_INDEX_MODES = ("disk", "ram", "gpu", "auto")
+
+
+def _normalize_tier_policy(tier_policy: str) -> str:
+    val = str(tier_policy).strip().lower()
+    if val not in _VALID_TIER_POLICIES:
+        raise ValueError(
+            f"Unsupported tier_policy={tier_policy!r}; expected 'nvme', 'ram_first', or 'auto'."
+        )
+    return val
+
+
+def _normalize_host_ram_budget_mib(host_ram_budget_mib: Optional[float]) -> Optional[float]:
+    if host_ram_budget_mib is None:
+        return None
+    val = float(host_ram_budget_mib)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"host_ram_budget_mib must be non-negative and finite, got {host_ram_budget_mib!r}."
+        )
+    return val
+
+
+def _normalize_use_o_direct(use_o_direct: bool | str) -> bool | str:
+    if isinstance(use_o_direct, bool):
+        return use_o_direct
+    if isinstance(use_o_direct, str):
+        v = use_o_direct.strip().lower()
+        if v == "auto":
+            return "auto"
+        if v in ("true", "1", "yes"):
+            return True
+        if v in ("false", "0", "no"):
+            return False
+    raise ValueError(f"Unsupported use_o_direct={use_o_direct!r}; expected False, True, or 'auto'.")
+
+
+def _budget_mib_to_bytes(host_ram_budget_mib: Optional[float]) -> int:
+    if host_ram_budget_mib is None or host_ram_budget_mib <= 0.0:
+        return 0
+    return max(1, int(float(host_ram_budget_mib) * 1024.0 * 1024.0))
+
+
+def _margin_norm_dtype(device: torch.device) -> torch.dtype:
+    return torch.float32 if device.type == "mps" else torch.float64
+
+
+def _safe_margin_l2_norm(x: torch.Tensor) -> torch.Tensor:
+    """Overflow-safe L2 norm for Higham UB rounding margins (MPS-safe without float64)."""
+    if x.device.type == "mps":
+        xf = x.to(torch.float32).abs()
+        m = xf.amax(dim=-1, keepdim=True)
+        safe_m = torch.where(m > 0.0, m, torch.ones_like(m))
+        scaled = xf / safe_m
+        # +1e-4 outward safety factor compensates float32 norm accumulation on MPS
+        return (m.squeeze(-1) * torch.sqrt((scaled * scaled).sum(dim=-1))) * 1.0001
+    return x.to(torch.float64).norm(dim=-1)
+
+
 def _matmul_dtype_for_device(device: torch.device) -> torch.dtype:
     """Choose fast overflow-safe matmul dtype for int8-box / int8-key dot products."""
     if device.type == "cuda":
@@ -1087,6 +1158,9 @@ class TorchHorizonMLACache:
         sbox_size: int = 8,
         box_index_mode: str = "disk",
         sbox_top_superboxes: int = 0,
+        tier_policy: str = "nvme",
+        host_ram_budget_mib: Optional[float] = None,
+        use_o_direct: bool | str = False,
         unlink_on_close: bool = True,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
@@ -1119,13 +1193,34 @@ class TorchHorizonMLACache:
         self.evict_box_page_cache = bool(evict_box_page_cache)
         eff_sbox = int(sbox_size)
         self.sbox_size: int = eff_sbox if eff_sbox > 1 else 0
+        self.tier_policy: str = _normalize_tier_policy(tier_policy)
+        self.host_ram_budget_mib: Optional[float] = _normalize_host_ram_budget_mib(host_ram_budget_mib)
+        self._ram_budget_bytes: int = _budget_mib_to_bytes(self.host_ram_budget_mib)
+        self.use_o_direct: bool | str = _normalize_use_o_direct(use_o_direct)
         eff_idx_mode = str(box_index_mode).strip().lower()
-        if eff_idx_mode not in ("disk", "ram", "gpu"):
-            raise ValueError(f"Unsupported box_index_mode={box_index_mode!r}; expected 'disk', 'ram', or 'gpu'.")
-        self.box_index_mode: str = eff_idx_mode
+        if eff_idx_mode not in _VALID_BOX_INDEX_MODES:
+            raise ValueError(
+                f"Unsupported box_index_mode={box_index_mode!r}; expected 'disk', 'ram', 'gpu', or 'auto'."
+            )
+        self._box_index_mode_config: str = eff_idx_mode
+        if eff_idx_mode == "auto":
+            if (
+                self.tier_policy in ("ram_first", "auto")
+                and self.host_ram_budget_mib is not None
+                and self.host_ram_budget_mib > 0.0
+            ):
+                self.box_index_mode: str = "ram"
+            else:
+                self.box_index_mode = "disk"
+        else:
+            self.box_index_mode = eff_idx_mode
         self.sbox_top_superboxes: int = max(0, int(sbox_top_superboxes))
         self.disk_path = Path(disk_path) if disk_path is not None else None
         self._unlink_on_close = bool(unlink_on_close)
+        self._spill_disk_path: Optional[Path] = None
+        self._spill_unlink_on_close: bool = False
+        self._hydrated_from_saved: bool = False
+        self._dio_by_fd: dict[int, Any] = {}
 
         # Counters
         self.offset: int = 0
@@ -1217,6 +1312,10 @@ class TorchHorizonMLACache:
         self._ram_cs: Optional[np.ndarray] = None
         self._ram_ps: Optional[np.ndarray] = None
         self._ram_pos: Optional[np.ndarray] = None
+        self._ram_boxes: Optional[np.ndarray] = None
+        self._ram_boxes_n: int = 0
+        self._ram_sboxes: Optional[np.ndarray] = None
+        self._ram_sboxes_n: int = 0
 
         # NVMe Direct-I/O state
         self._n_cold: int = 0
@@ -1263,15 +1362,37 @@ class TorchHorizonMLACache:
         self.last_query_stats: dict[str, int | float] = {}
 
         if self.disk_path is not None and not _open_existing:
-            self._open_disk_files(self.disk_path, truncate=True)
+            if (
+                self.tier_policy in ("ram_first", "auto")
+                and self._ram_budget_bytes > 0
+            ):
+                self._spill_disk_path = Path(self.disk_path)
+                self.is_disk: bool = False
+            else:
+                self.is_disk = True
+                self._open_disk_files(self.disk_path, truncate=True)
+        elif self.disk_path is not None and _open_existing:
+            self.is_disk = True
+        else:
+            self.is_disk = False
 
     # ------------------------------------------------------------------
     # Properties & resource lifecycle
     # ------------------------------------------------------------------
 
     @property
-    def is_disk(self) -> bool:
-        return self.disk_path is not None
+    def active_tier(self) -> str:
+        """Current active cold storage tier: `'ram'`, `'nvme_ram_index'`, or `'nvme_disk'`."""
+        if not self.is_disk:
+            return "ram"
+        if self.box_index_mode == "ram":
+            return "nvme_ram_index"
+        return "nvme_disk"
+
+    @property
+    def o_direct_active(self) -> bool:
+        """True if at least one open NVMe file descriptor is currently using Linux kernel O_DIRECT."""
+        return any(bool(getattr(dio, "is_o_direct", False)) for dio in self._dio_by_fd.values())
 
     @property
     def n_cold(self) -> int:
@@ -1308,6 +1429,115 @@ class TorchHorizonMLACache:
         self._sbox_tail_n = 0
         self._sbox_tail_loaded = True
 
+    def _should_use_direct_io(self, parent_dir: Path) -> bool:
+        if self.use_o_direct is False or not _IS_LINUX:
+            return False
+        try:
+            from horizonkv.direct_io import supports_o_direct
+
+            parent_dir.mkdir(parents=True, exist_ok=True)
+            return bool(supports_o_direct(parent_dir))
+        except Exception:
+            return False
+
+    def _open_layer_fd(
+        self,
+        path: Path,
+        *,
+        readonly: bool,
+        truncate: bool,
+        drop_cache: bool,
+        allow_o_direct: bool,
+    ) -> int:
+        if allow_o_direct:
+            from horizonkv.direct_io import DirectIOFile
+
+            dio = DirectIOFile(path, read_only=readonly, truncate=truncate, use_o_direct=True)
+            fd = int(dio.fd)
+            self._dio_by_fd[fd] = dio
+            return fd
+        if readonly:
+            fd = _open_tracked(path, os.O_RDONLY)
+        else:
+            flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if truncate else 0)
+            fd = _open_tracked(path, flags, 0o600)
+        if drop_cache:
+            _enable_direct_io_hints(fd)
+        return fd
+
+    def _close_layer_fd(self, fd: int, *, sync: bool = False, drop_cache: bool = True) -> None:
+        if fd < 0:
+            return
+        dio = self._dio_by_fd.pop(fd, None)
+        if dio is not None:
+            if sync and not dio.read_only:
+                try:
+                    dio.fdatasync()
+                except Exception:
+                    pass
+            try:
+                dio.close()
+            except Exception:
+                pass
+            return
+        if sync:
+            _fdatasync_and_drop_cache(fd, drop_cache=drop_cache)
+        try:
+            _close_tracked(fd)
+        except Exception:
+            pass
+
+    def _fd_pwrite(
+        self,
+        fd: int,
+        data: bytes | memoryview,
+        offset: int,
+        *,
+        drop_cache: bool = True,
+    ) -> int:
+        dio = self._dio_by_fd.get(fd)
+        if dio is not None:
+            return int(dio.pwrite(data, offset, drop_cache=drop_cache))
+        return _pwrite_all(fd, data, offset, drop_cache=drop_cache)
+
+    def _fd_pread(
+        self,
+        fd: int,
+        size: int,
+        offset: int,
+        *,
+        drop_cache: bool = True,
+        parallel: bool = True,
+    ) -> bytes:
+        dio = self._dio_by_fd.get(fd)
+        if dio is not None:
+            return dio.pread(size, offset, drop_cache=drop_cache)
+        return _pread_all(fd, size, offset, drop_cache=drop_cache, parallel=parallel)
+
+    def _fd_fdatasync(self, fd: int, *, drop_cache: bool = True) -> None:
+        if fd < 0:
+            return
+        dio = self._dio_by_fd.get(fd)
+        if dio is not None:
+            if not dio.read_only:
+                try:
+                    dio.fdatasync()
+                except Exception:
+                    pass
+            return
+        _fdatasync_and_drop_cache(fd, drop_cache=drop_cache)
+
+    def _fd_ftruncate(self, fd: int, new_size: int) -> None:
+        if fd < 0:
+            return
+        dio = self._dio_by_fd.get(fd)
+        if dio is not None:
+            with dio._write_lock:
+                os.ftruncate(fd, new_size)
+                dio._logical_size = int(new_size)
+            return
+        os.ftruncate(fd, new_size)
+
     def _open_disk_files(
         self,
         path: Path,
@@ -1327,32 +1557,58 @@ class TorchHorizonMLACache:
             else (Path(f"{path}.mla.sbox") if self.sbox_size > 1 else None)
         )
         self._base_readonly = bool(readonly)
+        allow_o_direct = self._should_use_direct_io(self._blk_file.parent)
         if readonly:
             if self._blk_file.exists():
-                self._blk_fd = _open_tracked(self._blk_file, os.O_RDONLY)
-                _enable_direct_io_hints(self._blk_fd)
+                self._blk_fd = self._open_layer_fd(
+                    self._blk_file,
+                    readonly=True,
+                    truncate=False,
+                    drop_cache=True,
+                    allow_o_direct=allow_o_direct,
+                )
             if self._box_file.exists():
-                self._box_fd = _open_tracked(self._box_file, os.O_RDONLY)
-                if self.evict_box_page_cache:
-                    _enable_direct_io_hints(self._box_fd)
+                self._box_fd = self._open_layer_fd(
+                    self._box_file,
+                    readonly=True,
+                    truncate=False,
+                    drop_cache=self.evict_box_page_cache,
+                    allow_o_direct=allow_o_direct,
+                )
             if self._sbox_file is not None and self._sbox_file.exists():
-                self._sbox_fd = _open_tracked(self._sbox_file, os.O_RDONLY)
-                if self.evict_box_page_cache:
-                    _enable_direct_io_hints(self._sbox_fd)
+                self._sbox_fd = self._open_layer_fd(
+                    self._sbox_file,
+                    readonly=True,
+                    truncate=False,
+                    drop_cache=self.evict_box_page_cache,
+                    allow_o_direct=allow_o_direct,
+                )
         else:
             self._blk_file.parent.mkdir(parents=True, exist_ok=True)
             self._box_file.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if truncate else 0)
-            self._blk_fd = _open_tracked(self._blk_file, flags, 0o600)
-            self._box_fd = _open_tracked(self._box_file, flags, 0o600)
-            _enable_direct_io_hints(self._blk_fd)
-            if self.evict_box_page_cache:
-                _enable_direct_io_hints(self._box_fd)
+            self._blk_fd = self._open_layer_fd(
+                self._blk_file,
+                readonly=False,
+                truncate=truncate,
+                drop_cache=True,
+                allow_o_direct=allow_o_direct,
+            )
+            self._box_fd = self._open_layer_fd(
+                self._box_file,
+                readonly=False,
+                truncate=truncate,
+                drop_cache=self.evict_box_page_cache,
+                allow_o_direct=allow_o_direct,
+            )
             if self._sbox_file is not None:
                 self._sbox_file.parent.mkdir(parents=True, exist_ok=True)
-                self._sbox_fd = _open_tracked(self._sbox_file, flags, 0o600)
-                if self.evict_box_page_cache:
-                    _enable_direct_io_hints(self._sbox_fd)
+                self._sbox_fd = self._open_layer_fd(
+                    self._sbox_file,
+                    readonly=False,
+                    truncate=truncate,
+                    drop_cache=self.evict_box_page_cache,
+                    allow_o_direct=allow_o_direct,
+                )
         self._init_tail_buffers()
 
     def _ensure_delta_files(self) -> None:
@@ -1420,24 +1676,24 @@ class TorchHorizonMLACache:
         """Flush NVMe file descriptors and evict Linux OS page cache."""
         if not self._base_readonly:
             if self._blk_fd >= 0:
-                _fdatasync_and_drop_cache(self._blk_fd, drop_cache=True)
+                self._fd_fdatasync(self._blk_fd, drop_cache=True)
             if self._box_fd >= 0:
-                _fdatasync_and_drop_cache(self._box_fd, drop_cache=self.evict_box_page_cache)
+                self._fd_fdatasync(self._box_fd, drop_cache=self.evict_box_page_cache)
             if self._sbox_fd >= 0:
-                _fdatasync_and_drop_cache(self._sbox_fd, drop_cache=self.evict_box_page_cache)
+                self._fd_fdatasync(self._sbox_fd, drop_cache=self.evict_box_page_cache)
         else:
-            if self._blk_fd >= 0:
+            if self._blk_fd >= 0 and self._blk_fd not in self._dio_by_fd:
                 _fadvise_dontneed(self._blk_fd, 0, 0)
-            if self._box_fd >= 0 and self.evict_box_page_cache:
+            if self._box_fd >= 0 and self.evict_box_page_cache and self._box_fd not in self._dio_by_fd:
                 _fadvise_dontneed(self._box_fd, 0, 0)
-            if self._sbox_fd >= 0 and self.evict_box_page_cache:
+            if self._sbox_fd >= 0 and self.evict_box_page_cache and self._sbox_fd not in self._dio_by_fd:
                 _fadvise_dontneed(self._sbox_fd, 0, 0)
         if self._delta_blk_fd >= 0:
-            _fdatasync_and_drop_cache(self._delta_blk_fd, drop_cache=True)
+            self._fd_fdatasync(self._delta_blk_fd, drop_cache=True)
         if self._delta_box_fd >= 0:
-            _fdatasync_and_drop_cache(self._delta_box_fd, drop_cache=self.evict_box_page_cache)
+            self._fd_fdatasync(self._delta_box_fd, drop_cache=self.evict_box_page_cache)
         if self._delta_sbox_fd >= 0:
-            _fdatasync_and_drop_cache(self._delta_sbox_fd, drop_cache=self.evict_box_page_cache)
+            self._fd_fdatasync(self._delta_sbox_fd, drop_cache=self.evict_box_page_cache)
         self._bytes_since_linux_sync = 0
 
     def _drain_prefetch(self) -> None:
@@ -1457,6 +1713,11 @@ class TorchHorizonMLACache:
         """Close NVMe file descriptors; unlinks base files only if `unlink_on_close=True`."""
         self._drain_prefetch()
         self._invalidate_resident_index()
+        self._ram_boxes = None
+        self._ram_boxes_n = 0
+        self._ram_sboxes = None
+        self._ram_sboxes_n = 0
+        unlink_base = bool(self._unlink_on_close or self._spill_unlink_on_close)
         for attr, drop_cache, is_ro in (
             ("_blk_fd", True, self._base_readonly),
             ("_box_fd", self.evict_box_page_cache, self._base_readonly),
@@ -1467,13 +1728,11 @@ class TorchHorizonMLACache:
         ):
             fd = getattr(self, attr, -1)
             if fd >= 0:
-                if _IS_LINUX and not is_ro and not self._unlink_on_close:
-                    _fdatasync_and_drop_cache(fd, drop_cache=drop_cache)
-                try:
-                    _close_tracked(fd)
-                except Exception:
-                    pass
+                need_sync = bool(_IS_LINUX and not is_ro and not unlink_base)
+                self._close_layer_fd(fd, sync=need_sync, drop_cache=drop_cache)
                 setattr(self, attr, -1)
+        for leftover_fd in list(self._dio_by_fd.keys()):
+            self._close_layer_fd(leftover_fd, sync=False)
         for p in (self._delta_blk_file, self._delta_box_file, self._delta_sbox_file):
             if p is not None:
                 try:
@@ -1483,11 +1742,17 @@ class TorchHorizonMLACache:
         self._delta_blk_file = None
         self._delta_box_file = None
         self._delta_sbox_file = None
-        if self._unlink_on_close:
+        if unlink_base:
             for p in (self._blk_file, self._box_file, self._sbox_file):
                 if p is not None:
                     try:
                         p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            if self._spill_disk_path is not None:
+                for suffix in (".mla.blk", ".mla.box", ".mla.sbox"):
+                    try:
+                        Path(f"{self._spill_disk_path}{suffix}").unlink(missing_ok=True)
                     except Exception:
                         pass
         # Crypto-shred / release per-session AEAD keys AFTER prefetch drained & FDs closed
@@ -1540,6 +1805,8 @@ class TorchHorizonMLACache:
 
     def resident_index_bytes(self) -> int:
         """Exact byte count of resident RAM/GPU box/sbox index (0 in default `box_index_mode='disk'`)."""
+        if not self.is_disk:
+            return int((self._ram_boxes_n + self._ram_sboxes_n) * self._box_bytes)
         if self.box_index_mode == "ram" and self._res_ram_buf is not None:
             return int(self._res_ram_buf.nbytes)
         if self.box_index_mode == "gpu" and self._res_gpu_tensors is not None:
@@ -1548,7 +1815,7 @@ class TorchHorizonMLACache:
 
     def gpu_kv_bytes(self) -> int:
         """True total active KV (+ resident GPU index, if enabled) bytes on `self.device`."""
-        extra = self.resident_index_bytes() if self.box_index_mode == "gpu" else 0
+        extra = self.resident_index_bytes() if (self.is_disk and self.box_index_mode == "gpu") else 0
         return self.hot_kv_bytes() + self.working_set_bytes() + extra
 
     def host_bytes(self) -> int:
@@ -1556,7 +1823,7 @@ class TorchHorizonMLACache:
         if self.is_disk:
             extra = self.resident_index_bytes() if self.box_index_mode == "ram" else 0
             return int(self._tail_n * self._tok_bytes) + extra
-        return int(self._n_cold * self._tok_bytes)
+        return int(self._n_cold * self._tok_bytes) + self.resident_index_bytes()
 
     def blk_disk_bytes(self) -> int:
         """Exact byte count of packed B-token blocks stored on NVMe (0 in RAM mode)."""
@@ -1591,6 +1858,11 @@ class TorchHorizonMLACache:
             "n_sboxes": self._n_sboxes,
             "sbox_size": self.sbox_size,
             "box_index_mode": self.box_index_mode,
+            "tier_policy": self.tier_policy,
+            "active_tier": self.active_tier,
+            "host_ram_budget_mib": self.host_ram_budget_mib,
+            "use_o_direct": self.use_o_direct,
+            "o_direct_active": self.o_direct_active,
             "tail_n": self._tail_n,
             "refresh_interval": self.refresh_interval,
             "refresh_phase": self.refresh_phase,
@@ -1630,7 +1902,7 @@ class TorchHorizonMLACache:
         ps_t, ps_np = _alloc_host_array((new_cap,), torch.float16, pin_memory=self.pin_memory)
         pos_t, pos_np = _alloc_host_array((new_cap,), torch.int32, pin_memory=self.pin_memory)
         pos_np[:] = -1
-        if self._n_cold > 0:
+        if self._n_cold > 0 and self._ram_c is not None:
             n = self._n_cold
             c_np[:n] = self._ram_c[:n]
             pe_np[:n] = self._ram_pe[:n]
@@ -1643,6 +1915,70 @@ class TorchHorizonMLACache:
         self._ram_ps_t, self._ram_ps = ps_t, ps_np
         self._ram_pos_t, self._ram_pos = pos_t, pos_np
         self._ram_cap = new_cap
+
+    def _ensure_ram_boxes_synced(self) -> None:
+        """Lazily build/sync RAM-resident Level-1 `.mla.box` and Level-2 `.mla.sbox` indexes for RAM-tier DC-Box pruning."""
+        if self.is_disk:
+            return
+        B = self.box_block_size
+        nb = self._n_cold // B
+        if nb < self._ram_boxes_n:
+            self._ram_boxes_n = nb
+        if nb > self._ram_boxes_n:
+            if self._ram_boxes is None or len(self._ram_boxes) < nb:
+                new_cap = max(256, (len(self._ram_boxes) * 2) if self._ram_boxes is not None else 256)
+                while new_cap < nb:
+                    new_cap *= 2
+                arr = np.empty((new_cap,), dtype=self._box_dtype)
+                if self._ram_boxes_n > 0 and self._ram_boxes is not None:
+                    arr[: self._ram_boxes_n] = self._ram_boxes[: self._ram_boxes_n]
+                self._ram_boxes = arr
+            assert self._ram_c is not None and self._ram_pe is not None
+            assert self._ram_cs is not None and self._ram_ps is not None
+            sub = 2048
+            b0 = self._ram_boxes_n
+            while b0 < nb:
+                b1 = min(b0 + sub, nb)
+                cnt = b1 - b0
+                t0, t1 = b0 * B, b1 * B
+                c_s = self._ram_c[t0:t1].reshape(cnt, B, self.d_c)
+                pe_s = self._ram_pe[t0:t1].reshape(cnt, B, self.d_pe)
+                cs_s = self._ram_cs[t0:t1].reshape(cnt, B)
+                ps_s = self._ram_ps[t0:t1].reshape(cnt, B)
+                c_min, c_max, c_scale = _compute_box_bounds(c_s, cs_s)
+                pe_min, pe_max, pe_scale = _compute_box_bounds(pe_s, ps_s)
+                dst = self._ram_boxes[b0:b1]
+                dst["c_min"] = c_min
+                dst["c_max"] = c_max
+                dst["pe_min"] = pe_min
+                dst["pe_max"] = pe_max
+                dst["c_scale"] = c_scale
+                dst["pe_scale"] = pe_scale
+                b0 = b1
+            self._ram_boxes_n = nb
+
+        S = self.sbox_size
+        if S > 1:
+            n_sb = nb // S
+            if n_sb < self._ram_sboxes_n:
+                self._ram_sboxes_n = n_sb
+            if n_sb > self._ram_sboxes_n:
+                if self._ram_sboxes is None or len(self._ram_sboxes) < n_sb:
+                    new_cap = max(64, (len(self._ram_sboxes) * 2) if self._ram_sboxes is not None else 64)
+                    while new_cap < n_sb:
+                        new_cap *= 2
+                    sarr = np.empty((new_cap,), dtype=self._box_dtype)
+                    if self._ram_sboxes_n > 0 and self._ram_sboxes is not None:
+                        sarr[: self._ram_sboxes_n] = self._ram_sboxes[: self._ram_sboxes_n]
+                    self._ram_sboxes = sarr
+                assert self._ram_boxes is not None
+                sb0 = self._ram_sboxes_n
+                self._ram_sboxes[sb0:n_sb] = _aggregate_superboxes(
+                    self._ram_boxes[sb0 * S : n_sb * S], S
+                )
+                self._ram_sboxes_n = n_sb
+        else:
+            self._ram_sboxes_n = 0
 
     def _invalidate_resident_index(self) -> None:
         self._res_index_kind = None
@@ -1693,14 +2029,14 @@ class TorchHorizonMLACache:
                 sbox_payload = memoryview(sboxes)
             if self._base_readonly:
                 local_sb = self._n_sboxes - self._base_n_sboxes
-                written = _pwrite_all(
+                written = self._fd_pwrite(
                     self._delta_sbox_fd,
                     sbox_payload,
                     local_sb * self._disk_box_bytes,
                     drop_cache=self.evict_box_page_cache,
                 )
             else:
-                written = _pwrite_all(
+                written = self._fd_pwrite(
                     self._sbox_fd,
                     sbox_payload,
                     self._n_sboxes * self._disk_box_bytes,
@@ -1772,10 +2108,10 @@ class TorchHorizonMLACache:
             prev_nb = self._n_blocks
             if self._base_readonly:
                 local_blk = self._n_blocks - self._base_n_blocks
-                w1 = _pwrite_all(
+                w1 = self._fd_pwrite(
                     self._delta_blk_fd, blk_payload, local_blk * self._disk_blk_bytes, drop_cache=True
                 )
-                w2 = _pwrite_all(
+                w2 = self._fd_pwrite(
                     self._delta_box_fd,
                     box_payload,
                     local_blk * self._disk_box_bytes,
@@ -1784,8 +2120,8 @@ class TorchHorizonMLACache:
             else:
                 blk_off = self._n_blocks * self._disk_blk_bytes
                 box_off = self._n_blocks * self._disk_box_bytes
-                w1 = _pwrite_all(self._blk_fd, blk_payload, blk_off, drop_cache=True)
-                w2 = _pwrite_all(
+                w1 = self._fd_pwrite(self._blk_fd, blk_payload, blk_off, drop_cache=True)
+                w2 = self._fd_pwrite(
                     self._box_fd, box_payload, box_off, drop_cache=self.evict_box_page_cache
                 )
             self._n_blocks += cnt
@@ -1802,7 +2138,7 @@ class TorchHorizonMLACache:
             return b""
         xsz = self._disk_box_bytes
         if not self._base_readonly or self._delta_sbox_fd < 0 or (sb0 + cnt) <= self._base_n_sboxes:
-            raw = _pread_all(
+            raw = self._fd_pread(
                 self._sbox_fd, cnt * xsz, sb0 * xsz, drop_cache=self.evict_box_page_cache
             )
             if self._layer_cipher is not None:
@@ -1810,7 +2146,7 @@ class TorchHorizonMLACache:
             return raw
         if sb0 >= self._base_n_sboxes:
             local_sb0 = sb0 - self._base_n_sboxes
-            raw = _pread_all(
+            raw = self._fd_pread(
                 self._delta_sbox_fd, cnt * xsz, local_sb0 * xsz, drop_cache=self.evict_box_page_cache
             )
             if self._delta_layer_cipher is not None:
@@ -1818,10 +2154,10 @@ class TorchHorizonMLACache:
             return raw
         n_base = self._base_n_sboxes - sb0
         n_delta = cnt - n_base
-        raw_base = _pread_all(
+        raw_base = self._fd_pread(
             self._sbox_fd, n_base * xsz, sb0 * xsz, drop_cache=self.evict_box_page_cache
         )
-        raw_delta = _pread_all(
+        raw_delta = self._fd_pread(
             self._delta_sbox_fd, n_delta * xsz, 0, drop_cache=self.evict_box_page_cache
         )
         if self._layer_cipher is not None:
@@ -1913,8 +2249,9 @@ class TorchHorizonMLACache:
         pe_max = torch.from_numpy(np.ascontiguousarray(boxes["pe_max"])).to(device=dev)
         cs = torch.from_numpy(np.ascontiguousarray(boxes["c_scale"])).to(device=dev)
         ps = torch.from_numpy(np.ascontiguousarray(boxes["pe_scale"])).to(device=dev)
-        c_abs_n = torch.maximum(c_min.abs(), c_max.abs()).to(torch.float64).norm(dim=-1) * cs.to(torch.float64)
-        pe_abs_n = torch.maximum(pe_min.abs(), pe_max.abs()).to(torch.float64).norm(dim=-1) * ps.to(torch.float64)
+        norm_dt = _margin_norm_dtype(dev)
+        c_abs_n = _safe_margin_l2_norm(torch.maximum(c_min.abs(), c_max.abs())) * cs.to(norm_dt)
+        pe_abs_n = _safe_margin_l2_norm(torch.maximum(pe_min.abs(), pe_max.abs())) * ps.to(norm_dt)
         new_t = (c_min, c_max, pe_min, pe_max, cs, ps, c_abs_n, pe_abs_n)
         if self._res_gpu_tensors is None or start == 0:
             self._res_gpu_tensors = new_t
@@ -1979,7 +2316,7 @@ class TorchHorizonMLACache:
         """Read (and authenticate/decrypt if encrypted) contiguous box range `[b0, b0 + cnt)` across base + delta fds."""
         xsz = self._disk_box_bytes
         if not self._base_readonly or self._delta_box_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
-            raw = _pread_all(
+            raw = self._fd_pread(
                 self._box_fd, cnt * xsz, b0 * xsz, drop_cache=self.evict_box_page_cache
             )
             if self._layer_cipher is not None:
@@ -1987,7 +2324,7 @@ class TorchHorizonMLACache:
             return raw
         if b0 >= self._base_n_blocks:
             local_b0 = b0 - self._base_n_blocks
-            raw = _pread_all(
+            raw = self._fd_pread(
                 self._delta_box_fd, cnt * xsz, local_b0 * xsz, drop_cache=self.evict_box_page_cache
             )
             if self._delta_layer_cipher is not None:
@@ -1995,10 +2332,10 @@ class TorchHorizonMLACache:
             return raw
         n_base = self._base_n_blocks - b0
         n_delta = cnt - n_base
-        raw_base = _pread_all(
+        raw_base = self._fd_pread(
             self._box_fd, n_base * xsz, b0 * xsz, drop_cache=self.evict_box_page_cache
         )
-        raw_delta = _pread_all(
+        raw_delta = self._fd_pread(
             self._delta_box_fd, n_delta * xsz, 0, drop_cache=self.evict_box_page_cache
         )
         if self._layer_cipher is not None:
@@ -2043,7 +2380,7 @@ class TorchHorizonMLACache:
         blk_dtype = self._blk_dtype
         if len(runs) <= 2:
             for s0, s1, cnt, off, glob_b0 in runs:
-                raw = _pread_all(fd, cnt * bsz, off, drop_cache=True, parallel=True)
+                raw = self._fd_pread(fd, cnt * bsz, off, drop_cache=True, parallel=True)
                 if lcipher is not None:
                     raw = lcipher.decrypt_records("blk", glob_b0, raw, plain_bsz)
                 out[s0:s1] = np.frombuffer(raw, dtype=blk_dtype, count=cnt)
@@ -2052,7 +2389,7 @@ class TorchHorizonMLACache:
 
             def _fetch_run(run: tuple[int, int, int, int, int]) -> tuple[int, int, np.ndarray]:
                 s0, s1, cnt, off, glob_b0 = run
-                raw = _pread_all(fd, cnt * bsz, off, drop_cache=True, parallel=False)
+                raw = self._fd_pread(fd, cnt * bsz, off, drop_cache=True, parallel=False)
                 if lcipher is not None:
                     raw = lcipher.decrypt_records("blk", glob_b0, raw, plain_bsz)
                 return s0, s1, np.frombuffer(raw, dtype=blk_dtype, count=cnt)
@@ -2097,6 +2434,112 @@ class TorchHorizonMLACache:
         )
         return np.concatenate([base_arr, delta_arr], axis=0), base_b + delta_b
 
+    def _spill_ram_to_disk(self, *, incoming_tokens: int = 0) -> None:
+        """Lazily spill Host-RAM cold archive to NVMe Direct-I/O and free Host RAM buffers."""
+        if self.is_disk or self._spill_disk_path is None:
+            return
+        self._drain_prefetch()
+        self._invalidate_resident_index()
+
+        n_existing = int(self._n_cold)
+        ram_tensors = (
+            self._ram_c_t,
+            self._ram_pe_t,
+            self._ram_cs_t,
+            self._ram_ps_t,
+            self._ram_pos_t,
+        )
+        ram_c = self._ram_c[:n_existing] if (n_existing > 0 and self._ram_c is not None) else None
+        ram_pe = self._ram_pe[:n_existing] if (n_existing > 0 and self._ram_pe is not None) else None
+        ram_cs = self._ram_cs[:n_existing] if (n_existing > 0 and self._ram_cs is not None) else None
+        ram_ps = self._ram_ps[:n_existing] if (n_existing > 0 and self._ram_ps is not None) else None
+        ram_pos = self._ram_pos[:n_existing] if (n_existing > 0 and self._ram_pos is not None) else None
+
+        # If hydrated from a saved encrypted session, fork a fresh salted cipher so spillover
+        # blocks NEVER reuse a GCM nonce with the immutable saved session files!
+        if self._hydrated_from_saved and self._session_cipher is not None and self._layer_cipher is not None:
+            layer_idx = self._layer_cipher.layer_idx
+            old_sc = self._session_cipher
+            new_sc = old_sc.spawn_fork()
+            self._session_cipher = new_sc
+            self._layer_cipher = new_sc.for_layer(layer_idx)
+            old_sc.release()
+
+        spill_path = self._spill_disk_path
+        if self._hydrated_from_saved:
+            try:
+                self._open_disk_files(spill_path, readonly=False, truncate=True)
+            except OSError:
+                spill_path = Path(tempfile.gettempdir()) / spill_path.name
+                self._spill_disk_path = spill_path
+                self._open_disk_files(spill_path, readonly=False, truncate=True)
+        else:
+            self._open_disk_files(spill_path, readonly=False, truncate=True)
+
+        self.disk_path = spill_path
+        self.is_disk = True
+        self._base_readonly = False
+        self._base_n_blocks = 0
+        self._base_n_sboxes = 0
+        self._n_blocks = 0
+        self._n_sboxes = 0
+        self._tail_n = 0
+        self._n_cold = 0
+
+        B = self.box_block_size
+        if n_existing > 0 and ram_c is not None:
+            assert ram_pe is not None and ram_cs is not None and ram_ps is not None and ram_pos is not None
+            nb = n_existing // B
+            rem = n_existing % B
+            if nb > 0:
+                n_fl = nb * B
+                self._write_blocks_disk(
+                    ram_c[:n_fl].reshape(nb, B, self.d_c),
+                    ram_pe[:n_fl].reshape(nb, B, self.d_pe),
+                    ram_cs[:n_fl].reshape(nb, B),
+                    ram_ps[:n_fl].reshape(nb, B),
+                    ram_pos[:n_fl].reshape(nb, B),
+                )
+            if rem > 0:
+                n_fl = nb * B
+                self._tail_c[:rem] = ram_c[n_fl:n_existing]
+                self._tail_pe[:rem] = ram_pe[n_fl:n_existing]
+                self._tail_cs[:rem] = ram_cs[n_fl:n_existing]
+                self._tail_ps[:rem] = ram_ps[n_fl:n_existing]
+                self._tail_pos[:rem] = ram_pos[n_fl:n_existing]
+            self._tail_n = rem
+            self._n_cold = self._n_blocks * B + self._tail_n
+
+        # Free all Host-RAM cold buffers immediately
+        del ram_c, ram_pe, ram_cs, ram_ps, ram_pos, ram_tensors
+        self._ram_c_t = None
+        self._ram_pe_t = None
+        self._ram_cs_t = None
+        self._ram_ps_t = None
+        self._ram_pos_t = None
+        self._ram_c = None
+        self._ram_pe = None
+        self._ram_cs = None
+        self._ram_ps = None
+        self._ram_pos = None
+        self._ram_cap = 0
+        self._ram_boxes = None
+        self._ram_boxes_n = 0
+        self._ram_sboxes = None
+        self._ram_sboxes_n = 0
+
+        # Adapt Stage-1 box/sbox index residency to the Host RAM budget (unless GPU index forced)
+        if self._box_index_mode_config != "gpu":
+            est_blocks = (n_existing + max(0, int(incoming_tokens))) // B
+            has_sbox = self._has_sbox_active() and self.sbox_size > 1
+            est_sboxes = (est_blocks // self.sbox_size) if has_sbox else 0
+            est_idx_cnt = est_sboxes if (has_sbox and est_sboxes > 0) else est_blocks
+            est_idx_bytes = est_idx_cnt * self._box_bytes
+            if self._ram_budget_bytes > 0 and est_idx_bytes <= self._ram_budget_bytes:
+                self.box_index_mode = "ram"
+            else:
+                self.box_index_mode = "disk"
+
     def _append_cold_int8(
         self,
         c_i8: np.ndarray,
@@ -2113,15 +2556,21 @@ class TorchHorizonMLACache:
         p_1 = pos_i32.reshape(-1).astype(np.int32, copy=False)
 
         if not self.is_disk:
-            self._ensure_ram_cap(self._n_cold + m)
-            s0, s1 = self._n_cold, self._n_cold + m
-            self._ram_c[s0:s1] = c_i8
-            self._ram_pe[s0:s1] = pe_i8
-            self._ram_cs[s0:s1] = cs_1
-            self._ram_ps[s0:s1] = ps_1
-            self._ram_pos[s0:s1] = p_1
-            self._n_cold = s1
-            return
+            if (
+                self._spill_disk_path is not None
+                and self.host_bytes() + m * self._tok_bytes > self._ram_budget_bytes
+            ):
+                self._spill_ram_to_disk(incoming_tokens=m)
+            else:
+                self._ensure_ram_cap(self._n_cold + m)
+                s0, s1 = self._n_cold, self._n_cold + m
+                self._ram_c[s0:s1] = c_i8
+                self._ram_pe[s0:s1] = pe_i8
+                self._ram_cs[s0:s1] = cs_1
+                self._ram_ps[s0:s1] = ps_1
+                self._ram_pos[s0:s1] = p_1
+                self._n_cold = s1
+                return
 
         B = self.box_block_size
         if self._tail_n > 0:
@@ -2160,6 +2609,18 @@ class TorchHorizonMLACache:
             self._tail_pos[:rem] = p_all
         self._tail_n = rem
         self._n_cold = self._n_blocks * B + self._tail_n
+
+        # If running under an adaptive RAM budget with RAM-resident index, demote to disk if index outgrows budget
+        if (
+            self.tier_policy in ("ram_first", "auto")
+            and self._ram_budget_bytes > 0
+            and self.box_index_mode == "ram"
+            and self._box_index_mode_config != "ram"
+        ):
+            idx_cnt = self._n_sboxes if (self._has_sbox_active() and self._n_sboxes > 0) else self._n_blocks
+            if idx_cnt * self._box_bytes > self._ram_budget_bytes:
+                self.box_index_mode = "disk"
+                self._invalidate_resident_index()
 
     def _evict_to_cold(
         self,
@@ -2314,6 +2775,15 @@ class TorchHorizonMLACache:
             return
         if not self.is_disk:
             self._n_cold = new_n
+            new_nb = new_n // self.box_block_size
+            if self._ram_boxes_n > new_nb:
+                self._ram_boxes_n = new_nb
+            if self.sbox_size > 1:
+                new_nsb = new_nb // self.sbox_size
+                if self._ram_sboxes_n > new_nsb:
+                    self._ram_sboxes_n = new_nsb
+            else:
+                self._ram_sboxes_n = 0
             return
         B = self.box_block_size
         new_nb = new_n // B
@@ -2351,17 +2821,17 @@ class TorchHorizonMLACache:
         if not self._base_readonly:
             if self._blk_fd >= 0:
                 try:
-                    os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
+                    self._fd_ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
                 except Exception:
                     pass
             if self._box_fd >= 0:
                 try:
-                    os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
+                    self._fd_ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
                 except Exception:
                     pass
             if self._sbox_fd >= 0:
                 try:
-                    os.ftruncate(self._sbox_fd, self._n_sboxes * self._disk_box_bytes)
+                    self._fd_ftruncate(self._sbox_fd, self._n_sboxes * self._disk_box_bytes)
                 except Exception:
                     pass
         else:
@@ -2374,17 +2844,17 @@ class TorchHorizonMLACache:
             delta_nsb = max(0, self._n_sboxes - self._base_n_sboxes)
             if self._delta_blk_fd >= 0:
                 try:
-                    os.ftruncate(self._delta_blk_fd, delta_nb * self._disk_blk_bytes)
+                    self._fd_ftruncate(self._delta_blk_fd, delta_nb * self._disk_blk_bytes)
                 except Exception:
                     pass
             if self._delta_box_fd >= 0:
                 try:
-                    os.ftruncate(self._delta_box_fd, delta_nb * self._disk_box_bytes)
+                    self._fd_ftruncate(self._delta_box_fd, delta_nb * self._disk_box_bytes)
                 except Exception:
                     pass
             if self._delta_sbox_fd >= 0:
                 try:
-                    os.ftruncate(self._delta_sbox_fd, delta_nsb * self._disk_box_bytes)
+                    self._fd_ftruncate(self._delta_sbox_fd, delta_nsb * self._disk_box_bytes)
                 except Exception:
                     pass
 
@@ -2481,8 +2951,8 @@ class TorchHorizonMLACache:
             return torch.device("cpu")
         if self.box_scan_device in ("device", "cuda", "mps"):
             return self.device if self.box_scan_device == "device" else torch.device(self.box_scan_device)
-        # "auto": on CUDA + NVMe disk mode, scan .box on CPU so 0 bytes of .box cross PCIe!
-        if self.is_disk and self.device.type == "cuda":
+        # "auto": on CUDA/MPS + NVMe disk mode, scan .box/.sbox on CPU (Zig SIMD, 0 PCIe bytes!)
+        if self.is_disk and self.device.type in ("cuda", "mps"):
             return torch.device("cpu")
         return self.device
 
@@ -2513,8 +2983,9 @@ class TorchHorizonMLACache:
         qp = q_pe.detach().reshape(-1, self.d_pe).to(device=scan_dev, dtype=ub_dtype)
         qc_pos, qc_neg = torch.clamp(qc, min=0.0), torch.clamp(qc, max=0.0)
         qp_pos, qp_neg = torch.clamp(qp, min=0.0), torch.clamp(qp, max=0.0)
-        qc_norm = qc.to(torch.float64).norm(dim=-1)
-        qp_norm = qp.to(torch.float64).norm(dim=-1)
+        norm_dt = _margin_norm_dtype(scan_dev)
+        qc_norm = _safe_margin_l2_norm(qc)
+        qp_norm = _safe_margin_l2_norm(qp)
         c_dc = float((self.d_c + 4) * (2.0 ** -22))
         c_dp = float((self.d_pe + 4) * (2.0 ** -22))
 
@@ -2535,8 +3006,8 @@ class TorchHorizonMLACache:
 
             ub_c = (torch.matmul(qc_pos, c_max.T) + torch.matmul(qc_neg, c_min.T)) * cs[None, :]
             ub_p = (torch.matmul(qp_pos, pe_max.T) + torch.matmul(qp_neg, pe_min.T)) * ps[None, :]
-            c_abs_norm = torch.maximum(c_min.abs(), c_max.abs()).to(torch.float64).norm(dim=-1) * cs.to(torch.float64)
-            pe_abs_norm = torch.maximum(pe_min.abs(), pe_max.abs()).to(torch.float64).norm(dim=-1) * ps.to(torch.float64)
+            c_abs_norm = _safe_margin_l2_norm(torch.maximum(c_min.abs(), c_max.abs())) * cs.to(norm_dt)
+            pe_abs_norm = _safe_margin_l2_norm(torch.maximum(pe_min.abs(), pe_max.abs())) * ps.to(norm_dt)
             ub_margin = (
                 c_dc * (qc_norm[:, None] * c_abs_norm[None, :])
                 + c_dp * (qp_norm[:, None] * pe_abs_norm[None, :])
@@ -2635,8 +3106,8 @@ class TorchHorizonMLACache:
             qp = q_pe.detach().reshape(-1, self.d_pe).to(device=dev, dtype=torch.float32)
             qc_pos, qc_neg = torch.clamp(qc, min=0.0), torch.clamp(qc, max=0.0)
             qp_pos, qp_neg = torch.clamp(qp, min=0.0), torch.clamp(qp, max=0.0)
-            qc_norm = qc.to(torch.float64).norm(dim=-1)
-            qp_norm = qp.to(torch.float64).norm(dim=-1)
+            qc_norm = _safe_margin_l2_norm(qc)
+            qp_norm = _safe_margin_l2_norm(qp)
             c_dc = float((self.d_c + 4) * (2.0 ** -22))
             c_dp = float((self.d_pe + 4) * (2.0 ** -22))
 
@@ -2718,8 +3189,9 @@ class TorchHorizonMLACache:
             qp = q_pe.detach().reshape(-1, self.d_pe).to(device=scan_dev, dtype=ub_dtype)
             qc_pos, qc_neg = torch.clamp(qc, min=0.0), torch.clamp(qc, max=0.0)
             qp_pos, qp_neg = torch.clamp(qp, min=0.0), torch.clamp(qp, max=0.0)
-            qc_norm = qc.to(torch.float64).norm(dim=-1)
-            qp_norm = qp.to(torch.float64).norm(dim=-1)
+            norm_dt = _margin_norm_dtype(scan_dev)
+            qc_norm = _safe_margin_l2_norm(qc)
+            qp_norm = _safe_margin_l2_norm(qp)
             c_dc = float((self.d_c + 4) * (2.0 ** -22))
             c_dp = float((self.d_pe + 4) * (2.0 ** -22))
 
@@ -2744,8 +3216,8 @@ class TorchHorizonMLACache:
 
                 ub_c = (torch.matmul(qc_pos, c_max.T) + torch.matmul(qc_neg, c_min.T)) * cs[None, :]
                 ub_p = (torch.matmul(qp_pos, pe_max.T) + torch.matmul(qp_neg, pe_min.T)) * ps[None, :]
-                c_abs_norm = torch.maximum(c_min.abs(), c_max.abs()).to(torch.float64).norm(dim=-1) * cs.to(torch.float64)
-                pe_abs_norm = torch.maximum(pe_min.abs(), pe_max.abs()).to(torch.float64).norm(dim=-1) * ps.to(torch.float64)
+                c_abs_norm = _safe_margin_l2_norm(torch.maximum(c_min.abs(), c_max.abs())) * cs.to(norm_dt)
+                pe_abs_norm = _safe_margin_l2_norm(torch.maximum(pe_min.abs(), pe_max.abs())) * ps.to(norm_dt)
                 ub_margin = (
                     c_dc * (qc_norm[:, None] * c_abs_norm[None, :])
                     + c_dp * (qp_norm[:, None] * pe_abs_norm[None, :])
@@ -2827,6 +3299,92 @@ class TorchHorizonMLACache:
                 rm += 1
         return np.sort(np.array(picked, dtype=np.int32))
 
+    @staticmethod
+    def _select_row_sboxes(row_ub: np.ndarray, row_mid: np.ndarray, cap: int, ub_frac: float = 0.75) -> np.ndarray:
+        """Select up to `cap` unique super-box IDs for one query token from UB + Mid rows."""
+        n_c = int(row_ub.shape[0])
+        k_tot = max(0, min(int(cap), n_c))
+        if k_tot <= 0:
+            return np.empty((0,), dtype=np.int32)
+        if k_tot >= n_c:
+            return np.arange(n_c, dtype=np.int32)
+        k_u = int(round(k_tot * ub_frac))
+        k_m = k_tot - k_u
+        parts: list[np.ndarray] = []
+        if k_u > 0:
+            parts.append(np.argpartition(-row_ub, k_u - 1)[:k_u].astype(np.int32))
+        if k_m > 0:
+            parts.append(np.argpartition(-row_mid, k_m - 1)[:k_m].astype(np.int32))
+        return np.unique(np.concatenate(parts)).astype(np.int32, copy=False)
+
+    def _unpack_active_sboxes_qbox(self, n_sb: int) -> tuple[Any, Any, int, int]:
+        """Unpack active `.mla.sbox` index into zero-copy `(c_sboxes, pe_sboxes)` `PackedKeySBoxes` views."""
+        from horizonkv.qbox import PackedKeySBoxes
+
+        S = self.sbox_size
+        sbox_bytes_read = 0
+        pcie_sbox_bytes = 0
+        if self.box_index_mode == "ram":
+            nvme_sync, _ = self._ensure_resident_index("sbox", n_sb)
+            sbox_bytes_read += nvme_sync
+            assert self._res_ram_buf is not None
+            sboxes_arr = np.frombuffer(self._res_ram_buf, dtype=self._box_dtype, count=n_sb)
+            c_sb = PackedKeySBoxes(
+                bmin=sboxes_arr["c_min"],
+                bmax=sboxes_arr["c_max"],
+                bscale=sboxes_arr["c_scale"],
+                sbox_size=S,
+                n_keys=n_sb * S,
+            )
+            pe_sb = PackedKeySBoxes(
+                bmin=sboxes_arr["pe_min"],
+                bmax=sboxes_arr["pe_max"],
+                bscale=sboxes_arr["pe_scale"],
+                sbox_size=S,
+                n_keys=n_sb * S,
+            )
+            return c_sb, pe_sb, sbox_bytes_read, pcie_sbox_bytes
+        if self.box_index_mode == "gpu":
+            nvme_sync, pcie_sync = self._ensure_resident_index("sbox", n_sb)
+            sbox_bytes_read += nvme_sync
+            pcie_sbox_bytes += pcie_sync
+            assert self._res_gpu_tensors is not None
+            c_min_t, c_max_t, pe_min_t, pe_max_t, cs_t, ps_t, _, _ = self._res_gpu_tensors
+            c_sb = PackedKeySBoxes(
+                bmin=c_min_t[:n_sb].cpu().numpy(),
+                bmax=c_max_t[:n_sb].cpu().numpy(),
+                bscale=cs_t[:n_sb].cpu().numpy(),
+                sbox_size=S,
+                n_keys=n_sb * S,
+            )
+            pe_sb = PackedKeySBoxes(
+                bmin=pe_min_t[:n_sb].cpu().numpy(),
+                bmax=pe_max_t[:n_sb].cpu().numpy(),
+                bscale=ps_t[:n_sb].cpu().numpy(),
+                sbox_size=S,
+                n_keys=n_sb * S,
+            )
+            return c_sb, pe_sb, sbox_bytes_read, pcie_sbox_bytes
+
+        raw_sbox = self._pread_sbox_range(0, n_sb)
+        sbox_bytes_read += n_sb * self._disk_box_bytes
+        sboxes_arr = np.frombuffer(raw_sbox, dtype=self._box_dtype, count=n_sb)
+        c_sb = PackedKeySBoxes(
+            bmin=sboxes_arr["c_min"],
+            bmax=sboxes_arr["c_max"],
+            bscale=sboxes_arr["c_scale"],
+            sbox_size=S,
+            n_keys=n_sb * S,
+        )
+        pe_sb = PackedKeySBoxes(
+            bmin=sboxes_arr["pe_min"],
+            bmax=sboxes_arr["pe_max"],
+            bscale=sboxes_arr["pe_scale"],
+            sbox_size=S,
+            n_keys=n_sb * S,
+        )
+        return c_sb, pe_sb, sbox_bytes_read, pcie_sbox_bytes
+
     def _select_candidate_blocks_disk(
         self,
         q_nope_abs: torch.Tensor,  # (N_Q, d_c)
@@ -2878,29 +3436,79 @@ class TorchHorizonMLACache:
 
         if use_sbox:
             # Stage 1a: Scan tiny Level-2 .mla.sbox index (8x smaller than .mla.box!)
-            k_sb_u = max(18, k_ub)
-            k_sb_m = max(4, k_mid // 2)
-            sb_nu, sb_iu, sb_nm, sb_im, sbox_bytes_read, pcie_sbox_bytes = self._scan_index_topk(
-                "sbox", n_sb, q_nope_abs, q_pe, k_sb_u, k_sb_m, chunk_blocks=chunk_blocks
-            )
-
             per_q_sboxes: Optional[list[np.ndarray]] = None
-            if n_queries > 1 and n_heads > 0:
-                per_q_sboxes = [
-                    self._rank_interleave_cap(
-                        sb_iu[t * n_heads : (t + 1) * n_heads],
-                        sb_nu[t * n_heads : (t + 1) * n_heads],
-                        sb_im[t * n_heads : (t + 1) * n_heads],
-                        sb_nm[t * n_heads : (t + 1) * n_heads],
-                        eff_max_sboxes,
-                    )
-                    for t in range(n_queries)
-                ]
-                union_sboxes = np.unique(np.concatenate(per_q_sboxes)).astype(np.int32)
-            else:
-                union_sboxes = self._rank_interleave_cap(
-                    sb_iu, sb_nu, sb_im, sb_nm, eff_max_sboxes
+            q_total_rows = int(q_nope_abs.reshape(-1, self.d_c).shape[0])
+            q_h_chunk = n_heads if n_heads > 0 else (q_total_rows // max(1, n_queries))
+            if n_queries > 1 and q_h_chunk > 0 and (q_h_chunk * n_queries == q_total_rows):
+                # Multi-token chunk QBox Stage-1a: unpack active .mla.sbox into zero-copy PackedKeySBoxes
+                # and invoke select_candidate_mla_sboxes_chunk so 100% of query tokens in the chunk are
+                # covered with zero stride blind spots while preserving exact per-query causal isolation.
+                from horizonkv.qbox import qbox_score_mla_numpy, select_candidate_mla_sboxes_chunk
+
+                c_sboxes, pe_sboxes, sbox_bytes_read, pcie_sbox_bytes = self._unpack_active_sboxes_qbox(n_sb)
+                qc_3d = (
+                    q_nope_abs.detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .reshape(n_queries, q_h_chunk, self.d_c)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .numpy()
                 )
+                qp_3d = (
+                    q_pe.detach()
+                    .to(device="cpu", dtype=torch.float32)
+                    .reshape(n_queries, q_h_chunk, self.d_pe)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .numpy()
+                )
+                chunk_sboxes = select_candidate_mla_sboxes_chunk(
+                    qc_3d,
+                    qp_3d,
+                    c_sboxes,
+                    pe_sboxes,
+                    top_sboxes=eff_max_sboxes,
+                    q_block_size=min(16, n_queries),
+                    ub_frac=0.75,
+                    sink_sboxes=0,
+                    local_sboxes=0,
+                    max_sbox_exclusive=n_sb,
+                )
+                if return_per_query and n_heads > 0:
+                    ub_q, mid_q = qbox_score_mla_numpy(
+                        qc_3d, qp_3d, c_sboxes, pe_sboxes, q_block_size=1
+                    )
+                    per_q_sboxes = [
+                        self._select_row_sboxes(ub_q[t], mid_q[t], eff_max_sboxes, ub_frac=0.75)
+                        for t in range(n_queries)
+                    ]
+                    union_sboxes = np.unique(
+                        np.concatenate([chunk_sboxes, *per_q_sboxes])
+                    ).astype(np.int32)
+                else:
+                    union_sboxes = chunk_sboxes
+            else:
+                k_sb_u = max(18, k_ub)
+                k_sb_m = max(4, k_mid // 2)
+                sb_nu, sb_iu, sb_nm, sb_im, sbox_bytes_read, pcie_sbox_bytes = self._scan_index_topk(
+                    "sbox", n_sb, q_nope_abs, q_pe, k_sb_u, k_sb_m, chunk_blocks=chunk_blocks
+                )
+                if n_queries > 1 and n_heads > 0:
+                    per_q_sboxes = [
+                        self._rank_interleave_cap(
+                            sb_iu[t * n_heads : (t + 1) * n_heads],
+                            sb_nu[t * n_heads : (t + 1) * n_heads],
+                            sb_im[t * n_heads : (t + 1) * n_heads],
+                            sb_nm[t * n_heads : (t + 1) * n_heads],
+                            eff_max_sboxes,
+                        )
+                        for t in range(n_queries)
+                    ]
+                    union_sboxes = np.unique(np.concatenate(per_q_sboxes)).astype(np.int32)
+                else:
+                    union_sboxes = self._rank_interleave_cap(
+                        sb_iu, sb_nu, sb_im, sb_nm, eff_max_sboxes
+                    )
 
             # Stage 1b: Selective QD=16 parallel NVMe read of ONLY surviving Level-1 .mla.box spans (+ tail blocks)
             tail_b0 = n_sb * S
@@ -2984,6 +3592,198 @@ class TorchHorizonMLACache:
             if return_per_query
             else (cand, box_bytes_read, pcie_box_bytes)
         )
+
+    def _select_candidate_blocks_ram(
+        self,
+        q_nope_abs: torch.Tensor,  # (N_Q, d_c)
+        q_pe: torch.Tensor,        # (N_Q, d_pe)
+        top_blocks_per_q: int,
+        chunk_blocks: int = 16384,
+        *,
+        n_heads: int = 0,
+        n_queries: int = 1,
+        return_per_query: bool = False,
+    ) -> tuple[Any, ...]:
+        """Stage 1 (Host-RAM tier): Two-stage Level-2 Super-Box + Level-1 Box-Bound pruning in RAM via Zig SIMD."""
+        self._ensure_ram_boxes_synced()
+        nb = self._ram_boxes_n
+        if nb == 0:
+            empty = np.empty((0,), dtype=np.int32)
+            return (empty, None) if return_per_query else (empty,)
+        if top_blocks_per_q <= 0 or nb <= top_blocks_per_q:
+            all_b = np.arange(nb, dtype=np.int32)
+            return (all_b, None) if return_per_query else (all_b,)
+
+        k_ub = max(1, top_blocks_per_q // 2)
+        k_mid = max(1, top_blocks_per_q - k_ub)
+
+        def _cap_ranked(ai: np.ndarray, av: np.ndarray, cap: int) -> np.ndarray:
+            c = np.unique(ai.reshape(-1)).astype(np.int32)
+            if cap > 0 and c.size > cap:
+                blk_best: dict[int, float] = {}
+                for b_id, sc in zip(ai.reshape(-1).tolist(), av.reshape(-1).tolist()):
+                    if b_id not in blk_best or sc > blk_best[b_id]:
+                        blk_best[b_id] = sc
+                ranked = sorted(blk_best.items(), key=lambda kv: kv[1], reverse=True)
+                c = np.sort(np.array([b for b, _ in ranked[:cap]], dtype=np.int32))
+            return c
+
+        qc_np = np.ascontiguousarray(q_nope_abs.detach().reshape(-1, self.d_c).to(device="cpu", dtype=torch.float32).numpy())
+        qp_np = np.ascontiguousarray(q_pe.detach().reshape(-1, self.d_pe).to(device="cpu", dtype=torch.float32).numpy())
+
+        def _scan_ram_arr_topk(arr: np.ndarray, count: int, ku: int, km: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            tv_u: list[np.ndarray] = []
+            ti_u: list[np.ndarray] = []
+            tv_m: list[np.ndarray] = []
+            ti_m: list[np.ndarray] = []
+            for b0 in range(0, count, chunk_blocks):
+                b1 = min(b0 + chunk_blocks, count)
+                cnt = b1 - b0
+                raw_slice = memoryview(arr[b0:b1]).cast("B")
+                ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw_slice, cnt)
+                vu, iu = self._topk_2d_np(ub, ku, offset=b0)
+                vm, im = self._topk_2d_np(mid, km, offset=b0)
+                tv_u.append(vu)
+                ti_u.append(iu)
+                tv_m.append(vm)
+                ti_m.append(im)
+            nu, iu_f = self._merge_topk_chunks_norm(tv_u, ti_u, ku)
+            nm, im_f = self._merge_topk_chunks_norm(tv_m, ti_m, km)
+            return nu, iu_f, nm, im_f
+
+        S = self.sbox_size
+        n_sb = self._ram_sboxes_n if (S > 1 and self._ram_sboxes is not None) else 0
+        eff_heads = n_heads if n_heads > 0 else int(qc_np.shape[0])
+        eff_max_sboxes = (
+            self.sbox_top_superboxes
+            if self.sbox_top_superboxes > 0
+            else max(128, 16 * eff_heads, self.max_cand_blocks)
+        )
+        use_sbox = (n_sb > eff_max_sboxes) and (n_sb * S <= nb)
+        assert self._ram_boxes is not None
+
+        if use_sbox:
+            assert self._ram_sboxes is not None
+            per_q_sboxes: Optional[list[np.ndarray]] = None
+            q_total_rows = int(qc_np.shape[0])
+            q_h_chunk = n_heads if n_heads > 0 else (q_total_rows // max(1, n_queries))
+            if n_queries > 1 and q_h_chunk > 0 and (q_h_chunk * n_queries == q_total_rows):
+                from horizonkv.qbox import PackedKeySBoxes, qbox_score_mla_numpy, select_candidate_mla_sboxes_chunk
+
+                sb_view = self._ram_sboxes[:n_sb]
+                c_sboxes = PackedKeySBoxes(
+                    bmin=sb_view["c_min"], bmax=sb_view["c_max"], bscale=sb_view["c_scale"], sbox_size=S, n_keys=n_sb * S
+                )
+                pe_sboxes = PackedKeySBoxes(
+                    bmin=sb_view["pe_min"], bmax=sb_view["pe_max"], bscale=sb_view["pe_scale"], sbox_size=S, n_keys=n_sb * S
+                )
+                qc_3d = np.ascontiguousarray(qc_np.reshape(n_queries, q_h_chunk, self.d_c).transpose(1, 0, 2))
+                qp_3d = np.ascontiguousarray(qp_np.reshape(n_queries, q_h_chunk, self.d_pe).transpose(1, 0, 2))
+                chunk_sboxes = select_candidate_mla_sboxes_chunk(
+                    qc_3d,
+                    qp_3d,
+                    c_sboxes,
+                    pe_sboxes,
+                    top_sboxes=eff_max_sboxes,
+                    q_block_size=min(16, n_queries),
+                    ub_frac=0.75,
+                    sink_sboxes=0,
+                    local_sboxes=0,
+                    max_sbox_exclusive=n_sb,
+                )
+                if return_per_query and n_heads > 0:
+                    ub_q, mid_q = qbox_score_mla_numpy(qc_3d, qp_3d, c_sboxes, pe_sboxes, q_block_size=1)
+                    per_q_sboxes = [
+                        self._select_row_sboxes(ub_q[t], mid_q[t], eff_max_sboxes, ub_frac=0.75)
+                        for t in range(n_queries)
+                    ]
+                    union_sboxes = np.unique(np.concatenate([chunk_sboxes, *per_q_sboxes])).astype(np.int32)
+                else:
+                    union_sboxes = chunk_sboxes
+            else:
+                k_sb_u = max(18, k_ub)
+                k_sb_m = max(4, k_mid // 2)
+                sb_nu, sb_iu, sb_nm, sb_im = _scan_ram_arr_topk(self._ram_sboxes, n_sb, k_sb_u, k_sb_m)
+                if n_queries > 1 and n_heads > 0:
+                    per_q_sboxes = [
+                        self._rank_interleave_cap(
+                            sb_iu[t * n_heads : (t + 1) * n_heads],
+                            sb_nu[t * n_heads : (t + 1) * n_heads],
+                            sb_im[t * n_heads : (t + 1) * n_heads],
+                            sb_nm[t * n_heads : (t + 1) * n_heads],
+                            eff_max_sboxes,
+                        )
+                        for t in range(n_queries)
+                    ]
+                    union_sboxes = np.unique(np.concatenate(per_q_sboxes)).astype(np.int32)
+                else:
+                    union_sboxes = self._rank_interleave_cap(sb_iu, sb_nu, sb_im, sb_nm, eff_max_sboxes)
+
+            # Stage 1b: Gather surviving Level-1 boxes directly from RAM (+ tail blocks) and score via Zig SIMD
+            tail_b0 = n_sb * S
+            id_parts: list[np.ndarray] = []
+            if union_sboxes.size > 0:
+                sb_sorted = np.unique(union_sboxes).astype(np.int32)
+                id_parts.append((sb_sorted[:, None] * S + np.arange(S, dtype=np.int32)[None, :]).reshape(-1))
+            if tail_b0 < nb:
+                id_parts.append(np.arange(tail_b0, nb, dtype=np.int32))
+            if not id_parts:
+                empty = np.empty((0,), dtype=np.int32)
+                return (empty, None) if return_per_query else (empty,)
+            l1_blk_ids = id_parts[0] if len(id_parts) == 1 else np.concatenate(id_parts, axis=0)
+            l1_blk_ids = l1_blk_ids[l1_blk_ids < nb]
+            n_l1 = int(l1_blk_ids.size)
+            if n_l1 == 0:
+                empty = np.empty((0,), dtype=np.int32)
+                return (empty, None) if return_per_query else (empty,)
+            l1_arr = np.ascontiguousarray(self._ram_boxes[l1_blk_ids])
+            ub_l1, mid_l1 = self._score_boxes_raw_cpu(qc_np, qp_np, memoryview(l1_arr).cast("B"), n_l1)
+
+            if n_queries > 1 and n_heads > 0 and per_q_sboxes is not None:
+                l1_sb_of_blk = np.where(l1_blk_ids < tail_b0, l1_blk_ids // S, -1)
+                per_q_cands: list[np.ndarray] = []
+                for t in range(n_queries):
+                    allowed = (l1_sb_of_blk < 0) | np.isin(l1_sb_of_blk, per_q_sboxes[t])
+                    sub_ids = l1_blk_ids[allowed]
+                    if sub_ids.size == 0:
+                        per_q_cands.append(np.empty((0,), dtype=np.int32))
+                        continue
+                    r0, r1 = t * n_heads, (t + 1) * n_heads
+                    vu, iu_loc = self._topk_2d_np(ub_l1[r0:r1][:, allowed], k_ub)
+                    vm, im_loc = self._topk_2d_np(mid_l1[r0:r1][:, allowed], k_mid)
+                    nu, iu = self._merge_topk_chunks_norm([vu], [sub_ids[iu_loc]], k_ub)
+                    nm, im = self._merge_topk_chunks_norm([vm], [sub_ids[im_loc]], k_mid)
+                    per_q_cands.append(
+                        _cap_ranked(np.concatenate([iu, im], axis=1), np.concatenate([nu, nm], axis=1), self.max_cand_blocks)
+                    )
+                non_empty = [c for c in per_q_cands if c.size > 0]
+                cand = np.unique(np.concatenate(non_empty)).astype(np.int32) if non_empty else np.empty((0,), dtype=np.int32)
+                return (cand, per_q_cands) if return_per_query else (cand,)
+
+            vu, iu_loc = self._topk_2d_np(ub_l1, k_ub)
+            vm, im_loc = self._topk_2d_np(mid_l1, k_mid)
+            norm_u, idx_u = self._merge_topk_chunks_norm([vu], [l1_blk_ids[iu_loc]], k_ub)
+            norm_m, idx_m = self._merge_topk_chunks_norm([vm], [l1_blk_ids[im_loc]], k_mid)
+            cand = _cap_ranked(np.concatenate([idx_u, idx_m], axis=1), np.concatenate([norm_u, norm_m], axis=1), self.max_cand_blocks)
+            return (cand, None) if return_per_query else (cand,)
+
+        # Flat Level-1 RAM box scan
+        norm_u, idx_u, norm_m, idx_m = _scan_ram_arr_topk(self._ram_boxes, nb, k_ub, k_mid)
+        all_v = np.concatenate([norm_u, norm_m], axis=1)
+        all_i = np.concatenate([idx_u, idx_m], axis=1)
+        if n_queries > 1 and n_heads > 0:
+            per_q_cands = [
+                _cap_ranked(
+                    all_i[t * n_heads : (t + 1) * n_heads],
+                    all_v[t * n_heads : (t + 1) * n_heads],
+                    self.max_cand_blocks,
+                )
+                for t in range(n_queries)
+            ]
+            cand = np.unique(np.concatenate(per_q_cands)).astype(np.int32)
+            return (cand, per_q_cands) if return_per_query else (cand,)
+        cand = _cap_ranked(all_i, all_v, self.max_cand_blocks)
+        return (cand, None) if return_per_query else (cand,)
 
     def _gather_cold_indices(
         self,
@@ -3273,12 +4073,52 @@ class TorchHorizonMLACache:
                 else None
             )
         else:
-            c_cand = self._ram_c[:n]
-            pe_cand = self._ram_pe[:n]
-            cs_cand = self._ram_cs[:n]
-            ps_cand = self._ram_ps[:n]
-            gidx_cand = np.arange(n, dtype=np.int32)
-            pos_cand = self._ram_pos[:n] if kpm_np is not None else None
+            B = self.box_block_size
+            top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
+            nb_ram = n // B
+            can_build_ram_idx = True
+            if self._ram_boxes_n < nb_ram and self._spill_disk_path is not None and self._ram_budget_bytes > 0:
+                est_idx_cnt = nb_ram + ((nb_ram // self.sbox_size) if self.sbox_size > 1 else 0)
+                if n * self._tok_bytes + est_idx_cnt * self._box_bytes > self._ram_budget_bytes:
+                    can_build_ram_idx = False
+            if top_b > 0 and nb_ram > top_b and can_build_ram_idx:
+                t_b0 = time.perf_counter()
+                cand_blks, per_q_cands = self._select_candidate_blocks_ram(
+                    qc_2,
+                    qp_2,
+                    top_blocks_per_q=top_b,
+                    n_heads=n_heads,
+                    n_queries=L_q,
+                    return_per_query=True,
+                )
+                box_scan_ms = (time.perf_counter() - t_b0) * 1000.0
+                n_cand_blocks = int(cand_blks.size)
+                idx_parts: list[np.ndarray] = []
+                if cand_blks.size > 0:
+                    idx_parts.append(
+                        (cand_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1)
+                    )
+                ram_tail_start = nb_ram * B
+                if ram_tail_start < n:
+                    idx_parts.append(np.arange(ram_tail_start, n, dtype=np.int32))
+                gidx_cand = (
+                    idx_parts[0]
+                    if len(idx_parts) == 1
+                    else (np.concatenate(idx_parts, axis=0) if idx_parts else np.empty((0,), dtype=np.int32))
+                )
+                c_cand = self._ram_c[gidx_cand]
+                pe_cand = self._ram_pe[gidx_cand]
+                cs_cand = self._ram_cs[gidx_cand]
+                ps_cand = self._ram_ps[gidx_cand]
+                pos_cand = self._ram_pos[gidx_cand] if kpm_np is not None else None
+            else:
+                n_cand_blocks = self._ram_boxes_n
+                c_cand = self._ram_c[:n]
+                pe_cand = self._ram_pe[:n]
+                cs_cand = self._ram_cs[:n]
+                ps_cand = self._ram_ps[:n]
+                gidx_cand = np.arange(n, dtype=np.int32)
+                pos_cand = self._ram_pos[:n] if kpm_np is not None else None
 
         cand_valid_np: Optional[np.ndarray] = None
         if kpm_np is not None and pos_cand is not None:
@@ -3352,10 +4192,10 @@ class TorchHorizonMLACache:
             return sel_q
 
         if L_q > 1 and per_q_cands is not None:
-            # Per-query isolated Stage-2 selection over shared NVMe blocks: each query sees ONLY
+            # Per-query isolated Stage-2 selection over shared NVMe/RAM blocks: each query sees ONLY
             # its own Stage-1 blocks (+ tail) in identical relative order, guaranteeing 0.0 causal leakage!
             B = self.box_block_size
-            n_disk_tok = self._n_blocks * B
+            n_disk_tok = (self._n_blocks if self.is_disk else self._ram_boxes_n) * B
             tok_blk_id = np.where(gidx_cand < n_disk_tok, gidx_cand // B, -1)
             per_q_tv: list[list[np.ndarray]] = [[] for _ in range(L_q)]
             per_q_ti: list[list[np.ndarray]] = [[] for _ in range(L_q)]
@@ -3475,10 +4315,15 @@ class TorchHorizonMLACache:
         # Honest PCIe H2D accounting: 0 on CPU; exact sum of box + candidate + selected H2D on CUDA!
         pcie_total = pcie_box_bytes + candidate_h2d_bytes + selected_h2d_bytes
 
-        prune_ratio = 1.0 - (float(n_cand_blocks) / float(max(1, self._n_blocks))) if self.is_disk else 0.0
+        n_total_blocks = self._n_blocks if self.is_disk else self._ram_boxes_n
+        prune_ratio = (
+            1.0 - (float(n_cand_blocks) / float(max(1, n_total_blocks)))
+            if n_total_blocks > 0
+            else 0.0
+        )
         self.last_query_stats = {
             "n_cold": n,
-            "n_total_blocks": self._n_blocks,
+            "n_total_blocks": n_total_blocks,
             "n_cand_blocks": n_cand_blocks,
             "prune_ratio": prune_ratio,
             "n_cold_selected": n_sel,
@@ -4271,8 +5116,10 @@ class TorchHorizonMLACache:
         file_stem: Optional[str] = None,
         expected_layer_idx: Optional[int] = None,
     ) -> bool:
-        if not self.is_disk:
+        if not self.is_disk or self._spill_unlink_on_close:
             return False
+        if self._dio_by_fd:
+            self.flush()
         has_delta = self._base_readonly and self._delta_blk_fd >= 0 and self._n_blocks > self._base_n_blocks
         if has_delta:
             return False
@@ -4370,20 +5217,34 @@ class TorchHorizonMLACache:
                 if emit_sbox and self._sbox_file is not None:
                     sbox_name = self._sbox_file.name
                 if not self._base_readonly:
+                    allow_o_direct = self._should_use_direct_io(self._blk_file.parent)
                     if self._blk_fd >= 0:
-                        _close_tracked(self._blk_fd)
-                        self._blk_fd = _open_tracked(self._blk_file, os.O_RDONLY)
-                        _enable_direct_io_hints(self._blk_fd)
+                        self._close_layer_fd(self._blk_fd, sync=False)
+                        self._blk_fd = self._open_layer_fd(
+                            self._blk_file,
+                            readonly=True,
+                            truncate=False,
+                            drop_cache=True,
+                            allow_o_direct=allow_o_direct,
+                        )
                     if self._box_fd >= 0:
-                        _close_tracked(self._box_fd)
-                        self._box_fd = _open_tracked(self._box_file, os.O_RDONLY)
-                        if self.evict_box_page_cache:
-                            _enable_direct_io_hints(self._box_fd)
+                        self._close_layer_fd(self._box_fd, sync=False)
+                        self._box_fd = self._open_layer_fd(
+                            self._box_file,
+                            readonly=True,
+                            truncate=False,
+                            drop_cache=self.evict_box_page_cache,
+                            allow_o_direct=allow_o_direct,
+                        )
                     if self._sbox_fd >= 0 and self._sbox_file is not None:
-                        _close_tracked(self._sbox_fd)
-                        self._sbox_fd = _open_tracked(self._sbox_file, os.O_RDONLY)
-                        if self.evict_box_page_cache:
-                            _enable_direct_io_hints(self._sbox_fd)
+                        self._close_layer_fd(self._sbox_fd, sync=False)
+                        self._sbox_fd = self._open_layer_fd(
+                            self._sbox_file,
+                            readonly=True,
+                            truncate=False,
+                            drop_cache=self.evict_box_page_cache,
+                            allow_o_direct=allow_o_direct,
+                        )
                     self._base_readonly = True
                     self._base_n_blocks = self._n_blocks
                     self._base_n_sboxes = self._n_sboxes
@@ -4477,11 +5338,13 @@ class TorchHorizonMLACache:
                     [(self._blk_fd, base_blk_n), (self._delta_blk_fd, delta_blk_n)],
                     blk_dst,
                     drop_cache=True,
+                    pread_fn=self._fd_pread,
                 )
                 _copy_concat_fd_prefixes(
                     [(self._box_fd, base_box_n), (self._delta_box_fd, delta_box_n)],
                     box_dst,
                     drop_cache=self.evict_box_page_cache,
+                    pread_fn=self._fd_pread,
                 )
                 if sbox_dst is not None:
                     sbox_sources: list[tuple[int, int]] = []
@@ -4492,17 +5355,22 @@ class TorchHorizonMLACache:
                             (self._delta_sbox_fd, (self._n_sboxes - self._base_n_sboxes) * self._box_bytes)
                         )
                     _copy_concat_fd_prefixes(
-                        sbox_sources, sbox_dst, drop_cache=self.evict_box_page_cache
+                        sbox_sources, sbox_dst, drop_cache=self.evict_box_page_cache, pread_fn=self._fd_pread
                     )
             else:
                 _copy_fd_prefix(
-                    self._blk_fd, blk_dst, self._n_blocks * self._blk_bytes, drop_cache=True
+                    self._blk_fd,
+                    blk_dst,
+                    self._n_blocks * self._blk_bytes,
+                    drop_cache=True,
+                    pread_fn=self._fd_pread,
                 )
                 _copy_fd_prefix(
                     self._box_fd,
                     box_dst,
                     self._n_blocks * self._box_bytes,
                     drop_cache=self.evict_box_page_cache,
+                    pread_fn=self._fd_pread,
                 )
                 if sbox_dst is not None:
                     if self._sbox_fd >= 0:
@@ -4511,9 +5379,12 @@ class TorchHorizonMLACache:
                             sbox_dst,
                             self._n_sboxes * self._box_bytes,
                             drop_cache=self.evict_box_page_cache,
+                            pread_fn=self._fd_pread,
                         )
                     else:
-                        _copy_concat_fd_prefixes([], sbox_dst, drop_cache=self.evict_box_page_cache)
+                        _copy_concat_fd_prefixes(
+                            [], sbox_dst, drop_cache=self.evict_box_page_cache, pread_fn=self._fd_pread
+                        )
             n_blocks = self._n_blocks
             tail_n = self._tail_n
             if tail_n > 0:
@@ -4756,11 +5627,27 @@ class TorchHorizonMLACache:
         evict_box_page_cache: Optional[bool] = None,
         box_index_mode: Optional[str] = None,
         sbox_top_superboxes: Optional[int] = None,
+        tier_policy: str = "nvme",
+        host_ram_budget_mib: Optional[float] = None,
+        use_o_direct: bool | str = False,
         unlink_on_close: bool = False,
         _session_cipher: Optional[Any] = None,
         _layer_cipher: Optional[Any] = None,
     ) -> "TorchHorizonMLACache":
         session_dir = Path(session_dir)
+        norm_policy = _normalize_tier_policy(tier_policy)
+        norm_budget = _normalize_host_ram_budget_mib(host_ram_budget_mib)
+        norm_o_direct = _normalize_use_o_direct(use_o_direct)
+        ram_budget_bytes = _budget_mib_to_bytes(norm_budget)
+
+        req_idx_mode: Optional[str] = None
+        if box_index_mode is not None:
+            req_idx_mode = str(box_index_mode).strip().lower()
+            if req_idx_mode not in _VALID_BOX_INDEX_MODES:
+                raise ValueError(
+                    f"Unsupported box_index_mode={box_index_mode!r}; expected 'disk', 'ram', 'gpu', or 'auto'."
+                )
+
         eff_dtype = _str_to_dtype(meta["dtype"]) if dtype is None else dtype
         eff_refresh_interval = (
             int(meta.get("refresh_interval", 16))
@@ -4780,9 +5667,6 @@ class TorchHorizonMLACache:
         raw_sbox_file = meta.get("sbox_file")
         sbox_file = _resolve_session_relpath(session_dir, str(raw_sbox_file)) if raw_sbox_file else None
         meta_sbox_size = int(meta.get("sbox_size", 0)) if sbox_file is not None else 0
-        eff_idx_mode = (
-            str(meta.get("box_index_mode", "disk")) if box_index_mode is None else str(box_index_mode)
-        )
         eff_sbox_top = (
             int(meta.get("sbox_top_superboxes", 0))
             if sbox_top_superboxes is None
@@ -4790,9 +5674,51 @@ class TorchHorizonMLACache:
         )
         disk_stem = blk_file.parent / blk_file.name.replace(".mla.blk", "")
 
+        d_c = int(meta["kv_lora_rank"])
+        d_pe = int(meta["qk_rope_head_dim"])
+        n_cold = int(meta["n_cold"])
+        n_blocks = int(meta["n_blocks"])
+        n_sboxes = (
+            int(meta.get("n_sboxes", n_blocks // meta_sbox_size))
+            if (meta_sbox_size > 1 and sbox_file is not None)
+            else 0
+        )
+        tok_bytes = d_c + d_pe + 8
+        box_bytes = 2 * d_c + 2 * d_pe + 4
+        total_cold_bytes = n_cold * tok_bytes
+        box_index_bytes = n_blocks * box_bytes
+        sbox_only_bytes = (
+            (n_sboxes * box_bytes)
+            if (meta_sbox_size > 1 and sbox_file is not None and n_sboxes > 0)
+            else 0
+        )
+        sbox_index_bytes = sbox_only_bytes if sbox_only_bytes > 0 else box_index_bytes
+        should_hydrate_ram = (
+            norm_policy in ("ram_first", "auto")
+            and ram_budget_bytes > 0
+            and n_cold > 0
+            and total_cold_bytes <= ram_budget_bytes
+        )
+        should_hydrate_ram_index = should_hydrate_ram and (
+            (total_cold_bytes + box_index_bytes + sbox_only_bytes) <= ram_budget_bytes
+        )
+
+        if req_idx_mode in ("disk", "ram", "gpu"):
+            eff_idx_mode = req_idx_mode
+        elif norm_policy in ("ram_first", "auto") and ram_budget_bytes > 0:
+            if should_hydrate_ram or sbox_index_bytes <= ram_budget_bytes:
+                eff_idx_mode = "ram"
+            else:
+                eff_idx_mode = "disk"
+        elif req_idx_mode == "auto" or norm_policy != "nvme" or norm_budget == 0.0:
+            eff_idx_mode = "disk"
+        else:
+            meta_idx = str(meta.get("box_index_mode", "disk")).strip().lower()
+            eff_idx_mode = "disk" if meta_idx == "auto" else meta_idx
+
         obj = cls(
-            kv_lora_rank=int(meta["kv_lora_rank"]),
-            qk_rope_head_dim=int(meta["qk_rope_head_dim"]),
+            kv_lora_rank=d_c,
+            qk_rope_head_dim=d_pe,
             sink=int(meta["sink"]),
             hot_window=int(meta["hot_window"]),
             device=device,
@@ -4819,20 +5745,17 @@ class TorchHorizonMLACache:
             sbox_size=meta_sbox_size,
             box_index_mode=eff_idx_mode,
             sbox_top_superboxes=eff_sbox_top,
+            tier_policy=norm_policy,
+            host_ram_budget_mib=norm_budget,
+            use_o_direct=norm_o_direct,
             unlink_on_close=unlink_on_close,
             _open_existing=True,
             _session_cipher=_session_cipher,
             _layer_cipher=_layer_cipher,
         )
+        obj._box_index_mode_config = "auto" if req_idx_mode in (None, "auto") else req_idx_mode
         if obj._layer_cipher is not None and meta.get("crypto_state"):
             obj._layer_cipher.restore_state(meta.get("crypto_state"))
-
-        n_blocks = int(meta["n_blocks"])
-        n_sboxes = (
-            int(meta.get("n_sboxes", n_blocks // meta_sbox_size))
-            if (meta_sbox_size > 1 and sbox_file is not None)
-            else 0
-        )
         if n_blocks > 0:
             if not blk_file.exists() or not box_file.exists():
                 is_enc = obj._layer_cipher is not None
@@ -4938,7 +5861,63 @@ class TorchHorizonMLACache:
         obj.hot_head = 0
         obj._n_blocks = n_blocks
         obj._tail_n = tail_n
-        obj._n_cold = int(meta["n_cold"])
+        obj._n_cold = n_cold
+
+        if should_hydrate_ram:
+            try:
+                B = obj.box_block_size
+                obj._ensure_ram_cap(n_cold)
+                pos_cursor = 0
+                if n_blocks > 0:
+                    sub = 2048
+                    for b0 in range(0, n_blocks, sub):
+                        b1 = min(b0 + sub, n_blocks)
+                        blks_arr, _ = obj._read_blocks_disk(np.arange(b0, b1, dtype=np.int32))
+                        m_tok = (b1 - b0) * B
+                        obj._ram_c[pos_cursor : pos_cursor + m_tok] = blks_arr["c"].reshape(m_tok, obj.d_c)
+                        obj._ram_pe[pos_cursor : pos_cursor + m_tok] = blks_arr["pe"].reshape(m_tok, obj.d_pe)
+                        obj._ram_cs[pos_cursor : pos_cursor + m_tok] = blks_arr["cs"].reshape(m_tok)
+                        obj._ram_ps[pos_cursor : pos_cursor + m_tok] = blks_arr["ps"].reshape(m_tok)
+                        obj._ram_pos[pos_cursor : pos_cursor + m_tok] = blks_arr["pos"].reshape(m_tok)
+                        pos_cursor += m_tok
+                if tail_n > 0:
+                    obj._ram_c[pos_cursor : pos_cursor + tail_n] = obj._tail_c[:tail_n]
+                    obj._ram_pe[pos_cursor : pos_cursor + tail_n] = obj._tail_pe[:tail_n]
+                    obj._ram_cs[pos_cursor : pos_cursor + tail_n] = obj._tail_cs[:tail_n]
+                    obj._ram_ps[pos_cursor : pos_cursor + tail_n] = obj._tail_ps[:tail_n]
+                    obj._ram_pos[pos_cursor : pos_cursor + tail_n] = obj._tail_pos[:tail_n]
+                    pos_cursor += tail_n
+                if should_hydrate_ram_index and n_blocks > 0:
+                    raw_box = obj._pread_box_range(0, n_blocks)
+                    obj._ram_boxes = np.frombuffer(raw_box, dtype=obj._box_dtype, count=n_blocks).copy()
+                    obj._ram_boxes_n = n_blocks
+                    if n_sboxes > 0 and obj.sbox_size > 1 and obj._sbox_fd >= 0:
+                        raw_sbox = obj._pread_sbox_range(0, n_sboxes)
+                        obj._ram_sboxes = np.frombuffer(raw_sbox, dtype=obj._box_dtype, count=n_sboxes).copy()
+                        obj._ram_sboxes_n = n_sboxes
+            except Exception:
+                obj.close()
+                raise
+            # Close read-only base FDs cleanly without touching persisted snapshot files
+            for attr in ("_blk_fd", "_box_fd", "_sbox_fd"):
+                fd = getattr(obj, attr, -1)
+                if fd >= 0:
+                    obj._close_layer_fd(fd, sync=False)
+                    setattr(obj, attr, -1)
+            obj._blk_file = None
+            obj._box_file = None
+            obj._sbox_file = None
+            obj._base_readonly = False
+            obj._base_n_blocks = 0
+            obj._base_n_sboxes = 0
+            obj._n_blocks = 0
+            obj._n_sboxes = 0
+            obj._tail_n = 0
+            obj._n_cold = pos_cursor
+            obj.is_disk = False
+            obj._hydrated_from_saved = True
+            obj._spill_unlink_on_close = True
+            obj._spill_disk_path = session_dir / f".hkv_spill_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         return obj
 
     def save_session(
@@ -5068,11 +6047,17 @@ class TorchHorizonMLACache:
         evict_box_page_cache: Optional[bool] = None,
         box_index_mode: Optional[str] = None,
         sbox_top_superboxes: Optional[int] = None,
+        tier_policy: str = "nvme",
+        host_ram_budget_mib: Optional[float] = None,
+        use_o_direct: bool | str = False,
         unlink_on_close: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         require_encryption: bool = False,
     ) -> "TorchHorizonMLACache":
         """Resume a persisted single-layer MLA session from cold NVMe in milliseconds (zero re-prefill)."""
+        _normalize_tier_policy(tier_policy)
+        _normalize_host_ram_budget_mib(host_ram_budget_mib)
+        _normalize_use_o_direct(use_o_direct)
         sdir = Path(session_dir)
         meta_path = sdir / "session_meta.json"
         if not meta_path.exists():
@@ -5117,6 +6102,9 @@ class TorchHorizonMLACache:
                     evict_box_page_cache=evict_box_page_cache,
                     box_index_mode=box_index_mode,
                     sbox_top_superboxes=sbox_top_superboxes,
+                    tier_policy=tier_policy,
+                    host_ram_budget_mib=host_ram_budget_mib,
+                    use_o_direct=use_o_direct,
                     unlink_on_close=unlink_on_close,
                     _session_cipher=sc,
                     _layer_cipher=sc.for_layer(lidx),
@@ -5146,6 +6134,9 @@ class TorchHorizonMLACache:
             evict_box_page_cache=evict_box_page_cache,
             box_index_mode=box_index_mode,
             sbox_top_superboxes=sbox_top_superboxes,
+            tier_policy=tier_policy,
+            host_ram_budget_mib=host_ram_budget_mib,
+            use_o_direct=use_o_direct,
             unlink_on_close=unlink_on_close,
         )
 
@@ -5187,11 +6178,17 @@ class TorchHorizonMLASession:
         sbox_size: int = 8,
         box_index_mode: str = "disk",
         sbox_top_superboxes: int = 0,
+        tier_policy: str = "nvme",
+        host_ram_budget_mib: Optional[float] = None,
+        use_o_direct: bool | str = False,
         unlink_on_close: bool = True,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         _layers: Optional[list[TorchHorizonMLACache]] = None,
     ):
+        self.tier_policy: str = _normalize_tier_policy(tier_policy)
+        self.host_ram_budget_mib: Optional[float] = _normalize_host_ram_budget_mib(host_ram_budget_mib)
+        self.use_o_direct: bool | str = _normalize_use_o_direct(use_o_direct)
         self.disk_dir = Path(disk_dir) if disk_dir is not None else None
         self._active_attention_mask: Optional[torch.Tensor] = None
         self._in_hkv_wrapped_forward: bool = False
@@ -5201,6 +6198,11 @@ class TorchHorizonMLASession:
             if self.disk_dir is not None:
                 self.disk_dir.mkdir(parents=True, exist_ok=True)
             n_layers = int(num_layers)
+            per_layer_budget_mib = (
+                self.host_ram_budget_mib / max(1, n_layers)
+                if self.host_ram_budget_mib is not None
+                else None
+            )
             sc: Optional[Any] = None
             if encrypt_l4 or encryption_key is not None:
                 from horizonkv.crypto import L4SessionCipher
@@ -5238,6 +6240,9 @@ class TorchHorizonMLASession:
                             sbox_size=sbox_size,
                             box_index_mode=box_index_mode,
                             sbox_top_superboxes=sbox_top_superboxes,
+                            tier_policy=self.tier_policy,
+                            host_ram_budget_mib=per_layer_budget_mib,
+                            use_o_direct=self.use_o_direct,
                             unlink_on_close=unlink_on_close,
                             _session_cipher=sc,
                             _layer_cipher=sc.for_layer(li) if sc is not None else None,
@@ -5286,6 +6291,24 @@ class TorchHorizonMLASession:
     @property
     def encrypt_l4(self) -> bool:
         return any(layer.encrypt_l4 for layer in self.layers)
+
+    @property
+    def active_tier(self) -> str:
+        """Current active cold storage tier across layers: `'ram'`, `'nvme_ram_index'`, or `'nvme_disk'`."""
+        if not self.layers:
+            return "ram" if self.disk_dir is None else "nvme_disk"
+        tiers = {layer.active_tier for layer in self.layers}
+        if len(tiers) == 1:
+            return next(iter(tiers))
+        if "nvme_disk" in tiers:
+            return "nvme_disk"
+        if "nvme_ram_index" in tiers:
+            return "nvme_ram_index"
+        return "ram"
+
+    @property
+    def o_direct_active(self) -> bool:
+        return any(layer.o_direct_active for layer in self.layers)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         if not self.layers or layer_idx >= len(self.layers):
@@ -5379,6 +6402,11 @@ class TorchHorizonMLASession:
             "disk_bytes": self.disk_bytes(),
             "sbox_size": self.layers[0].sbox_size if self.layers else 0,
             "box_index_mode": self.layers[0].box_index_mode if self.layers else "disk",
+            "tier_policy": self.tier_policy,
+            "active_tier": self.active_tier,
+            "host_ram_budget_mib": self.host_ram_budget_mib,
+            "use_o_direct": self.use_o_direct,
+            "o_direct_active": self.o_direct_active,
             "layers": per_layer,
         }
 
@@ -5525,11 +6553,17 @@ class TorchHorizonMLASession:
         evict_box_page_cache: Optional[bool] = None,
         box_index_mode: Optional[str] = None,
         sbox_top_superboxes: Optional[int] = None,
+        tier_policy: str = "nvme",
+        host_ram_budget_mib: Optional[float] = None,
+        use_o_direct: bool | str = False,
         unlink_on_close: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         require_encryption: bool = False,
     ) -> "TorchHorizonMLASession":
         """Resume a persisted multi-layer MLA session from cold NVMe in milliseconds (zero re-prefill)."""
+        norm_policy = _normalize_tier_policy(tier_policy)
+        norm_budget = _normalize_host_ram_budget_mib(host_ram_budget_mib)
+        norm_o_direct = _normalize_use_o_direct(use_o_direct)
         sdir = Path(session_dir)
         meta_path = sdir / "session_meta.json"
         if not meta_path.exists():
@@ -5586,10 +6620,16 @@ class TorchHorizonMLASession:
                     device=device,
                     dtype=dtype if dtype is not None else torch.bfloat16,
                     disk_dir=sdir,
+                    tier_policy=norm_policy,
+                    host_ram_budget_mib=norm_budget,
+                    use_o_direct=norm_o_direct,
                     unlink_on_close=unlink_on_close,
                     _layers=[],
                 )
             n_layers = len(layer_metas)
+            per_layer_budget_mib = (
+                norm_budget / max(1, n_layers) if norm_budget is not None else None
+            )
             layers: list[TorchHorizonMLACache] = []
             try:
                 for li, (lmeta, lhot) in enumerate(zip(layer_metas, all_hot)):
@@ -5619,6 +6659,9 @@ class TorchHorizonMLASession:
                             evict_box_page_cache=evict_box_page_cache,
                             box_index_mode=box_index_mode,
                             sbox_top_superboxes=sbox_top_superboxes,
+                            tier_policy=norm_policy,
+                            host_ram_budget_mib=per_layer_budget_mib,
+                            use_o_direct=norm_o_direct,
                             unlink_on_close=unlink_on_close,
                             _session_cipher=sc,
                             _layer_cipher=sc.for_layer(li) if sc is not None else None,
@@ -5651,6 +6694,9 @@ class TorchHorizonMLASession:
             device=device,
             dtype=_str_to_dtype(first["dtype"]) if dtype is None else dtype,
             disk_dir=sdir,
+            tier_policy=norm_policy,
+            host_ram_budget_mib=norm_budget,
+            use_o_direct=norm_o_direct,
             unlink_on_close=unlink_on_close,
             _layers=layers,
         )
@@ -6156,8 +7202,11 @@ def _clone_ephemeral_session(template: TorchHorizonMLASession) -> TorchHorizonML
         score_device=ref.score_device,
         evict_box_page_cache=ref.evict_box_page_cache,
         sbox_size=ref.sbox_size,
-        box_index_mode=ref.box_index_mode,
+        box_index_mode=ref._box_index_mode_config,
         sbox_top_superboxes=ref.sbox_top_superboxes,
+        tier_policy=ref.tier_policy,
+        host_ram_budget_mib=template.host_ram_budget_mib,
+        use_o_direct=ref.use_o_direct,
         unlink_on_close=True,
         encrypt_l4=ref.encrypt_l4,
         encryption_key=(
@@ -6366,6 +7415,9 @@ def wrap_hf_deepseek_mla(
     sbox_size: int = 8,
     box_index_mode: str = "disk",
     sbox_top_superboxes: int = 0,
+    tier_policy: str = "nvme",
+    host_ram_budget_mib: Optional[float] = None,
+    use_o_direct: bool | str = False,
     l4_query_max_len: int = 128,
     unlink_on_close: bool = True,
     encrypt_l4: bool = False,
@@ -6411,6 +7463,9 @@ def wrap_hf_deepseek_mla(
             evict_box_page_cache=evict_box_page_cache,
             box_index_mode=box_index_mode,
             sbox_top_superboxes=sbox_top_superboxes,
+            tier_policy=tier_policy,
+            host_ram_budget_mib=host_ram_budget_mib,
+            use_o_direct=use_o_direct,
             unlink_on_close=False,
             encryption_key=encryption_key,
         )
@@ -6471,6 +7526,9 @@ def wrap_hf_deepseek_mla(
             sbox_size=sbox_size,
             box_index_mode=box_index_mode,
             sbox_top_superboxes=sbox_top_superboxes,
+            tier_policy=tier_policy,
+            host_ram_budget_mib=host_ram_budget_mib,
+            use_o_direct=use_o_direct,
             unlink_on_close=unlink_on_close if session_dir is None else False,
             encrypt_l4=encrypt_l4,
             encryption_key=encryption_key,

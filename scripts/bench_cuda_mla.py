@@ -67,6 +67,17 @@ def _parse_dtype(name: str) -> torch.dtype:
     return mapping[name]
 
 
+def _parse_use_o_direct(val: str) -> bool | str:
+    v = str(val).strip().lower()
+    if v == "true":
+        return True
+    if v == "false":
+        return False
+    if v == "auto":
+        return "auto"
+    raise ValueError(f"Unsupported --use-o-direct value: {val!r}")
+
+
 def _pick_needle_positions(
     total_tokens: int,
     sink: int,
@@ -160,6 +171,9 @@ def run_prefill_and_save(
         sbox_size=args.sbox_size,
         box_index_mode=args.box_index_mode,
         sbox_top_superboxes=args.sbox_top_superboxes,
+        tier_policy=args.tier_policy,
+        host_ram_budget_mib=args.host_ram_budget_mib,
+        use_o_direct=_parse_use_o_direct(args.use_o_direct),
         unlink_on_close=False,
     )
 
@@ -258,6 +272,9 @@ def run_cold_resume_benchmark(
         evict_box_page_cache=not args.keep_box_page_cache,
         box_index_mode=args.box_index_mode,
         sbox_top_superboxes=args.sbox_top_superboxes,
+        tier_policy=args.tier_policy,
+        host_ram_budget_mib=args.host_ram_budget_mib,
+        use_o_direct=_parse_use_o_direct(args.use_o_direct),
         unlink_on_close=False,
     )
     for layer in resumed.layers:
@@ -412,6 +429,9 @@ def run_cold_resume_benchmark(
     disk_bytes = resumed.disk_bytes()
     eff_sbox_size = resumed[0].sbox_size if len(resumed) > 0 else 0
     eff_box_index_mode = resumed[0].box_index_mode if len(resumed) > 0 else "disk"
+    eff_tier_policy = resumed.tier_policy
+    eff_active_tier = resumed.active_tier
+    eff_host_ram_budget_mib = resumed.host_ram_budget_mib
 
     resumed.close()
 
@@ -478,6 +498,9 @@ def run_cold_resume_benchmark(
         "box_block_size": args.box_block_size,
         "sbox_size": eff_sbox_size,
         "box_index_mode": eff_box_index_mode,
+        "tier_policy": eff_tier_policy,
+        "active_tier": eff_active_tier,
+        "host_ram_budget_mib": eff_host_ram_budget_mib,
         "refresh_interval": args.refresh_interval,
         "async_prefetch": bool(args.async_prefetch),
         "evict_box_page_cache": not args.keep_box_page_cache,
@@ -593,6 +616,9 @@ def run_sustained_decode_benchmark(
             evict_box_page_cache=not args.keep_box_page_cache,
             box_index_mode=args.box_index_mode,
             sbox_top_superboxes=args.sbox_top_superboxes,
+            tier_policy=args.tier_policy,
+            host_ram_budget_mib=args.host_ram_budget_mib,
+            use_o_direct=_parse_use_o_direct(args.use_o_direct),
             unlink_on_close=False,
         )
         try:
@@ -852,8 +878,28 @@ def main() -> None:
         "--box-index-mode",
         type=str,
         default="disk",
-        choices=["disk", "ram", "gpu"],
-        help="Where Stage-1 box/sbox index lives: disk (0 B RAM/VRAM), ram (resident host RAM), or gpu (resident VRAM)",
+        choices=["disk", "ram", "gpu", "auto"],
+        help="Where Stage-1 box/sbox index lives: disk (0 B RAM/VRAM), ram (resident host RAM), gpu (resident VRAM), or auto",
+    )
+    parser.add_argument(
+        "--tier-policy",
+        type=str,
+        default="nvme",
+        choices=["nvme", "ram_first", "auto"],
+        help="Cold KV tiering policy: nvme (default, 0 B permanent Host RAM), ram_first (RAM up to budget then spill), or auto",
+    )
+    parser.add_argument(
+        "--host-ram-budget-mib",
+        type=float,
+        default=None,
+        help="Total Host RAM budget in MiB across all layers for adaptive tiering (default: None)",
+    )
+    parser.add_argument(
+        "--use-o-direct",
+        type=str,
+        default="false",
+        choices=("false", "true", "auto"),
+        help="Linux O_DIRECT page-aligned NVMe I/O: false (default), true, or auto",
     )
     parser.add_argument(
         "--sbox-top-superboxes",

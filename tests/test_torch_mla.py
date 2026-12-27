@@ -1999,3 +1999,590 @@ def test_torch_mla_sbox_encrypted_persistence_delta_truncate_and_resident_modes(
         assert r_leg.sbox_size == 0 and r_leg.n_sboxes == 0
         _, _, pos_leg = r_leg.fetch_active_latents(qa, qp, return_positions=True)
         assert needle_pos in set(pos_leg.tolist())
+
+
+# ---------------------------------------------------------------------------
+# 9. Adaptive Host-RAM / NVMe Tiering, O_DIRECT Wiring, Multi-Token QBox
+#    Super-Box Stage-1a, and Apple Silicon MPS Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("encrypt_l4", [False, True])
+def test_ram_first_lazy_spill_to_nvme_parity(tmp_path: Path, encrypt_l4: bool) -> None:
+    """Starts in RAM tier (`disk_bytes() == 0`, `host_bytes() > 0`), grows past `host_ram_budget_mib`,
+    automatically spills to NVMe (`disk_bytes() > 0`, `is_disk == True`), and preserves exact cold
+    retrieval parity before & after spill and across `save_session` / `load_session` (plaintext & encrypted)."""
+    torch.manual_seed(2026)
+    d_c, d_pe, H, B, S = 64, 16, 4, 16, 4
+    sink, hot_window = 8, 16
+    tok_bytes = d_c + d_pe + 8  # 88 B/tok
+    key = bytes(range(10, 42)) if encrypt_l4 else None
+
+    # Validate bad tier_policy / negative host_ram_budget_mib / invalid box_index_mode fail fast
+    with pytest.raises(ValueError, match="tier_policy"):
+        TorchHorizonMLACache(d_c, d_pe, tier_policy="invalid_tier")
+    with pytest.raises(ValueError, match="host_ram_budget_mib"):
+        TorchHorizonMLACache(d_c, d_pe, tier_policy="ram_first", host_ram_budget_mib=-1.0)
+    with pytest.raises(ValueError, match="box_index_mode"):
+        TorchHorizonMLACache(d_c, d_pe, box_index_mode="invalid_mode")
+
+    # Budget fits ~200 cold tokens (~17.6 KiB), smaller than 1024 cold tokens (~90 KiB)
+    budget_bytes = 220 * tok_bytes
+    budget_mib = budget_bytes / (1024.0 * 1024.0)
+
+    # Plant 2 needles: needle 0 in the initial RAM-resident batch, needle 1 in the post-spill batch
+    T1 = sink + hot_window + 192  # 192 cold tokens -> fits in RAM budget!
+    T2 = 832                      # +832 -> 1024 cold tokens (64 B=16 blocks, 16 sboxes) -> spills to NVMe!
+    T_tot = T1 + T2
+    needle0_pos = sink + 5 * B + 7
+    needle1_pos = sink + 40 * B + 15  # block boundary -> +1..+4 crosses into block 41!
+
+    nc = F.normalize(torch.randn((2, d_c)), dim=-1) * math.sqrt(d_c)
+    np_ = F.normalize(torch.randn((2, d_pe)), dim=-1) * math.sqrt(d_pe)
+    c_all = torch.randn((T_tot, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T_tot, d_pe), dtype=torch.float32)
+    c_all[needle0_pos] = nc[0] * 1.8
+    pe_all[needle0_pos] = np_[0] * 1.8
+    c_all[needle1_pos] = nc[1] * 1.8
+    pe_all[needle1_pos] = np_[1] * 1.8
+
+    def _make_q(ni: int) -> tuple[torch.Tensor, torch.Tensor]:
+        qa = F.normalize(torch.randn((H, 1, d_c)), dim=-1) * math.sqrt(d_c)
+        qp = F.normalize(torch.randn((H, 1, d_pe)), dim=-1) * math.sqrt(d_pe)
+        qa[0, 0] = nc[ni]
+        qp[0, 0] = np_[ni]
+        return qa, qp
+
+    qa0, qp0 = _make_q(0)
+    qa1, qp1 = _make_q(1)
+    attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+
+    spill_stem = tmp_path / f"lazy_spill_{int(encrypt_l4)}"
+    save_ram_dir = tmp_path / f"saved_while_ram_{int(encrypt_l4)}"
+    save_nvme_dir = tmp_path / f"saved_after_spill_{int(encrypt_l4)}"
+
+    cache = TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        device="cpu",
+        dtype=torch.float32,
+        disk_path=spill_stem,
+        box_block_size=B,
+        box_top_blocks=12,
+        k_per_query=6,
+        top_tokens=32,
+        max_l4_tokens=128,
+        max_cand_blocks=24,
+        refresh_interval=1,
+        sbox_size=S,
+        sbox_top_superboxes=6,
+        box_index_mode="auto",
+        tier_policy="ram_first",
+        host_ram_budget_mib=budget_mib,
+        unlink_on_close=True,
+        encrypt_l4=encrypt_l4,
+        encryption_key=key,
+    )
+    try:
+        # Phase 1: within Host RAM budget -> strictly RAM tier, zero disk files created!
+        cache.update(c_all[:T1], pe_all[:T1])
+        assert not cache.is_disk
+        assert cache.disk_bytes() == 0
+        assert cache.host_bytes() == 192 * tok_bytes
+        assert cache.stats()["tier_policy"] == "ram_first"
+        assert cache.stats()["active_tier"] == "ram"
+        assert not Path(f"{spill_stem}.mla.blk").exists()
+
+        kc_ram, kpe_ram, pos_ram = cache.fetch_active_latents(qa0, qp0, return_positions=True)
+        assert set(range(needle0_pos - 1, needle0_pos + 5)).issubset(set(pos_ram.tolist()))
+        out_ram = torch_mla_absorbed_attention(qa0, qp0, kc_ram, kpe_ram, scale=attn_scale)
+        cos_ram = float(F.cosine_similarity(out_ram[0, 0].unsqueeze(0), nc[0].unsqueeze(0)).item())
+        assert cos_ram > 0.99
+
+        # Saving while still in RAM tier materializes valid persistent NVMe files!
+        cache.save_session(save_ram_dir)
+        assert (save_ram_dir / "session_meta.json").exists()
+        assert (save_ram_dir / "layer_000.mla.blk").exists()
+
+        # Phase 2: grow past host_ram_budget_mib -> automatic lazy spill to NVMe!
+        cache.update(c_all[T1:], pe_all[T1:])
+        assert cache.is_disk
+        assert cache.disk_bytes() > 0
+        assert cache.n_cold == 1024
+        assert cache.n_blocks == 64
+        assert cache.n_sboxes == 16
+        assert cache._ram_cap == 0 and cache._ram_c is None
+        assert Path(f"{spill_stem}.mla.blk").exists()
+        assert cache.stats()["active_tier"] in ("nvme_ram_index", "nvme_disk")
+
+        # Verify exact parity for BOTH pre-spill needle 0 and post-spill cross-block needle 1!
+        kc_n0, kpe_n0, pos_n0 = cache.fetch_active_latents(qa0, qp0, return_positions=True)
+        assert set(range(needle0_pos - 1, needle0_pos + 5)).issubset(set(pos_n0.tolist()))
+        out_n0 = torch_mla_absorbed_attention(qa0, qp0, kc_n0, kpe_n0, scale=attn_scale)
+        assert float(F.cosine_similarity(out_n0[0, 0].unsqueeze(0), nc[0].unsqueeze(0)).item()) > 0.99
+
+        kc_n1, kpe_n1, pos_n1 = cache.fetch_active_latents(qa1, qp1, return_positions=True)
+        assert set(range(needle1_pos - 1, needle1_pos + 5)).issubset(set(pos_n1.tolist()))
+        out_n1 = torch_mla_absorbed_attention(qa1, qp1, kc_n1, kpe_n1, scale=attn_scale)
+        assert float(F.cosine_similarity(out_n1[0, 0].unsqueeze(0), nc[1].unsqueeze(0)).item()) > 0.99
+
+        # Tier disjointness intact across spill boundary
+        tiers = cache.all_tier_positions()
+        assert (tiers["L0"] | tiers["L1_hot"] | tiers["L4"]) == set(range(T_tot))
+        assert len(tiers["L0"] & tiers["L4"]) == 0 and len(tiers["L1_hot"] & tiers["L4"]) == 0
+
+        # Save post-spill session to dedicated directory
+        cache.save_session(save_nvme_dir)
+    finally:
+        cache.close()
+
+    # unlink_on_close=True MUST clean up the temporary spill files cleanly!
+    assert not Path(f"{spill_stem}.mla.blk").exists()
+    assert not Path(f"{spill_stem}.mla.box").exists()
+    assert not Path(f"{spill_stem}.mla.sbox").exists()
+
+    # Reload both saved sessions (pre-spill & post-spill) and verify exact retrieval!
+    with TorchHorizonMLACache.load_session(save_ram_dir, device="cpu", encryption_key=key) as r_pre:
+        assert r_pre.offset == T1 and r_pre.n_cold == 192
+        _, _, p_pre = r_pre.fetch_active_latents(qa0, qp0, return_positions=True)
+        assert needle0_pos in set(p_pre.tolist())
+
+    with TorchHorizonMLACache.load_session(save_nvme_dir, device="cpu", encryption_key=key) as r_post:
+        assert r_post.offset == T_tot and r_post.n_cold == 1024
+        _, _, p0 = r_post.fetch_active_latents(qa0, qp0, return_positions=True)
+        _, _, p1 = r_post.fetch_active_latents(qa1, qp1, return_positions=True)
+        assert set(range(needle0_pos - 1, needle0_pos + 5)).issubset(set(p0.tolist()))
+        assert set(range(needle1_pos - 1, needle1_pos + 5)).issubset(set(p1.tolist()))
+
+
+def test_load_session_three_tier_auto_resolution(tmp_path: Path) -> None:
+    """Save a 2-layer NVMe session and reload under three budgets:
+      (a) big budget    -> hydrates to 'ram' (disk_bytes == 0, host_bytes > 0, 100% retrieval match)
+      (b) medium budget -> 'nvme_ram_index' (box_index_mode == 'ram', honest host_bytes == resident_index_bytes)
+      (c) tier_policy='nvme' / 0 budget -> 'nvme_disk' (host_bytes == 0)
+    """
+    torch.manual_seed(777)
+    n_layers, d_c, d_pe, H, B, S = 2, 64, 16, 4, 16, 8
+    sink, hot_window = 16, 32
+    n_blocks = 128  # 2048 cold tokens per layer -> 16 sboxes per layer
+    T = sink + hot_window + n_blocks * B
+    needle_pos = sink + 73 * B + 15  # block boundary
+
+    nc = F.normalize(torch.randn((n_layers, d_c)), dim=-1) * math.sqrt(d_c)
+    np_ = F.normalize(torch.randn((n_layers, d_pe)), dim=-1) * math.sqrt(d_pe)
+    sdir = tmp_path / "three_tier_sess"
+    key = bytes(range(100, 132))
+
+    with TorchHorizonMLASession(
+        num_layers=n_layers,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        device="cpu",
+        dtype=torch.float32,
+        disk_dir=sdir,
+        box_block_size=B,
+        box_top_blocks=12,
+        k_per_query=6,
+        top_tokens=32,
+        max_l4_tokens=128,
+        max_cand_blocks=24,
+        refresh_interval=1,
+        sbox_size=S,
+        sbox_top_superboxes=6,
+        unlink_on_close=False,
+        encrypt_l4=True,
+        encryption_key=key,
+    ) as sess:
+        for li in range(n_layers):
+            c_all = torch.randn((T, d_c), dtype=torch.float32)
+            pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+            c_all[needle_pos] = nc[li] * 1.8
+            pe_all[needle_pos] = np_[li] * 1.8
+            sess[li].update(c_all, pe_all)
+        sess.save_session(sdir)
+        tok_bytes = sess[0]._tok_bytes
+        box_bytes = sess[0]._box_bytes
+
+    total_cold_bytes_all = n_layers * (n_blocks * B) * tok_bytes
+    total_box_bytes_all = n_layers * n_blocks * box_bytes
+    total_sbox_bytes_all = n_layers * (n_blocks // S) * box_bytes
+    assert total_sbox_bytes_all < total_cold_bytes_all
+
+    q_abs = [torch.stack([nc[li], *(torch.randn((H - 1, d_c)))], dim=0).unsqueeze(1) for li in range(n_layers)]
+    q_pe = [torch.stack([np_[li], *(torch.randn((H - 1, d_pe)))], dim=0).unsqueeze(1) for li in range(n_layers)]
+    attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+
+    # (a) Big budget -> hydrates entire cold archive + box/sbox indexes into Host RAM with DC-Box pruning!
+    big_mib = ((total_cold_bytes_all + total_box_bytes_all + total_sbox_bytes_all) * 2.0) / (1024.0 * 1024.0)
+    with TorchHorizonMLASession.load_session(
+        sdir,
+        device="cpu",
+        tier_policy="auto",
+        host_ram_budget_mib=big_mib,
+        encryption_key=key,
+    ) as r_ram:
+        assert r_ram.active_tier == "ram"
+        assert r_ram.stats()["active_tier"] == "ram"
+        assert r_ram.stats()["tier_policy"] == "auto"
+        assert r_ram.disk_bytes() == 0
+        assert r_ram.host_bytes() == total_cold_bytes_all + total_box_bytes_all + total_sbox_bytes_all
+        assert r_ram.resident_index_bytes() == total_box_bytes_all + total_sbox_bytes_all
+        assert all(not lyr.is_disk for lyr in r_ram)
+        ram_outs = []
+        for li in range(n_layers):
+            kc, kpe, kpos = r_ram[li].fetch_active_latents(q_abs[li], q_pe[li], return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(kpos.tolist()))
+            ram_outs.append(torch_mla_absorbed_attention(q_abs[li], q_pe[li], kc, kpe, scale=attn_scale))
+            assert r_ram[li].last_query_stats["nvme_box_bytes_read"] == 0
+            assert r_ram[li].last_query_stats["nvme_blk_bytes_read"] == 0
+            assert r_ram[li].last_query_stats["prune_ratio"] > 0.5
+
+        # Also verify post-hydration overflow spill works without mutating the saved snapshot!
+        blk0_before = (sdir / "layer_000.mla.blk").read_bytes()
+        r_ram[0].update(torch.randn((n_blocks * B * 2, d_c)), torch.randn((n_blocks * B * 2, d_pe)))
+        assert r_ram[0].is_disk
+        assert (sdir / "layer_000.mla.blk").read_bytes() == blk0_before
+
+    # (b) Medium budget (fits .mla.sbox index, NOT full cold blocks) -> 'nvme_ram_index'!
+    med_mib = ((total_sbox_bytes_all + total_cold_bytes_all) * 0.5) / (1024.0 * 1024.0)
+    # Keep strictly >= total_sbox_bytes_all and < total_cold_bytes_all
+    med_mib = max(
+        (total_sbox_bytes_all * 2.0) / (1024.0 * 1024.0),
+        min(med_mib, (total_cold_bytes_all * 0.5) / (1024.0 * 1024.0)),
+    )
+    with TorchHorizonMLASession.load_session(
+        sdir,
+        device="cpu",
+        tier_policy="auto",
+        host_ram_budget_mib=med_mib,
+        box_index_mode="auto",
+        encryption_key=key,
+    ) as r_idx:
+        assert r_idx.active_tier == "nvme_ram_index"
+        assert r_idx.stats()["active_tier"] == "nvme_ram_index"
+        assert all(lyr.is_disk and lyr.box_index_mode == "ram" for lyr in r_idx)
+        assert r_idx.disk_bytes() > 0
+        for li in range(n_layers):
+            kc, kpe, kpos = r_idx[li].fetch_active_latents(q_abs[li], q_pe[li], return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(kpos.tolist()))
+            out_idx = torch_mla_absorbed_attention(q_abs[li], q_pe[li], kc, kpe, scale=attn_scale)
+            assert float(F.cosine_similarity(out_idx[0, 0].unsqueeze(0), ram_outs[li][0, 0].unsqueeze(0)).item()) > 0.999
+        assert r_idx.resident_index_bytes() == total_sbox_bytes_all
+        assert r_idx.host_bytes() == r_idx.resident_index_bytes()
+
+    # (c) tier_policy='nvme' AND tier_policy='auto' with 0 budget -> 'nvme_disk' with 0 B Host RAM!
+    for pol, bud in (("nvme", big_mib), ("auto", 0.0), ("auto", None)):
+        with TorchHorizonMLASession.load_session(
+            sdir,
+            device="cpu",
+            tier_policy=pol,
+            host_ram_budget_mib=bud,
+            box_index_mode="auto",
+            encryption_key=key,
+        ) as r_disk:
+            assert r_disk.active_tier == "nvme_disk"
+            assert r_disk.stats()["active_tier"] == "nvme_disk"
+            assert all(lyr.is_disk and lyr.box_index_mode == "disk" for lyr in r_disk)
+            assert r_disk.host_bytes() == 0
+            for li in range(n_layers):
+                _, _, kpos = r_disk[li].fetch_active_latents(q_abs[li], q_pe[li], return_positions=True)
+                assert needle_pos in set(kpos.tolist())
+            assert r_disk.host_bytes() == 0
+
+
+def test_multitoken_sbox_chunk_recalls_non_strided_needle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify S=64 multi-token `query_cold` / `fetch_active_latents` with `sbox_size=8` routes
+    through `horizonkv.qbox.select_candidate_mla_sboxes_chunk` and recalls a needle targeted ONLY
+    by non-strided query token `t=23` while preserving strict per-query causal isolation."""
+    import horizonkv.qbox as qbox_mod
+
+    torch.manual_seed(2323)
+    d_c, d_pe, H, B, S_sb = 64, 16, 4, 8, 8
+    sink, hot_window = 8, 16
+    n_blks = 512  # 64 Super-Boxes (4,096 cold tokens)
+    T = sink + hot_window + n_blks * B
+    needle_pos = sink + 317 * B + 5
+    target_t = 23  # non-strided offset (not divisible by 8, 16, or 32!)
+    S_q = 64
+
+    nc = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+    np_ = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+    c_all = torch.randn((T, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+    c_all[needle_pos] = nc * 1.8
+    pe_all[needle_pos] = np_ * 1.8
+
+    # Spy on select_candidate_mla_sboxes_chunk to prove it is actively invoked on S > 1
+    orig_selector = qbox_mod.select_candidate_mla_sboxes_chunk
+    selector_calls: list[tuple[tuple[int, ...], int]] = []
+
+    def _spy_selector(q_nope_abs_np, q_pe_np, c_sboxes, pe_sboxes, **kwargs):
+        selector_calls.append((tuple(q_nope_abs_np.shape), c_sboxes.n_sboxes))
+        return orig_selector(q_nope_abs_np, q_pe_np, c_sboxes, pe_sboxes, **kwargs)
+
+    monkeypatch.setattr(qbox_mod, "select_candidate_mla_sboxes_chunk", _spy_selector)
+
+    with TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        device="cpu",
+        dtype=torch.float32,
+        disk_path=tmp_path / "qbox_s64",
+        box_block_size=B,
+        box_top_blocks=8,
+        k_per_query=4,
+        top_tokens=16,
+        max_l4_tokens=64,
+        max_cand_blocks=16,
+        refresh_interval=1,
+        sbox_size=S_sb,
+        sbox_top_superboxes=16,
+    ) as cache:
+        cache.update(c_all, pe_all)
+        assert cache.n_sboxes == 64
+
+        q_abs = F.normalize(torch.randn((H, S_q, d_c)), dim=-1) * math.sqrt(d_c)
+        q_pe = F.normalize(torch.randn((H, S_q, d_pe)), dim=-1) * math.sqrt(d_pe)
+        q_abs[0, target_t] = nc
+        q_pe[0, target_t] = np_
+
+        # 1. Direct query_cold with S=64 chunk
+        c_sel, pe_sel, pos_sel, q_mask = cache.query_cold(
+            q_abs, q_pe, return_positions=True, return_query_mask=True
+        )
+        assert len(selector_calls) >= 1
+        assert selector_calls[-1] == ((H, S_q, d_c), 64)
+        pos_for_t23 = set(pos_sel[q_mask[target_t]].tolist())
+        assert set(range(needle_pos - 1, needle_pos + 5)).issubset(pos_for_t23), (
+            f"Needle at {needle_pos} (or [-1..+4] span) missed for non-strided query token t={target_t}!"
+        )
+
+        # 2. Full fetch_active_latents + absorbed attention output locks onto needle at t=23
+        K_c, K_pe, K_pos, active_mask = cache.fetch_active_latents(
+            q_abs,
+            q_pe,
+            torch.zeros((S_q, d_c)),
+            torch.zeros((S_q, d_pe)),
+            return_positions=True,
+            return_mask=True,
+        )
+        assert needle_pos in set(K_pos[active_mask[target_t]].tolist())
+        attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+        out = torch_mla_absorbed_attention(q_abs, q_pe, K_c, K_pe, scale=attn_scale, mask="causal")
+        cos_t23 = float(F.cosine_similarity(out[0, target_t].unsqueeze(0), nc.unsqueeze(0)).item())
+        assert cos_t23 > 0.99, f"Expected t=23 head-0 attention to lock onto needle, got cosine={cos_t23}"
+
+        # 3. Verify strict causal isolation: mutating future token t=40 leaves t=23 active keys identical!
+        q_abs_mut = q_abs.clone()
+        q_pe_mut = q_pe.clone()
+        q_abs_mut[:, 40:] = torch.randn_like(q_abs_mut[:, 40:]) * 5.0
+        q_pe_mut[:, 40:] = torch.randn_like(q_pe_mut[:, 40:]) * 5.0
+        _, _, K_pos_mut, active_mask_mut = cache.fetch_active_latents(
+            q_abs_mut,
+            q_pe_mut,
+            torch.zeros((S_q, d_c)),
+            torch.zeros((S_q, d_pe)),
+            return_positions=True,
+            return_mask=True,
+        )
+        assert K_pos[active_mask[target_t]].tolist() == K_pos_mut[active_mask_mut[target_t]].tolist()
+
+
+@pytest.mark.parametrize("use_o_direct", ["auto", True, False])
+def test_use_o_direct_auto_graceful_roundtrip(
+    tmp_path: Path, use_o_direct: bool | str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `use_o_direct='auto'`, `True`, and `False` roundtrip cleanly across prefill, query,
+    truncate, save_session, and load_session on macOS and Linux (graceful fallback when unsupported,
+    plus simulated Linux DirectIOFile dispatch covering `_dio_by_fd` read/write/truncate/export/close)."""
+    with pytest.raises(ValueError, match="use_o_direct"):
+        TorchHorizonMLACache(32, 16, use_o_direct="invalid")
+
+    torch.manual_seed(909)
+    d_c, d_pe, H, B, S = 64, 16, 4, 16, 4
+    sink, hot_window = 8, 16
+    T = sink + hot_window + 32 * B + 5  # unaligned tail + full sboxes
+    needle_pos = sink + 19 * B + 7
+    nc = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+    np_ = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+    c_all = torch.randn((T, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+    c_all[needle_pos] = nc * 1.8
+    pe_all[needle_pos] = np_ * 1.8
+
+    qa = torch.stack([nc, *(torch.randn((H - 1, d_c)))], dim=0).unsqueeze(1)
+    qp = torch.stack([np_, *(torch.randn((H - 1, d_pe)))], dim=0).unsqueeze(1)
+
+    sdir = tmp_path / f"odirect_{use_o_direct}"
+    with TorchHorizonMLASession(
+        num_layers=2,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        device="cpu",
+        dtype=torch.float32,
+        disk_dir=sdir,
+        box_block_size=B,
+        sbox_size=S,
+        sbox_top_superboxes=4,
+        refresh_interval=1,
+        use_o_direct=use_o_direct,
+        unlink_on_close=False,
+    ) as sess:
+        assert sess.use_o_direct == use_o_direct
+        for lyr in sess:
+            lyr.update(c_all, pe_all)
+        for lyr in sess:
+            _, _, pos = lyr.fetch_active_latents(qa, qp, return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(pos.tolist()))
+        # Truncate and re-append to exercise _fd_ftruncate under DirectIO / fallback
+        sess.truncate(sink + hot_window + 24 * B)
+        for lyr in sess:
+            lyr.update(torch.randn((64, d_c)), torch.randn((64, d_pe)))
+        sess.save_session(sdir)
+
+    with TorchHorizonMLASession.load_session(sdir, device="cpu", use_o_direct=use_o_direct) as resumed:
+        assert resumed.use_o_direct == use_o_direct
+        assert resumed.offset == sink + hot_window + 24 * B + 64
+        for lyr in resumed:
+            _, _, pos = lyr.fetch_active_latents(qa, qp, return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(pos.tolist()))
+
+    # Exercise DirectIOFile `_dio_by_fd` wrapper path directly (even on macOS) when POSIX pread exists
+    import os
+    if use_o_direct is True and hasattr(os, "pread") and hasattr(os, "pwrite"):
+        import horizonkv.direct_io as dio_mod
+        import horizonkv.torch_mla as tmla_mod
+
+        monkeypatch.setattr(tmla_mod, "_IS_LINUX", True)
+        monkeypatch.setattr(dio_mod, "supports_o_direct", lambda _d: True)
+        dio_dir = tmp_path / "odirect_sim_linux"
+        dio_copy_dir = tmp_path / "odirect_sim_linux_copy"
+        with TorchHorizonMLACache(
+            d_c,
+            d_pe,
+            sink=sink,
+            hot_window=hot_window,
+            device="cpu",
+            dtype=torch.float32,
+            disk_path=dio_dir / "layer_000",
+            box_block_size=B,
+            sbox_size=S,
+            sbox_top_superboxes=4,
+            refresh_interval=1,
+            use_o_direct="auto",
+            unlink_on_close=False,
+        ) as c_dio:
+            assert len(c_dio._dio_by_fd) == 3  # .blk, .box, .sbox wrapped in DirectIOFile
+            c_dio.update(c_all, pe_all)
+            _, _, pos_d = c_dio.fetch_active_latents(qa, qp, return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(pos_d.tolist()))
+            c_dio.truncate(sink + hot_window + 24 * B)
+            c_dio.update(torch.randn((64, d_c)), torch.randn((64, d_pe)))
+            c_dio.save_session(dio_dir)
+            # Also exercise delta append + non-inplace copy from DirectIOFile FDs!
+            c_dio.update(torch.randn((64, d_c)), torch.randn((64, d_pe)))
+            c_dio.save_session(dio_copy_dir)
+        assert len(c_dio._dio_by_fd) == 0
+        with TorchHorizonMLACache.load_session(dio_copy_dir, device="cpu", use_o_direct=True) as r_dio:
+            assert len(r_dio._dio_by_fd) == 3
+            _, _, pos_rd = r_dio.fetch_active_latents(qa, qp, return_positions=True)
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(pos_rd.tolist()))
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Apple Silicon MPS backend not available")
+def test_mps_device_parity_and_cold_resume(tmp_path: Path) -> None:
+    """Verify `TorchHorizonMLASession` + `sbox_size=8` on Apple Silicon `mps` matches CPU reference
+    across prefill, cold query, absorbed attention, save_session, and cold resume (including gpu index)."""
+    torch.manual_seed(2026)
+    n_layers, d_c, d_pe, H, B, S = 2, 64, 16, 4, 8, 8
+    sink, hot_window = 8, 16
+    n_blks = 128  # 16 super-boxes per layer
+    T = sink + hot_window + n_blks * B
+    needle_pos = sink + 67 * B + 7  # cross-block boundary!
+
+    nc = F.normalize(torch.randn((n_layers, d_c)), dim=-1) * math.sqrt(d_c)
+    np_ = F.normalize(torch.randn((n_layers, d_pe)), dim=-1) * math.sqrt(d_pe)
+    c_data = [torch.randn((T, d_c), dtype=torch.float32) for _ in range(n_layers)]
+    pe_data = [torch.randn((T, d_pe), dtype=torch.float32) for _ in range(n_layers)]
+    for li in range(n_layers):
+        c_data[li][needle_pos] = nc[li] * 1.8
+        pe_data[li][needle_pos] = np_[li] * 1.8
+
+    q_abs_cpu = [torch.stack([nc[li], *(torch.randn((H - 1, d_c)))], dim=0).unsqueeze(1) for li in range(n_layers)]
+    q_pe_cpu = [torch.stack([np_[li], *(torch.randn((H - 1, d_pe)))], dim=0).unsqueeze(1) for li in range(n_layers)]
+    attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+
+    cpu_dir = tmp_path / "mps_ref_cpu"
+    mps_dir = tmp_path / "mps_session"
+
+    common_kw = dict(
+        num_layers=n_layers,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        dtype=torch.float32,
+        box_block_size=B,
+        box_top_blocks=8,
+        k_per_query=4,
+        top_tokens=32,
+        max_l4_tokens=128,
+        max_cand_blocks=16,
+        refresh_interval=1,
+        sbox_size=S,
+        sbox_top_superboxes=6,
+        unlink_on_close=False,
+    )
+
+    cpu_outs: list[torch.Tensor] = []
+    cpu_pos_sets: list[set[int]] = []
+    with TorchHorizonMLASession(device="cpu", disk_dir=cpu_dir, **common_kw) as s_cpu:
+        for li in range(n_layers):
+            s_cpu[li].update(c_data[li], pe_data[li])
+            kc, kpe, kpos = s_cpu[li].fetch_active_latents(q_abs_cpu[li], q_pe_cpu[li], return_positions=True)
+            cpu_pos_sets.append(set(kpos.tolist()))
+            cpu_outs.append(torch_mla_absorbed_attention(q_abs_cpu[li], q_pe_cpu[li], kc, kpe, scale=attn_scale))
+
+    with TorchHorizonMLASession(device="mps", disk_dir=mps_dir, **common_kw) as s_mps:
+        for li in range(n_layers):
+            s_mps[li].update(c_data[li].to("mps"), pe_data[li].to("mps"))
+            assert s_mps[li].n_sboxes == n_blks // S
+            kc, kpe, kpos = s_mps[li].fetch_active_latents(
+                q_abs_cpu[li].to("mps"), q_pe_cpu[li].to("mps"), return_positions=True
+            )
+            assert kc.device.type == "mps" and kpe.device.type == "mps"
+            mps_pos_set = set(kpos.cpu().tolist())
+            assert set(range(needle_pos - 1, needle_pos + 5)).issubset(mps_pos_set)
+            assert mps_pos_set == cpu_pos_sets[li]
+            out_mps = torch_mla_absorbed_attention(
+                q_abs_cpu[li].to("mps"), q_pe_cpu[li].to("mps"), kc, kpe, scale=attn_scale
+            ).cpu()
+            max_diff = float((out_mps - cpu_outs[li]).abs().max().item())
+            assert max_diff < 1e-3, f"MPS vs CPU attention parity error on layer {li}: {max_diff}"
+        s_mps.save_session(mps_dir)
+
+    # Cold-resume on MPS (both default disk index and MPS-resident gpu index!)
+    for idx_mode in ("disk", "gpu"):
+        with TorchHorizonMLASession.load_session(
+            mps_dir, device="mps", dtype=torch.float32, box_index_mode=idx_mode, sbox_top_superboxes=6
+        ) as r_mps:
+            for li in range(n_layers):
+                r_mps[li]._dec_c = None
+                kc, kpe, kpos = r_mps[li].fetch_active_latents(
+                    q_abs_cpu[li].to("mps"), q_pe_cpu[li].to("mps"), return_positions=True
+                )
+                assert kc.device.type == "mps"
+                assert set(range(needle_pos - 1, needle_pos + 5)).issubset(set(kpos.cpu().tolist()))
+                out_res = torch_mla_absorbed_attention(
+                    q_abs_cpu[li].to("mps"), q_pe_cpu[li].to("mps"), kc, kpe, scale=attn_scale
+                ).cpu()
+                cos = float(F.cosine_similarity(out_res[0, 0].unsqueeze(0), cpu_outs[li][0, 0].unsqueeze(0)).item())
+                assert cos > 0.9999, f"MPS cold-resume ({idx_mode}) diverged from CPU ref: cos={cos}"
