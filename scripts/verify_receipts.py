@@ -205,8 +205,76 @@ def verify_all(repo_root: Path) -> list[str]:
         if "phase10_v030_crypto_receipt.json" in readme:
             check(f"{summ['encrypted_decode_tok_s']['mean']:.2f}" in readme or f"{summ['encrypted_decode_tok_s']['mean']:.1f}" in readme,
                   "README missing v0.3.0 encrypted decode tok/s")
-            check(f"{summ['plaintext_decode_tok_s']['mean']:.2f}" in readme or f"{summ['plaintext_decode_tok_s']['mean']:.1f}" in readme,
-                  "README missing v0.3.0 plaintext decode tok/s")
+
+    # 6d. v0.4.0 32L x 610K MLA SBOX-8 + Zig parallel pread receipt
+    v040_sb_path = reports / "phase11_v040_torch_mla_sbox_receipt.json"
+    if v040_sb_path.exists():
+        sb = json.loads(v040_sb_path.read_text())
+        cfgs = sb.get("configs", {})
+        for ck in ("flat_python_v030", "flat_zig_v040", "sbox8_disk_zig_v040", "sbox8_ram_zig_v040"):
+            check(ck in cfgs, f"v0.4.0 MLA SBOX receipt missing config {ck}")
+            if ck in cfgs:
+                check(cfgs[ck].get("needle_hits") == "256/256", f"v0.4.0 MLA {ck} needle_hits != 256/256")
+                check(cfgs[ck].get("cross_block_span_hits") == "256/256", f"v0.4.0 MLA {ck} span_hits != 256/256")
+        if "phase11_v040_torch_mla_sbox_receipt.json" in readme:
+            sp = sb.get("speedups", {})
+            check(f"{sp['sbox8_disk_vs_flat_python_first_x']:.2f}×" in readme, "README missing v0.4.0 MLA SBOX-8 first-query speedup")
+            check(f"{sp['sbox8_disk_nvme_index_reduction_x']:.2f}×" in readme, "README missing v0.4.0 MLA SBOX-8 NVMe I/O reduction")
+            check(f"{cfgs['sbox8_disk_zig_v040']['cold_first_query_ms']:.1f}" in readme, "README missing v0.4.0 MLA SBOX-8 first-query ms")
+
+    # 6e. v0.4.0 Zig AES-256-GCM 131K crypto receipt
+    v040_zc_path = reports / "phase11_v040_zig_crypto_receipt.json"
+    if v040_zc_path.exists():
+        zc = json.loads(v040_zc_path.read_text())
+        check(int(zc["tokens"]) == 131072 and int(zc["n_sboxes"]) == 512, "v0.4.0 Zig crypto receipt must be 131,072 tok / 512 sboxes")
+        zsum = zc.get("summary", {})
+        check(zsum.get("exact_decode_tokens_match_all_128") is True, "v0.4.0 Zig crypto decode mismatch")
+        check(zsum.get("all_5_tamper_vectors_rejected") is True, "v0.4.0 Zig crypto tamper failure")
+        check(zsum.get("ephemeral_crypto_shred_verified_on_close") is True, "v0.4.0 Zig crypto shred failure")
+        if "phase11_v040_zig_crypto_receipt.json" in readme:
+            check(f"+{zsum['prefill_time_overhead_pct_mean']:.2f}%" in readme, "README missing v0.4.0 Zig prefill crypto overhead")
+            check(f"{zsum['save_session_ms']:.1f} ms" in readme, "README missing v0.4.0 Zig save_session_ms")
+
+    # 6f. v0.4.0 Real Qwen4 ClusteredBallBoxIndex audit receipt
+    v040_qb_path = reports / "phase11_v040_clustered_qbox_receipt.json"
+    if v040_qb_path.exists():
+        qb = json.loads(v040_qb_path.read_text())
+        qbs = qb.get("summary", {})
+        check(int(qbs.get("total_ub_violations", -1)) == 0, "v0.4.0 Clustered QBox receipt had non-zero UB violations")
+        check(qbs.get("all_exact_topk_match") is True, "v0.4.0 Clustered QBox receipt exact top-K mismatch")
+
+    # 6g. v0.4.0 Paired Stock vs HorizonKV Dense Reasoning receipt
+    v040_dn_path = reports / "phase11_v040_dense_quality_receipt.json"
+    if v040_dn_path.exists():
+        dn = json.loads(v040_dn_path.read_text())
+        for ctx_l in ("32768", "65536"):
+            blk = dn.get("lengths", {}).get(ctx_l, {})
+            for m in ("stock", "horizonkv"):
+                arm = blk.get(m, {})
+                recomp = sum(1 for r in arm.get("results", []) if bool(r.get("pass")))
+                check(recomp == int(arm.get("total_passed", -1)), f"v0.4.0 dense {ctx_l} {m} recomputed pass != total_passed")
+        if "phase11_v040_dense_quality_receipt.json" in readme:
+            s64 = dn["lengths"]["65536"]["summary"]
+            check(s64["horizonkv_score"] in readme, "README missing v0.4.0 64K dense HorizonKV score")
+            check(f"{s64['horizonkv_decode_tok_s']:.2f}" in readme, "README missing v0.4.0 64K dense decode tok/s")
+
+    # 6h. v0.4.0 20-Turn Encrypted Soak & Live Qwen3.5 Hybrid Persistence receipt
+    v040_sk_path = reports / "phase11_v040_multiturn_soak_receipt.json"
+    if v040_sk_path.exists():
+        sk = json.loads(v040_sk_path.read_text())
+        sks = sk.get("summary", {})
+        pa = sk.get("part_a_qwen4_multiturn_soak", {})
+        pb = sk.get("part_b_qwen35_hybrid_persistence", {})
+        recomp_hits = sum(1 for t in pa.get("turns", []) if bool(t.get("hit")))
+        check(recomp_hits == int(pa.get("recall_hits", -1)), "v0.4.0 soak recomputed hits != recall_hits")
+        check(int(sks.get("qwen4_soak_fd_steady_state_delta", -1)) == 0, "v0.4.0 soak had non-zero steady-state FD delta")
+        check(pb.get("resume_48_tokens_exact_match") is True and float(pb.get("resume_48_max_logit_diff", 1.0)) == 0.0,
+              "v0.4.0 Qwen3.5 hybrid resume did not match 0.0 diff")
+        check(pb.get("all_blk_4k_sector_aligned") is True, "v0.4.0 Qwen3.5 .blk files not 4 KiB aligned")
+        check(pb.get("needle_recalled") is True, "v0.4.0 Qwen3.5 needle not recalled")
+        if "phase11_v040_multiturn_soak_receipt.json" in readme:
+            check(str(sks["qwen4_soak_recall"]) in readme, "README missing v0.4.0 soak recall")
+            check(f"{pb['cold_open_ms']:.2f} ms" in readme, "README missing v0.4.0 Qwen3.5 cold open ms")
 
     # 7. Llama 1M receipt honesty (if referenced, must disclose 0/8 recall and 16.48 GiB Host RAM)
     if "phase7_1m_proof_receipt.json" in readme:

@@ -21,7 +21,13 @@ changes!
 from __future__ import annotations
 
 import copy
+import hashlib
+import hmac
+import io
+import json
 import math
+import os
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
@@ -40,6 +46,8 @@ from palimpsest.mlx_x0.engine import (
 from palimpsest.mlx_x0.l4_archive import (
     GroupL4Archive,
     L4Config,
+    _compute_sound_box_bounds,
+    _enable_nocache,
     _pread_all,
     _pwrite_all,
 )
@@ -68,6 +76,7 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
             box_block_size=arch.box_block_size,
             box_top_blocks=arch.box_top_blocks,
             unlink_on_close=True,
+            sector_align=bool(getattr(arch, "sector_align", False)),
             encrypt_l4=arch.encrypt_l4,
             _session_cipher=fork_sc,
             _layer_cipher=fork_lc,
@@ -83,32 +92,21 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
             clone._n_blocks = arch._n_blocks
             clone._tail_n = arch._tail_n
             if arch._n_blocks > 0:
-                if arch.encrypt_l4 and arch._layer_cipher is not None and clone._layer_cipher is not None:
-                    # Re-encrypt into clone's fresh-salted cipher so forked caches NEVER reuse GCM nonces!
-                    sub = 2048
-                    for b0 in range(0, arch._n_blocks, sub):
-                        b1 = min(b0 + sub, arch._n_blocks)
-                        cnt = b1 - b0
-                        blk_enc_src = _pread_all(arch._blk_fd, cnt * arch._disk_blk_bytes, b0 * arch._disk_blk_bytes)
-                        box_enc_src = _pread_all(arch._box_fd, cnt * arch._disk_box_bytes, b0 * arch._disk_box_bytes)
-                        blk_plain = arch._layer_cipher.decrypt_records("blk", b0, blk_enc_src, arch._blk_bytes)
-                        box_plain = arch._layer_cipher.decrypt_records("box", b0, box_enc_src, arch._box_bytes)
-                        blk_enc_dst = clone._layer_cipher.encrypt_records("blk", b0, blk_plain, clone._blk_bytes)
-                        box_enc_dst = clone._layer_cipher.encrypt_records("box", b0, box_plain, clone._box_bytes)
-                        _pwrite_all(clone._blk_fd, blk_enc_dst, b0 * clone._disk_blk_bytes)
-                        _pwrite_all(clone._box_fd, box_enc_dst, b0 * clone._disk_box_bytes)
-                else:
-                    chunk_sz = 4 * 1024 * 1024
-                    for src_fd, dst_fd, total_bytes in (
-                        (arch._blk_fd, clone._blk_fd, arch._n_blocks * arch._blk_bytes),
-                        (arch._box_fd, clone._box_fd, arch._n_blocks * arch._box_bytes),
-                    ):
-                        off = 0
-                        while off < total_bytes:
-                            take = min(chunk_sz, total_bytes - off)
-                            buf = _pread_all(src_fd, take, off)
-                            _pwrite_all(dst_fd, buf, off)
-                            off += len(buf)
+                sub = 2048
+                for b0 in range(0, arch._n_blocks, sub):
+                    b1 = min(b0 + sub, arch._n_blocks)
+                    cnt = b1 - b0
+                    blk_plain, _ = arch._pread_blk_range_plain(b0, cnt)
+                    box_plain, _ = arch._pread_box_range_plain(b0, cnt)
+                    if clone._layer_cipher is not None:
+                        blk_out = clone._layer_cipher.encrypt_records("blk", b0, blk_plain, clone._blk_bytes)
+                        box_out = clone._layer_cipher.encrypt_records("box", b0, box_plain, clone._box_bytes)
+                    else:
+                        blk_out = blk_plain
+                        box_out = box_plain
+                    blk_out = clone._pad_blk_records(blk_out, cnt)
+                    _pwrite_all(clone._blk_fd, blk_out, b0 * clone._disk_blk_bytes)
+                    _pwrite_all(clone._box_fd, box_out, b0 * clone._disk_box_bytes)
             if arch._tail_n > 0:
                 tn = arch._tail_n
                 clone._tail_k[:tn] = arch._tail_k[:tn]
@@ -164,6 +162,7 @@ class HorizonGQACache:
         expand_hi: int = 4,
         box_block_size: int = 16,
         box_top_blocks: int = 48,
+        sector_align: bool = False,
         inv_freq: Optional[mx.array] = None,
         params: Optional[X0LayerParams] = None,
         state_dtype: mx.Dtype = mx.bfloat16,
@@ -175,6 +174,7 @@ class HorizonGQACache:
         self.n_kv = int(n_kv)
         self.head_dim = int(head_dim)
         self.layer_idx = int(layer_idx)
+        self.sector_align = bool(sector_align)
 
         k_ep_g = [int(k_ep)] * self.n_kv if isinstance(k_ep, (int, np.integer)) else [int(x) for x in k_ep]
         k_hh_g = [int(k_hh)] * self.n_kv if isinstance(k_hh, (int, np.integer)) else [int(x) for x in k_hh]
@@ -198,6 +198,7 @@ class HorizonGQACache:
             box_top_blocks=int(box_top_blocks),
             encrypt_l4=bool(encrypt_l4),
             encryption_key=encryption_key,
+            sector_align=bool(sector_align),
         )
         if _session_cipher is not None:
             l4_cfg._shared_session_cipher = _session_cipher  # type: ignore[attr-defined]
@@ -323,6 +324,29 @@ class HorizonGQACache:
         """Exact honest NVMe bytes stored on disk for L4 cold archive."""
         return int(self.layer_state.l4_disk_bytes())
 
+    def l4_io_stats(self) -> dict[str, Any]:
+        """Cumulative NVMe L4 read telemetry across all KV groups in this layer."""
+        blks = 0
+        rbytes = 0
+        rms = 0.0
+        for a in getattr(self.layer_state, "l4_archives", ()):
+            if a is not None:
+                blks += int(getattr(a, "total_blocks_read", 0))
+                rbytes += int(getattr(a, "total_bytes_read", 0))
+                rms += float(getattr(a, "total_read_ms", 0.0))
+        return {
+            "l4_blocks_read": blks,
+            "l4_read_bytes": rbytes,
+            "l4_read_ms": round(rms, 4),
+        }
+
+    @property
+    def encrypt_l4(self) -> bool:
+        return any(
+            a is not None and bool(getattr(a, "encrypt_l4", False))
+            for a in getattr(self.layer_state, "l4_archives", ())
+        )
+
     def close(self) -> None:
         dirs_to_prune: set[Path] = set()
         for a in getattr(self.layer_state, "l4_archives", ()):
@@ -355,6 +379,7 @@ class HorizonGQACache:
         clone.n_kv = self.n_kv
         clone.head_dim = self.head_dim
         clone.layer_idx = self.layer_idx
+        clone.sector_align = bool(getattr(self, "sector_align", False))
         clone.cfg = self.cfg
 
         st = self.layer_state
@@ -463,12 +488,13 @@ def infer_gqa_dims(attn: nn.Module) -> tuple[int, int, int]:
 
 
 class HorizonGQAAttention(nn.Module):
-    """Zero-weight-copy HorizonKV wrapper around any standard GQA Attention module."""
+    """Zero-weight-copy HorizonKV wrapper around standard GQA AND Qwen3.5/Qwen3-Next gated-query GQA."""
 
     def __init__(self, orig_attn: nn.Module):
         super().__init__()
         self._orig = orig_attn
         self.n_heads, self.n_kv_heads, self.head_dim = infer_gqa_dims(orig_attn)
+        self._is_gated_q_proj: bool = is_qwen3_5_gated_gqa_attention(orig_attn)
 
     def __call__(
         self,
@@ -493,20 +519,29 @@ class HorizonGQAAttention(nn.Module):
         kv_len = offset + L
         custom_mask_4d, custom_mask_is_add = _normalize_gqa_custom_mask(mask, n_q, L, kv_len)
 
-        # 1. Q/K/V projections (supports both separate q/k/v_proj and fused qkv_proj like Phi3)
-        if hasattr(attn, "qkv_proj"):
+        # 1. Q/K/V projections (supports standard q/k/v_proj, fused qkv_proj, AND Qwen3.5 gated q_proj!)
+        gate: Optional[mx.array] = None
+        if self._is_gated_q_proj:
+            q_proj_out = attn.q_proj(x)
+            q, gate = mx.split(q_proj_out.reshape(B, L, n_q, 2 * d_h), 2, axis=-1)
+            gate = gate.reshape(B, L, n_q * d_h)
+            k = attn.k_proj(x).reshape(B, L, n_kv, d_h)
+            v = attn.v_proj(x).reshape(B, L, n_kv, d_h)
+        elif hasattr(attn, "qkv_proj"):
             qkv = attn.qkv_proj(x)
             q_end = n_q * d_h
             k_end = q_end + n_kv * d_h
             q, k, v = mx.split(qkv, [q_end, k_end], axis=-1)
+            q = q.reshape(B, L, n_q, d_h)
+            k = k.reshape(B, L, n_kv, d_h)
+            v = v.reshape(B, L, n_kv, d_h)
         else:
             q, k, v = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
+            q = q.reshape(B, L, n_q, d_h)
+            k = k.reshape(B, L, n_kv, d_h)
+            v = v.reshape(B, L, n_kv, d_h)
 
-        q = q.reshape(B, L, n_q, d_h)
-        k = k.reshape(B, L, n_kv, d_h)
-        v = v.reshape(B, L, n_kv, d_h)
-
-        # Optional QK-Norm (Qwen3, Qwen3-MoE, Gemma3, etc.)
+        # Optional QK-Norm (Qwen3, Qwen3-MoE, Qwen3.5, Qwen3-Next, Gemma3, etc.)
         if getattr(attn, "q_norm", None) is not None:
             q = attn.q_norm(q)
         if getattr(attn, "k_norm", None) is not None:
@@ -516,7 +551,7 @@ class HorizonGQAAttention(nn.Module):
         k_raw = k.transpose(0, 2, 1, 3)  # (1, G, L, D)
         v_t = v.transpose(0, 2, 1, 3)    # (1, G, L, D)
 
-        # 2. RoPE at exact sequence offset
+        # 2. RoPE at exact sequence offset (handles both full and partial RoPE natively)
         rope = getattr(attn, "rope", None)
         if rope is not None:
             q_rot = rope(q_raw, offset=offset)
@@ -574,6 +609,8 @@ class HorizonGQAAttention(nn.Module):
             )  # (H, L, D)
 
         out = o.transpose(1, 0, 2).reshape(1, L, n_q * d_h).astype(x.dtype)
+        if gate is not None:
+            out = (out * mx.sigmoid(gate)).astype(x.dtype)
         return attn.o_proj(out)
 
 
@@ -624,6 +661,58 @@ def is_standard_gqa_attention(attn: Any) -> bool:
     return True
 
 
+def is_qwen3_5_gated_gqa_attention(attn: Any) -> bool:
+    """Explicitly recognize verified Qwen3.5 / Qwen3-Next gated-query full-attention layers.
+
+    Keeps `is_standard_gqa_attention()` strict so arbitrary unknown gated projections are
+    still safely rejected until their gate semantics are verified.
+    """
+    orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
+    if hasattr(orig, "indexer") or hasattr(orig, "kv_a_proj_with_mqa"):
+        return False
+    cls_name = type(orig).__name__
+    mod_name = getattr(type(orig), "__module__", "")
+    is_known_cls = (
+        cls_name in ("Qwen3NextAttention", "Qwen3_5Attention")
+        or ("qwen3_next" in mod_name)
+        or ("qwen3_5" in mod_name)
+    )
+    if not is_known_cls:
+        return False
+    if not (
+        hasattr(orig, "q_proj")
+        and hasattr(orig, "k_proj")
+        and hasattr(orig, "v_proj")
+        and hasattr(orig, "o_proj")
+    ):
+        return False
+    try:
+        n_q, n_kv, d_h = infer_gqa_dims(orig)
+    except Exception:
+        return False
+    if n_q <= 0 or n_kv <= 0 or d_h <= 0 or (n_q % n_kv != 0):
+        return False
+    w_q = getattr(orig.q_proj, "weight", None)
+    w_k = getattr(orig.k_proj, "weight", None)
+    w_v = getattr(orig.v_proj, "weight", None)
+    if w_q is None or int(w_q.shape[0]) != 2 * n_q * d_h:
+        return False
+    if w_k is not None and int(w_k.shape[0]) != n_kv * d_h:
+        return False
+    if w_v is not None and int(w_v.shape[0]) != n_kv * d_h:
+        return False
+    w_o = getattr(orig.o_proj, "weight", None)
+    if w_o is not None and not hasattr(orig.o_proj, "bits"):
+        if int(w_o.shape[1]) != n_q * d_h:
+            return False
+    return True
+
+
+def is_supported_gqa_attention(attn: Any) -> bool:
+    """Return True for standard GQA OR verified Qwen3.5 / Qwen3-Next gated-query GQA layers."""
+    return is_standard_gqa_attention(attn) or is_qwen3_5_gated_gqa_attention(attn)
+
+
 def extract_layer_inv_freq(attn: nn.Module, head_dim: int) -> Optional[mx.array]:
     orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
     rope = getattr(orig, "rope", None)
@@ -633,3 +722,744 @@ def extract_layer_inv_freq(attn: nn.Module, head_dim: int) -> Optional[mx.array]
         return extract_rope_inv_freq(rope, head_dim)
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained Atomic Persistent GQA Sessions (Plaintext + AES-256-GCM AEAD)
+# ---------------------------------------------------------------------------
+
+_DTYPE_TO_NAME: dict[mx.Dtype, str] = {
+    mx.bfloat16: "bfloat16",
+    mx.float16: "float16",
+    mx.float32: "float32",
+    mx.int8: "int8",
+    mx.uint8: "uint8",
+    mx.int32: "int32",
+}
+_NAME_TO_DTYPE: dict[str, mx.Dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
+
+
+def _mx_to_lossless_np(arr: mx.array) -> tuple[np.ndarray, str]:
+    mx.eval(arr)
+    if arr.dtype == mx.bfloat16:
+        return np.array(arr.view(mx.uint16), dtype=np.uint16), "bfloat16_u16"
+    for dt, name in _DTYPE_TO_NAME.items():
+        if arr.dtype == dt:
+            return np.array(arr), name
+    return np.array(arr.astype(mx.float32), dtype=np.float32), "float32"
+
+
+def _lossless_np_to_mx(arr: np.ndarray, enc: str) -> mx.array:
+    if enc == "bfloat16_u16":
+        return mx.array(arr, dtype=mx.uint16).view(mx.bfloat16)
+    dt = _NAME_TO_DTYPE.get(enc)
+    if dt is not None:
+        return mx.array(arr, dtype=dt)
+    return mx.array(arr)
+
+
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_session_relpath(sdir: Path, rel_name: str) -> Path:
+    root = sdir.resolve()
+    cand = (root / rel_name).resolve()
+    if not cand.is_relative_to(root):
+        raise ValueError(f"Refusing path traversal outside session dir: {rel_name!r}")
+    return cand
+
+
+def _canonical_gqa_manifest_bytes(meta: dict[str, Any]) -> bytes:
+    cleaned = json.loads(json.dumps(meta))
+    enc = cleaned.get("encryption")
+    if isinstance(enc, dict):
+        enc.pop("manifest_mac_hex", None)
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _export_group_l4_archive(
+    arch: GroupL4Archive,
+    sdir: Path,
+    rel_stem: str,
+    *,
+    dst_layer_cipher: Optional[Any],
+    arrays: dict[str, np.ndarray],
+    arr_prefix: str,
+) -> dict[str, Any]:
+    """Export one `GroupL4Archive` (RAM or Disk/Delta) into self-contained atomic `.blk`/`.box` files."""
+    blk_rel = f"{rel_stem}.blk"
+    box_rel = f"{rel_stem}.box"
+    blk_dst = sdir / blk_rel
+    box_dst = sdir / box_rel
+    blk_dst.parent.mkdir(parents=True, exist_ok=True)
+
+    B, D = arch.box_block_size, arch.d_h
+    sector_align = bool(getattr(arch, "sector_align", False))
+    raw_blk_sz = dst_layer_cipher.disk_record_bytes(arch._blk_bytes) if dst_layer_cipher is not None else arch._blk_bytes
+    dst_blk_sz = ((raw_blk_sz + 4095) // 4096) * 4096 if sector_align else raw_blk_sz
+    dst_box_sz = dst_layer_cipher.disk_record_bytes(arch._box_bytes) if dst_layer_cipher is not None else arch._box_bytes
+
+    def _pad_out(raw: bytes, cnt: int) -> bytes:
+        if (not sector_align) or dst_blk_sz == raw_blk_sz or cnt <= 0:
+            return raw
+        out = np.zeros((cnt, dst_blk_sz), dtype=np.uint8)
+        out[:, :raw_blk_sz] = np.frombuffer(raw, dtype=np.uint8).reshape(cnt, raw_blk_sz)
+        return out.tobytes()
+
+    tmp_blk = blk_dst.with_name(f".{blk_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    tmp_box = box_dst.with_name(f".{box_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    bfd = os.open(str(tmp_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    xfd = os.open(str(tmp_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    _enable_nocache(bfd)
+    _enable_nocache(xfd)
+    try:
+        if arch.is_disk:
+            n_blocks = int(arch._n_blocks)
+            tail_n = int(arch._tail_n)
+            sub = 2048
+            for b0 in range(0, n_blocks, sub):
+                b1 = min(b0 + sub, n_blocks)
+                cnt = b1 - b0
+                # Always read via pinned open FDs across base + delta (never reopen by path!)
+                blk_plain, _ = arch._pread_blk_range_plain(b0, cnt)
+                box_plain, _ = arch._pread_box_range_plain(b0, cnt)
+                if dst_layer_cipher is not None:
+                    blk_enc = dst_layer_cipher.encrypt_records("blk", b0, blk_plain, arch._blk_bytes)
+                    box_enc = dst_layer_cipher.encrypt_records("box", b0, box_plain, arch._box_bytes)
+                else:
+                    blk_enc = blk_plain
+                    box_enc = box_plain
+                _pwrite_all(bfd, _pad_out(blk_enc, cnt), b0 * dst_blk_sz)
+                _pwrite_all(xfd, box_enc, b0 * dst_box_sz)
+            if tail_n > 0:
+                arrays[f"{arr_prefix}_tk"] = np.array(arch._tail_k[:tail_n], copy=True)
+                arrays[f"{arr_prefix}_tv"] = np.array(arch._tail_v[:tail_n], copy=True)
+                arrays[f"{arr_prefix}_tks"] = np.array(arch._tail_ks[:tail_n], copy=True)
+                arrays[f"{arr_prefix}_tvs"] = np.array(arch._tail_vs[:tail_n], copy=True)
+                arrays[f"{arr_prefix}_tpos"] = np.array(arch._tail_pos[:tail_n], copy=True)
+        else:
+            n = int(arch.n_tok)
+            n_blocks = n // B
+            tail_n = n % B
+            sub = 2048
+            for b0 in range(0, n_blocks, sub):
+                b1 = min(b0 + sub, n_blocks)
+                cnt = b1 - b0
+                t0, t1 = b0 * B, b1 * B
+                k_s = arch._k[t0:t1].reshape(cnt, B, D)
+                v_s = arch._v[t0:t1].reshape(cnt, B, D)
+                ks_s = arch._ks[t0:t1].reshape(cnt, B)
+                vs_s = arch._vs[t0:t1].reshape(cnt, B)
+                pos_s = arch._pos[t0:t1].reshape(cnt, B)
+
+                blks = np.empty((cnt,), dtype=arch._blk_dtype)
+                blks["k"] = k_s
+                blks["v"] = v_s
+                blks["ks"] = ks_s
+                blks["vs"] = vs_s
+                blks["pos"] = pos_s
+                bmin, bmax, bscale = _compute_sound_box_bounds(k_s, ks_s)
+                boxes = np.empty((cnt,), dtype=arch._box_dtype)
+                boxes["bmin"] = bmin
+                boxes["bmax"] = bmax
+                boxes["bscale"] = bscale
+                boxes["pad"] = 0
+
+                blk_raw = blks.tobytes()
+                box_raw = boxes.tobytes()
+                if dst_layer_cipher is not None:
+                    blk_raw = dst_layer_cipher.encrypt_records("blk", b0, blk_raw, arch._blk_bytes)
+                    box_raw = dst_layer_cipher.encrypt_records("box", b0, box_raw, arch._box_bytes)
+                _pwrite_all(bfd, _pad_out(blk_raw, cnt), b0 * dst_blk_sz)
+                _pwrite_all(xfd, box_raw, b0 * dst_box_sz)
+            if tail_n > 0:
+                n_fl = n_blocks * B
+                arrays[f"{arr_prefix}_tk"] = np.array(arch._k[n_fl:n], copy=True)
+                arrays[f"{arr_prefix}_tv"] = np.array(arch._v[n_fl:n], copy=True)
+                arrays[f"{arr_prefix}_tks"] = np.array(arch._ks[n_fl:n], copy=True)
+                arrays[f"{arr_prefix}_tvs"] = np.array(arch._vs[n_fl:n], copy=True)
+                arrays[f"{arr_prefix}_tpos"] = np.array(arch._pos[n_fl:n], copy=True)
+        os.fsync(bfd)
+        os.fsync(xfd)
+        os.close(bfd)
+        os.close(xfd)
+        bfd = -1
+        xfd = -1
+        os.replace(tmp_blk, blk_dst)
+        os.replace(tmp_box, box_dst)
+        _fsync_dir(blk_dst.parent)
+    except Exception:
+        if bfd >= 0:
+            os.close(bfd)
+        if xfd >= 0:
+            os.close(xfd)
+        tmp_blk.unlink(missing_ok=True)
+        tmp_box.unlink(missing_ok=True)
+        raise
+
+    has_uo = (not arch._sorted) and (arch._uo_pos is not None) and (arch._uo_row is not None) and (arch._uo_n > 0)
+    if has_uo:
+        arrays[f"{arr_prefix}_uo_pos"] = np.array(arch._uo_pos[: arch._uo_n], copy=True)
+        arrays[f"{arr_prefix}_uo_row"] = np.array(arch._uo_row[: arch._uo_n], copy=True)
+
+    gmeta: dict[str, Any] = {
+        "d_h": D,
+        "page_size": arch.page_size,
+        "box_block_size": B,
+        "box_top_blocks": arch.box_top_blocks,
+        "sector_align": sector_align,
+        "n_tok": int(arch.n_tok),
+        "n_blocks": n_blocks,
+        "tail_n": tail_n,
+        "sorted": bool(arch._sorted),
+        "last_pos": int(arch._last_pos),
+        "has_uo": has_uo,
+        "uo_sorted_dirty": bool(arch._uo_sorted_dirty),
+        "blk_file": blk_rel,
+        "box_file": box_rel,
+    }
+    if dst_layer_cipher is not None:
+        gmeta["cipher_layer_id"] = int(dst_layer_cipher.layer_idx)
+        gmeta["crypto_state"] = dst_layer_cipher.export_state()
+    return gmeta
+
+
+def save_gqa_session(
+    caches: Sequence[Any],
+    session_dir: Union[str, Path],
+    *,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+) -> Path:
+    """Atomically persist a HorizonKV GQA or Hybrid GQA+DeltaNet (Qwen3.5/Llama/Qwen2/Qwen3) session.
+
+    Writes all files into a fresh immutable `gen_<id>/` subdirectory on replacement saves,
+    streams NVMe cold archives from pinned open FDs, supports AES-256-GCM AEAD encryption,
+    and preserves non-HorizonKV hybrid layers (`ArraysCache`, `KVCache`, `RotatingKVCache`)
+    losslessly for zero-prefill cold resume.
+    """
+    sdir = Path(session_dir)
+    sdir.mkdir(parents=True, exist_ok=True)
+    gqa_layers = [c for c in caches if isinstance(c, HorizonGQACache)]
+    if not gqa_layers:
+        raise ValueError("No HorizonGQACache layers found in caches.")
+    offsets = {int(c.offset) for c in gqa_layers}
+    if len(offsets) > 1:
+        raise ValueError(f"Refusing to save GQA session with skewed layer offsets: {sorted(offsets)}")
+
+    any_enc = any(c.encrypt_l4 for c in gqa_layers)
+    save_cipher: Optional[Any] = None
+    owns_cipher = False
+    if encryption_key is not None:
+        from horizonkv.crypto import L4SessionCipher
+
+        save_cipher = L4SessionCipher(master_key=encryption_key, ephemeral=False)
+        owns_cipher = True
+    elif any_enc:
+        first_sc = None
+        for c in gqa_layers:
+            for a in getattr(c.layer_state, "l4_archives", ()):
+                if a is not None and getattr(a, "_session_cipher", None) is not None:
+                    first_sc = a._session_cipher
+                    break
+            if first_sc is not None:
+                break
+        if first_sc is None:
+            raise RuntimeError("Encrypted GQA L4 session has already been closed / crypto-shredded.")
+        if first_sc.ephemeral:
+            raise ValueError(
+                "Refusing to persist an ephemeral-key encrypted GQA L4 session without an explicit "
+                "persistent `encryption_key`."
+            )
+        save_cipher = first_sc.spawn_resalted()
+        owns_cipher = True
+
+    meta_path = sdir / "meta.json"
+    replacing = meta_path.exists()
+    gen_prefix = f"gen_{uuid.uuid4().hex[:8]}" if replacing else None
+    committed = False
+    try:
+        arrays: dict[str, np.ndarray] = {}
+        encodings: dict[str, str] = {}
+        layer_metas: list[dict[str, Any]] = []
+
+        def _put_mx(key: str, arr: mx.array) -> None:
+            np_arr, enc = _mx_to_lossless_np(arr)
+            arrays[key] = np_arr
+            encodings[key] = enc
+
+        for li, c in enumerate(caches):
+            if isinstance(c, HorizonGQACache):
+                st = c.layer_state
+                l_prefix = f"L{li:03d}"
+                _put_mx(f"{l_prefix}_sink_k", st.sink_k)
+                _put_mx(f"{l_prefix}_sink_v", st.sink_v)
+                _put_mx(f"{l_prefix}_ring_k", st.ring_k)
+                _put_mx(f"{l_prefix}_ring_v", st.ring_v)
+                _put_mx(f"{l_prefix}_ring_pos", st.ring_pos)
+                _put_mx(f"{l_prefix}_ring_ep", st.ring_ep)
+                _put_mx(f"{l_prefix}_ring_hh", st.ring_hh)
+                _put_mx(f"{l_prefix}_bank_raw_k", st._bank_raw_k)
+                if st._inv_freq is not None:
+                    _put_mx(f"{l_prefix}_inv_freq", st._inv_freq)
+                if st.prev_exit_k is not None:
+                    _put_mx(f"{l_prefix}_prev_exit_k", st.prev_exit_k)
+                if st.prev_k_norm is not None:
+                    _put_mx(f"{l_prefix}_prev_k_norm", st.prev_k_norm)
+                if st.prev_nov is not None:
+                    _put_mx(f"{l_prefix}_prev_nov", st.prev_nov)
+                if st.prev_inn is not None:
+                    _put_mx(f"{l_prefix}_prev_inn", st.prev_inn)
+                has_l4_cache = st._l4_cache is not None
+                if has_l4_cache and st._l4_cache is not None:
+                    for ci, carr in enumerate(st._l4_cache):
+                        _put_mx(f"{l_prefix}_l4c_{ci}", carr)
+
+                for g in range(c.n_kv):
+                    _put_mx(f"{l_prefix}_ep_k_{g}", st.ep_k[g])
+                    _put_mx(f"{l_prefix}_ep_v_{g}", st.ep_v[g])
+                    if st.ep_ks[g] is not None:
+                        _put_mx(f"{l_prefix}_ep_ks_{g}", st.ep_ks[g])
+                    if st.ep_vs[g] is not None:
+                        _put_mx(f"{l_prefix}_ep_vs_{g}", st.ep_vs[g])
+                    _put_mx(f"{l_prefix}_ep_pos_{g}", st.ep_pos[g])
+                    _put_mx(f"{l_prefix}_ep_score_{g}", st.ep_score[g])
+                    _put_mx(f"{l_prefix}_hh_k_{g}", st.hh_k[g])
+                    _put_mx(f"{l_prefix}_hh_v_{g}", st.hh_v[g])
+                    if st.hh_ks[g] is not None:
+                        _put_mx(f"{l_prefix}_hh_ks_{g}", st.hh_ks[g])
+                    if st.hh_vs[g] is not None:
+                        _put_mx(f"{l_prefix}_hh_vs_{g}", st.hh_vs[g])
+                    _put_mx(f"{l_prefix}_hh_pos_{g}", st.hh_pos[g])
+                    _put_mx(f"{l_prefix}_hh_score_{g}", st.hh_score[g])
+
+                group_metas: list[Optional[dict[str, Any]]] = []
+                for g, arch in enumerate(st.l4_archives):
+                    if arch is None:
+                        group_metas.append(None)
+                        continue
+                    cid = li * 256 + g
+                    dst_lc = save_cipher.for_layer(cid) if save_cipher is not None else None
+                    rel_stem = (
+                        f"{gen_prefix}/L{li:03d}_g{g:02d}" if gen_prefix else f"L{li:03d}_g{g:02d}"
+                    )
+                    gmeta = _export_group_l4_archive(
+                        arch,
+                        sdir,
+                        rel_stem,
+                        dst_layer_cipher=dst_lc,
+                        arrays=arrays,
+                        arr_prefix=f"{l_prefix}_g{g:02d}",
+                    )
+                    group_metas.append(gmeta)
+
+                l4_cfg = c.cfg.l4_cfg
+                layer_metas.append(
+                    {
+                        "type": "hkv_gqa",
+                        "layer_idx": li,
+                        "n_q": c.n_q,
+                        "n_kv": c.n_kv,
+                        "head_dim": c.head_dim,
+                        "hot_window": int(st.W),
+                        "sink": int(st.SINK),
+                        "k_ep": list(st.K_ep_g),
+                        "k_hh": list(st.K_hh_g),
+                        "l4_mask": [a is not None for a in st.l4_archives],
+                        "refresh_interval": int(l4_cfg.refresh_interval if l4_cfg is not None else 16),
+                        "top_tokens": int(l4_cfg.top_tokens if l4_cfg is not None else 256),
+                        "k_per_query": int(l4_cfg.k_per_query if l4_cfg is not None else 32),
+                        "expand_lo": int(l4_cfg.expand_lo if l4_cfg is not None else -1),
+                        "expand_hi": int(l4_cfg.expand_hi if l4_cfg is not None else 4),
+                        "box_block_size": int(l4_cfg.box_block_size if l4_cfg is not None else 16),
+                        "box_top_blocks": int(l4_cfg.box_top_blocks if l4_cfg is not None else 48),
+                        "sector_align": bool(getattr(c, "sector_align", False)),
+                        "state_dtype": _DTYPE_TO_NAME.get(st.sdtype, "bfloat16"),
+                        "offset": int(st.t),
+                        "n_sink": int(st.n_sink),
+                        "has_l4_cache": has_l4_cache,
+                        "l4_cache_len": len(st._l4_cache) if (has_l4_cache and st._l4_cache is not None) else 0,
+                        "l4_cache_age": int(st._l4_cache_age),
+                        "l4_cache_pos_sets": [sorted(ps) for ps in st._l4_cache_pos_sets],
+                        "l4_groups": group_metas,
+                    }
+                )
+            elif hasattr(c, "cache") and isinstance(c.cache, list):
+                # ArraysCache (e.g. Qwen3.5 GatedDeltaNet recurrent conv + state)
+                slot_present: list[bool] = []
+                for si, arr in enumerate(c.cache):
+                    if arr is not None:
+                        _put_mx(f"L{li:03d}_arr_{si}", arr)
+                        slot_present.append(True)
+                    else:
+                        slot_present.append(False)
+                has_lp = getattr(c, "left_padding", None) is not None
+                if has_lp:
+                    _put_mx(f"L{li:03d}_arr_lp", c.left_padding)
+                has_len = getattr(c, "lengths", None) is not None
+                if has_len:
+                    _put_mx(f"L{li:03d}_arr_len", c.lengths)
+                layer_metas.append(
+                    {
+                        "type": "arrays_cache",
+                        "layer_idx": li,
+                        "size": len(c.cache),
+                        "slot_present": slot_present,
+                        "has_left_padding": has_lp,
+                        "has_lengths": has_len,
+                    }
+                )
+            elif hasattr(c, "keys") and hasattr(c, "values"):
+                # Standard KVCache or RotatingKVCache (e.g. Gemma3 sliding layers)
+                has_kv = c.keys is not None and c.values is not None
+                if has_kv:
+                    _put_mx(f"L{li:03d}_kv_k", c.keys)
+                    _put_mx(f"L{li:03d}_kv_v", c.values)
+                is_rot = hasattr(c, "max_size")
+                layer_metas.append(
+                    {
+                        "type": "rotating_kv_cache" if is_rot else "kv_cache",
+                        "layer_idx": li,
+                        "offset": int(getattr(c, "offset", 0)),
+                        "has_kv": has_kv,
+                        "max_size": int(getattr(c, "max_size", 0)) if is_rot else None,
+                        "keep": int(getattr(c, "keep", 0)) if is_rot else None,
+                        "idx": int(getattr(c, "_idx", 0)) if is_rot else None,
+                    }
+                )
+            else:
+                layer_metas.append({"type": "empty", "layer_idx": li})
+
+        # Serialize all hot arrays into a single atomic NPZ (plaintext or AES-256-GCM encrypted)
+        buf = io.BytesIO()
+        np.savez(buf, **arrays)
+        npz_bytes = buf.getvalue()
+
+        hot_save_id: Optional[str] = None
+        hot_sha256: Optional[str] = None
+        if save_cipher is not None:
+            hot_save_id = os.urandom(16).hex()
+            enc_blob = save_cipher.encrypt_blob("hot_state", npz_bytes, context=hot_save_id.encode("ascii"))
+            hot_sha256 = hashlib.sha256(enc_blob).hexdigest()
+            hot_rel = f"{gen_prefix}/hot_state.npz.enc" if gen_prefix else "hot_state.npz.enc"
+            _atomic_write_bytes(sdir / hot_rel, enc_blob)
+        else:
+            hot_rel = f"{gen_prefix}/hot_state.npz" if gen_prefix else "hot_state.npz"
+            _atomic_write_bytes(sdir / hot_rel, npz_bytes)
+
+        meta: dict[str, Any] = {
+            "format_version": 1,
+            "family": "gqa",
+            "num_layers": len(caches),
+            "offset": int(gqa_layers[0].offset),
+            "hot_state_file": hot_rel,
+            "encodings": encodings,
+            "layers": layer_metas,
+        }
+        if hot_save_id is not None:
+            meta["hot_state_save_id"] = hot_save_id
+        if hot_sha256 is not None:
+            meta["hot_state_sha256"] = hot_sha256
+        if save_cipher is not None:
+            enc_meta = save_cipher.make_metadata()
+            meta["encryption"] = enc_meta
+            enc_meta["manifest_mac_hex"] = save_cipher.sign_manifest(_canonical_gqa_manifest_bytes(meta))
+
+        _atomic_write_bytes(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
+        committed = True
+        return sdir
+    except Exception:
+        if (not committed) and gen_prefix is not None:
+            shutil.rmtree(sdir / gen_prefix, ignore_errors=True)
+        raise
+    finally:
+        if owns_cipher and save_cipher is not None:
+            save_cipher.release()
+
+
+def load_gqa_session(
+    session_dir: Union[str, Path],
+    refresh_interval: Optional[int] = None,
+    *,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    require_encryption: bool = False,
+) -> list[Any]:
+    """Cold-resume a persisted HorizonKV GQA or Hybrid Qwen3.5 session in milliseconds (zero re-prefill).
+
+    Opens persisted `.blk`/`.box` files READ-ONLY so the saved checkpoint remains immutable;
+    any subsequent appends route automatically to isolated temporary delta files.
+    """
+    sdir = Path(session_dir)
+    meta_path = sdir / "meta.json"
+    if not meta_path.exists():
+        raise FileNotFoundError(f"No meta.json found in {sdir}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("family") != "gqa":
+        raise ValueError(f"Expected family='gqa' in {sdir}, got {meta.get('family')!r}")
+
+    enc_meta = meta.get("encryption")
+    sc: Optional[Any] = None
+    if enc_meta is not None:
+        from horizonkv.crypto import L4IntegrityError, L4SessionCipher
+
+        if encryption_key is None:
+            raise L4IntegrityError(
+                f"GQA session in {sdir} is AES-256-GCM encrypted; pass `encryption_key=...` to load_session()."
+            )
+        sc = L4SessionCipher.from_metadata(enc_meta, encryption_key)
+    elif encryption_key is not None or require_encryption:
+        from horizonkv.crypto import L4IntegrityError
+
+        raise L4IntegrityError(
+            f"GQA session in {sdir} is unencrypted, refusing downgrade "
+            "(encryption_key supplied or require_encryption=True)."
+        )
+
+    caches: list[Any] = []
+    try:
+        if sc is not None:
+            sc.verify_manifest(_canonical_gqa_manifest_bytes(meta), enc_meta.get("manifest_mac_hex", ""))
+
+        hot_path = _resolve_session_relpath(sdir, str(meta["hot_state_file"]))
+        raw_hot = hot_path.read_bytes()
+        if sc is not None:
+            from horizonkv.crypto import L4IntegrityError
+
+            exp_sha = meta.get("hot_state_sha256")
+            if exp_sha is not None:
+                actual_sha = hashlib.sha256(raw_hot).hexdigest()
+                if not hmac.compare_digest(actual_sha, str(exp_sha)):
+                    raise L4IntegrityError("GQA hot-state SHA-256 mismatch (possible tampering).")
+            ctx = str(meta.get("hot_state_save_id", "")).encode("ascii")
+            raw_hot = sc.decrypt_blob("hot_state", raw_hot, context=ctx)
+
+        npz = np.load(io.BytesIO(raw_hot), allow_pickle=False)
+        encodings: dict[str, str] = dict(meta.get("encodings", {}))
+
+        def _get_mx(key: str) -> mx.array:
+            return _lossless_np_to_mx(npz[key], encodings.get(key, "float32"))
+
+        layer_metas = meta.get("layers", [])
+        gqa_offsets = {int(lm["offset"]) for lm in layer_metas if lm.get("type") == "hkv_gqa"}
+        if len(gqa_offsets) > 1:
+            raise ValueError(
+                f"Refusing to load inconsistent GQA session in {sdir}: layer offsets disagree ({sorted(gqa_offsets)})."
+            )
+
+        for lm in layer_metas:
+            ltype = lm.get("type")
+            li = int(lm["layer_idx"])
+            if ltype == "hkv_gqa":
+                l_prefix = f"L{li:03d}"
+                eff_ri = int(lm["refresh_interval"]) if refresh_interval is None else max(1, int(refresh_interval))
+                sdtype = _NAME_TO_DTYPE.get(str(lm.get("state_dtype", "bfloat16")), mx.bfloat16)
+                inv_freq = _get_mx(f"{l_prefix}_inv_freq") if f"{l_prefix}_inv_freq" in npz else None
+                c = HorizonGQACache(
+                    n_q=int(lm["n_q"]),
+                    n_kv=int(lm["n_kv"]),
+                    head_dim=int(lm["head_dim"]),
+                    layer_idx=li,
+                    hot_window=int(lm["hot_window"]),
+                    sink=int(lm["sink"]),
+                    k_ep=lm["k_ep"],
+                    k_hh=lm["k_hh"],
+                    l4_mask=[False] * int(lm["n_kv"]),  # Attach read-only L4 archives directly below!
+                    disk_dir=None,
+                    refresh_interval=eff_ri,
+                    top_tokens=int(lm["top_tokens"]),
+                    k_per_query=int(lm["k_per_query"]),
+                    expand_lo=int(lm["expand_lo"]),
+                    expand_hi=int(lm["expand_hi"]),
+                    box_block_size=int(lm["box_block_size"]),
+                    box_top_blocks=int(lm["box_top_blocks"]),
+                    sector_align=bool(lm.get("sector_align", False)),
+                    inv_freq=inv_freq,
+                    state_dtype=sdtype,
+                )
+                st = c.layer_state
+                st.sink_k = _get_mx(f"{l_prefix}_sink_k")
+                st.sink_v = _get_mx(f"{l_prefix}_sink_v")
+                st.ring_k = _get_mx(f"{l_prefix}_ring_k")
+                st.ring_v = _get_mx(f"{l_prefix}_ring_v")
+                st.ring_pos = _get_mx(f"{l_prefix}_ring_pos")
+                st.ring_ep = _get_mx(f"{l_prefix}_ring_ep")
+                st.ring_hh = _get_mx(f"{l_prefix}_ring_hh")
+                st._bank_raw_k = _get_mx(f"{l_prefix}_bank_raw_k")
+                if f"{l_prefix}_prev_exit_k" in npz:
+                    st.prev_exit_k = _get_mx(f"{l_prefix}_prev_exit_k")
+                if f"{l_prefix}_prev_k_norm" in npz:
+                    st.prev_k_norm = _get_mx(f"{l_prefix}_prev_k_norm")
+                if f"{l_prefix}_prev_nov" in npz:
+                    st.prev_nov = _get_mx(f"{l_prefix}_prev_nov")
+                if f"{l_prefix}_prev_inn" in npz:
+                    st.prev_inn = _get_mx(f"{l_prefix}_prev_inn")
+                if bool(lm.get("has_l4_cache", False)) and int(lm.get("l4_cache_len", 0)) > 0:
+                    st._l4_cache = tuple(
+                        _get_mx(f"{l_prefix}_l4c_{ci}") for ci in range(int(lm["l4_cache_len"]))
+                    )
+                    st._l4_cache_age = int(lm.get("l4_cache_age", 0))
+                    raw_ps = lm.get("l4_cache_pos_sets")
+                    if isinstance(raw_ps, list) and len(raw_ps) == c.n_kv:
+                        st._l4_cache_pos_sets = [set(int(x) for x in ps) for ps in raw_ps]
+                st.t = int(lm["offset"])
+                st.n_sink = int(lm["n_sink"])
+                for g in range(c.n_kv):
+                    st.ep_k[g] = _get_mx(f"{l_prefix}_ep_k_{g}")
+                    st.ep_v[g] = _get_mx(f"{l_prefix}_ep_v_{g}")
+                    if f"{l_prefix}_ep_ks_{g}" in npz:
+                        st.ep_ks[g] = _get_mx(f"{l_prefix}_ep_ks_{g}")
+                    if f"{l_prefix}_ep_vs_{g}" in npz:
+                        st.ep_vs[g] = _get_mx(f"{l_prefix}_ep_vs_{g}")
+                    st.ep_pos[g] = _get_mx(f"{l_prefix}_ep_pos_{g}")
+                    st.ep_score[g] = _get_mx(f"{l_prefix}_ep_score_{g}")
+                    st.hh_k[g] = _get_mx(f"{l_prefix}_hh_k_{g}")
+                    st.hh_v[g] = _get_mx(f"{l_prefix}_hh_v_{g}")
+                    if f"{l_prefix}_hh_ks_{g}" in npz:
+                        st.hh_ks[g] = _get_mx(f"{l_prefix}_hh_ks_{g}")
+                    if f"{l_prefix}_hh_vs_{g}" in npz:
+                        st.hh_vs[g] = _get_mx(f"{l_prefix}_hh_vs_{g}")
+                    st.hh_pos[g] = _get_mx(f"{l_prefix}_hh_pos_{g}")
+                    st.hh_score[g] = _get_mx(f"{l_prefix}_hh_score_{g}")
+
+                # Open per-group L4 archives READ-ONLY with private delta overlay support
+                st.l4_archives = []
+                for g, gmeta in enumerate(lm.get("l4_groups", [])):
+                    if gmeta is None:
+                        st.l4_archives.append(None)
+                        continue
+                    blk_file = _resolve_session_relpath(sdir, str(gmeta["blk_file"]))
+                    box_file = _resolve_session_relpath(sdir, str(gmeta["box_file"]))
+                    cid = int(gmeta.get("cipher_layer_id", li * 256 + g))
+                    lc = sc.for_layer(cid) if sc is not None else None
+                    arch = GroupL4Archive(
+                        d_h=int(gmeta["d_h"]),
+                        page_size=int(gmeta["page_size"]),
+                        disk_path=blk_file.with_suffix(""),
+                        box_block_size=int(gmeta["box_block_size"]),
+                        box_top_blocks=int(gmeta["box_top_blocks"]),
+                        unlink_on_close=False,
+                        sector_align=bool(gmeta.get("sector_align", False)),
+                        _session_cipher=sc,
+                        _layer_cipher=lc,
+                        cipher_layer_id=cid,
+                        _open_existing=True,
+                    )
+                    if arch._layer_cipher is not None and gmeta.get("crypto_state"):
+                        arch._layer_cipher.restore_state(gmeta["crypto_state"])
+                    n_blocks = int(gmeta["n_blocks"])
+                    if n_blocks > 0:
+                        exp_blk = n_blocks * arch._disk_blk_bytes
+                        exp_box = n_blocks * arch._disk_box_bytes
+                        if (not blk_file.exists()) or (not box_file.exists()) or blk_file.stat().st_size < exp_blk or box_file.stat().st_size < exp_box:
+                            arch.close()
+                            msg = f"Missing or truncated GQA L4 files: {blk_file} / {box_file}"
+                            if sc is not None:
+                                from horizonkv.crypto import L4IntegrityError
+
+                                raise L4IntegrityError(msg)
+                            raise ValueError(msg)
+                    arch._open_disk_files(
+                        blk_file.with_suffix(""),
+                        truncate=False,
+                        readonly=True,
+                        blk_file=blk_file,
+                        box_file=box_file,
+                    )
+                    arch._n_blocks = n_blocks
+                    arch._base_n_blocks = n_blocks
+                    arch._tail_n = int(gmeta["tail_n"])
+                    arch.n_tok = int(gmeta["n_tok"])
+                    arch._sorted = bool(gmeta.get("sorted", True))
+                    arch._last_pos = int(gmeta.get("last_pos", -1))
+                    ap = f"{l_prefix}_g{g:02d}"
+                    if arch._tail_n > 0:
+                        tn = arch._tail_n
+                        arch._tail_k[:tn] = npz[f"{ap}_tk"]
+                        arch._tail_v[:tn] = npz[f"{ap}_tv"]
+                        arch._tail_ks[:tn] = npz[f"{ap}_tks"]
+                        arch._tail_vs[:tn] = npz[f"{ap}_tvs"]
+                        arch._tail_pos[:tn] = npz[f"{ap}_tpos"]
+                    if bool(gmeta.get("has_uo", False)) and f"{ap}_uo_pos" in npz:
+                        uo_p = npz[f"{ap}_uo_pos"]
+                        uo_r = npz[f"{ap}_uo_row"]
+                        arch._ensure_uo_cap(int(uo_p.size))
+                        arch._uo_pos[: uo_p.size] = uo_p
+                        arch._uo_row[: uo_r.size] = uo_r
+                        arch._uo_n = int(uo_p.size)
+                        arch._uo_sorted_dirty = bool(gmeta.get("uo_sorted_dirty", False))
+                    st.l4_archives.append(arch)
+                st.has_l4 = any(a is not None for a in st.l4_archives)
+                if st.has_l4 and st.cfg.l4_cfg is not None:
+                    st.cfg.l4_cfg.enabled = True
+                    st.cfg.l4_cfg.refresh_interval = eff_ri
+                st._l2_dirty = True
+                caches.append(c)
+            elif ltype == "arrays_cache":
+                from mlx_lm.models.cache import ArraysCache
+
+                ac = ArraysCache(int(lm["size"]))
+                for si, present in enumerate(lm.get("slot_present", [])):
+                    if present:
+                        ac.cache[si] = _get_mx(f"L{li:03d}_arr_{si}")
+                if lm.get("has_left_padding") and f"L{li:03d}_arr_lp" in npz:
+                    ac.left_padding = _get_mx(f"L{li:03d}_arr_lp")
+                if lm.get("has_lengths") and f"L{li:03d}_arr_len" in npz:
+                    ac.lengths = _get_mx(f"L{li:03d}_arr_len")
+                caches.append(ac)
+            elif ltype == "rotating_kv_cache":
+                from mlx_lm.models.cache import RotatingKVCache
+
+                rc = RotatingKVCache(max_size=int(lm["max_size"]), keep=int(lm.get("keep") or 0))
+                if lm.get("has_kv"):
+                    rc.keys = _get_mx(f"L{li:03d}_kv_k")
+                    rc.values = _get_mx(f"L{li:03d}_kv_v")
+                rc.offset = int(lm.get("offset", 0))
+                rc._idx = int(lm.get("idx", 0))
+                caches.append(rc)
+            elif ltype == "kv_cache":
+                from mlx_lm.models.cache import KVCache
+
+                kc = KVCache()
+                if lm.get("has_kv"):
+                    kc.keys = _get_mx(f"L{li:03d}_kv_k")
+                    kc.values = _get_mx(f"L{li:03d}_kv_v")
+                kc.offset = int(lm.get("offset", 0))
+                caches.append(kc)
+            else:
+                from mlx_lm.models.cache import KVCache
+
+                caches.append(KVCache())
+        return caches
+    except Exception:
+        for c in caches:
+            if hasattr(c, "close") and callable(c.close):
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        raise
+    finally:
+        if sc is not None:
+            sc.release()

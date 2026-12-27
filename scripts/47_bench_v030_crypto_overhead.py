@@ -373,13 +373,20 @@ def main() -> int:
     dev_info = mx.device_info() if hasattr(mx, "device_info") else {}
     hw_str = f"{dev_info.get('architecture', platform.machine())} ({dev_info.get('memory_size', 0) / (1024**3):.0f} GiB unified)"
     repo_root = Path(__file__).resolve().parent.parent
+    from horizonkv.native import native_info
+
+    ninfo = dict(native_info())
+    ninfo.pop("path", None)
+    zig_src = repo_root / "horizonkv/_native/hkv_native.zig"
     provenance = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "source_sha256": {
             "horizonkv/crypto.py": _sha256_file(repo_root / "horizonkv/crypto.py"),
+            "horizonkv/_native/hkv_native.zig": _sha256_file(zig_src) if zig_src.exists() else "",
             "palimpsest/mlx_x0/qwen4_hkv.py": _sha256_file(repo_root / "palimpsest/mlx_x0/qwen4_hkv.py"),
             "scripts/47_bench_v030_crypto_overhead.py": _sha256_file(repo_root / "scripts/47_bench_v030_crypto_overhead.py"),
         },
+        "native_core": ninfo,
         "argv": sys.argv,
         "python": platform.python_version(),
         "mlx": getattr(mx, "__version__", "?"),

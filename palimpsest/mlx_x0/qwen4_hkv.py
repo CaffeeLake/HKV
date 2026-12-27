@@ -1715,26 +1715,39 @@ class HorizonQwen4LayerCache:
         zero_f32 = np.float32(0.0)
 
         if n_sboxes > 400:
-            # Stage 1: Exact float32 + Higham Cauchy-Schwarz margin (float64 safe norms -> zero underflow/overflow!)
+            # Stage 1: Exact float32 + Higham Cauchy-Schwarz margin (Zig @Vector SIMD zero-unpack fast path!)
             top_sboxes = 256
-            q_pos = np.maximum(q_f, zero_f32)
-            q_neg = np.minimum(q_f, zero_f32)
-            q_l2 = np.linalg.norm(q_f.astype(np.float64), axis=-1, keepdims=True)  # (H_idx, 1) float64
-            c_d = float((Di + 4) * (2.0 ** -22))
-
             srecs = self.read_sbox_range(0, n_sboxes)
-            bmin = srecs["bmin"].astype(np.float32)
-            bmax = srecs["bmax"].astype(np.float32)
-            bs = srecs["bscale"].astype(np.float32)
-            bmid = (bmin + bmax) * np.float32(0.5)
-            k_abs_max = np.maximum(np.abs(bmin), np.abs(bmax)).astype(np.float64)
-            k_box_max_l2 = np.linalg.norm(k_abs_max, axis=-1)  # (n_sboxes,) float64
+            zig_res = None
+            try:
+                from horizonkv.native import native_sbox_score_qwen4
 
-            ub_margin = (c_d * (q_l2 * (k_box_max_l2 * bs.astype(np.float64))[None, :])).astype(np.float32)
-            ub_raw = (q_pos @ bmax.T + q_neg @ bmin.T) * bs[None, :] + ub_margin
-            ub_agg = np.maximum(ub_raw, zero_f32).sum(axis=0, dtype=np.float32) * inv_sq_f32
-            mid_raw = (q_f @ bmid.T) * bs[None, :]
-            mid_agg = np.maximum(mid_raw, zero_f32).sum(axis=0, dtype=np.float32) * inv_sq_f32
+                zig_res = native_sbox_score_qwen4(
+                    q_f, srecs, self._sbox_bytes, n_sboxes, float(inv_sq)
+                )
+            except Exception:
+                zig_res = None
+
+            if zig_res is not None:
+                ub_agg, mid_agg = zig_res
+            else:
+                q_pos = np.maximum(q_f, zero_f32)
+                q_neg = np.minimum(q_f, zero_f32)
+                q_l2 = np.linalg.norm(q_f.astype(np.float64), axis=-1, keepdims=True)  # (H_idx, 1) float64
+                c_d = float((Di + 4) * (2.0 ** -22))
+
+                bmin = srecs["bmin"].astype(np.float32)
+                bmax = srecs["bmax"].astype(np.float32)
+                bs = srecs["bscale"].astype(np.float32)
+                bmid = (bmin + bmax) * np.float32(0.5)
+                k_abs_max = np.maximum(np.abs(bmin), np.abs(bmax)).astype(np.float64)
+                k_box_max_l2 = np.linalg.norm(k_abs_max, axis=-1)  # (n_sboxes,) float64
+
+                ub_margin = (c_d * (q_l2 * (k_box_max_l2 * bs.astype(np.float64))[None, :])).astype(np.float32)
+                ub_raw = (q_pos @ bmax.T + q_neg @ bmin.T) * bs[None, :] + ub_margin
+                ub_agg = np.maximum(ub_raw, zero_f32).sum(axis=0, dtype=np.float32) * inv_sq_f32
+                mid_raw = (q_f @ bmid.T) * bs[None, :]
+                mid_agg = np.maximum(mid_raw, zero_f32).sum(axis=0, dtype=np.float32) * inv_sq_f32
 
             k_u = min(top_sboxes // 2, n_sboxes)
             k_m = min(top_sboxes - k_u, n_sboxes)

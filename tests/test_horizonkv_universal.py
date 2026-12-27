@@ -1218,8 +1218,9 @@ def test_p0_9_p1_9_p1_10_cli_chat_ids_dynamic_star_export_and_lazy_sitehook(tmp_
         "import sys; sys.modules['mlx_lm'] = None; "
         "from horizonkv.cli import format_info; "
         "txt = format_info(); "
-        "assert '1. MLX Standard GQA   [UNAVAILABLE]' in txt, txt; "
-        "assert '4. MLX Latent MLA     [UNAVAILABLE]' in txt, txt; "
+        "assert 'MLX Standard GQA   [UNAVAILABLE]' in txt, txt; "
+        "assert 'MLX Hybrid Gated   [UNAVAILABLE]' in txt, txt; "
+        "assert 'MLX Latent MLA     [UNAVAILABLE]' in txt, txt; "
         "print('INFO_MLX_LM_GATE_OK')"
     )
     proc_info = subprocess.run(

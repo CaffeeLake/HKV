@@ -301,8 +301,8 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
         verbatim_anchors=(
             ("horizonkv/gqa_cache.py", "refresh_interval: int = 16,"),
             ("palimpsest/mlx_x0/l4_archive.py", "refresh_interval: int = 32"),
-            ("palimpsest/mlx_x0/l4_archive.py", 'self._blk_file = Path(f"{self.disk_path}.blk")'),
-            ("palimpsest/mlx_x0/l4_archive.py", 'self._box_file = Path(f"{self.disk_path}.box")'),
+            ("palimpsest/mlx_x0/l4_archive.py", 'self._blk_file = blk_file if blk_file is not None else Path(f"{path}.blk")'),
+            ("palimpsest/mlx_x0/l4_archive.py", 'self._box_file = box_file if box_file is not None else Path(f"{path}.box")'),
         ),
         required_patterns=(
             ("gqa_refresh=16", r"HorizonGQACache\b[^,;\n]{0,45}?\b16\b"),

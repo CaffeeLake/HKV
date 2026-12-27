@@ -157,6 +157,9 @@ def run_prefill_and_save(
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
         evict_box_page_cache=not args.keep_box_page_cache,
+        sbox_size=args.sbox_size,
+        box_index_mode=args.box_index_mode,
+        sbox_top_superboxes=args.sbox_top_superboxes,
         unlink_on_close=False,
     )
 
@@ -216,6 +219,7 @@ def run_prefill_and_save(
         "host_bytes": session.host_bytes(),
         "blk_disk_bytes": session.blk_disk_bytes(),
         "box_disk_bytes": session.box_disk_bytes(),
+        "sbox_disk_bytes": session.sbox_disk_bytes(),
         "disk_bytes": session.disk_bytes(),
         "needle_positions": needle_positions,
     }
@@ -252,6 +256,8 @@ def run_cold_resume_benchmark(
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
         evict_box_page_cache=not args.keep_box_page_cache,
+        box_index_mode=args.box_index_mode,
+        sbox_top_superboxes=args.sbox_top_superboxes,
         unlink_on_close=False,
     )
     for layer in resumed.layers:
@@ -401,7 +407,11 @@ def run_cold_resume_benchmark(
     host_bytes = resumed.host_bytes()
     blk_disk_bytes = resumed.blk_disk_bytes()
     box_disk_bytes = resumed.box_disk_bytes()
+    sbox_disk_bytes = resumed.sbox_disk_bytes()
+    resident_index_bytes = resumed.resident_index_bytes()
     disk_bytes = resumed.disk_bytes()
+    eff_sbox_size = resumed[0].sbox_size if len(resumed) > 0 else 0
+    eff_box_index_mode = resumed[0].box_index_mode if len(resumed) > 0 else "disk"
 
     resumed.close()
 
@@ -409,6 +419,21 @@ def run_cold_resume_benchmark(
     first_query_ms = per_needle_results[0]["query_ms_all_layers"] if per_needle_results else 0.0
     mean_query_ms = (
         float(np.mean([r["query_ms_all_layers"] for r in per_needle_results]))
+        if per_needle_results
+        else 0.0
+    )
+    later_query_ms = (
+        float(np.mean([r["query_ms_all_layers"] for r in per_needle_results[1:]]))
+        if len(per_needle_results) > 1
+        else first_query_ms
+    )
+    mean_nvme_box_read_all = (
+        float(np.mean([r["nvme_box_bytes_all_layers"] for r in per_needle_results]))
+        if per_needle_results
+        else 0.0
+    )
+    mean_nvme_blk_read_all = (
+        float(np.mean([r["nvme_blk_bytes_all_layers"] for r in per_needle_results]))
         if per_needle_results
         else 0.0
     )
@@ -451,12 +476,16 @@ def run_cold_resume_benchmark(
         "qk_rope_head_dim": d_pe,
         "num_heads": H,
         "box_block_size": args.box_block_size,
+        "sbox_size": eff_sbox_size,
+        "box_index_mode": eff_box_index_mode,
         "refresh_interval": args.refresh_interval,
         "async_prefetch": bool(args.async_prefetch),
         "evict_box_page_cache": not args.keep_box_page_cache,
         "dense_fp16_session_mib": round(dense_fp16_kv_bytes / (1024**2), 2),
         "hot_kv_bytes": hot_kv_bytes,
         "working_set_bytes": working_set_bytes,
+        "resident_index_bytes": resident_index_bytes,
+        "resident_index_mib": round(resident_index_bytes / (1024**2), 3),
         "gpu_kv_bytes": gpu_kv_bytes,
         "gpu_kv_vram_mib": round(gpu_kv_bytes / (1024**2), 3),
         "gpu_kv_compression_x": round(dense_fp16_kv_bytes / max(1, gpu_kv_bytes), 2),
@@ -464,11 +493,15 @@ def run_cold_resume_benchmark(
         "host_ram_bytes": host_bytes,
         "nvme_blk_mib": round(blk_disk_bytes / (1024**2), 2),
         "nvme_box_mib": round(box_disk_bytes / (1024**2), 2),
+        "nvme_sbox_mib": round(sbox_disk_bytes / (1024**2), 2),
         "nvme_total_mib": round(disk_bytes / (1024**2), 2),
         "resume_open_ms": round(resume_open_ms, 3),
         "cold_first_query_ms": round(first_query_ms, 3),
+        "later_queries_mean_ms": round(later_query_ms, 3),
         "cold_session_ttft_ms": round(resume_open_ms + first_query_ms, 3),
         "mean_query_ms": round(mean_query_ms, 3),
+        "mean_nvme_box_read_mib_all_layers": round(mean_nvme_box_read_all / (1024**2), 3),
+        "mean_nvme_blk_read_mib_all_layers": round(mean_nvme_blk_read_all / (1024**2), 3),
         "selected_payload_bytes_all_layers": int(round(mean_selected_payload_all)),
         "selected_payload_kib_per_layer": round(mean_selected_payload_layer / 1024.0, 2),
         "selected_payload_mib_all_layers": round(mean_selected_payload_all / (1024**2), 4),
@@ -558,6 +591,8 @@ def run_sustained_decode_benchmark(
             box_scan_device=args.box_scan_device,
             score_device=args.score_device,
             evict_box_page_cache=not args.keep_box_page_cache,
+            box_index_mode=args.box_index_mode,
+            sbox_top_superboxes=args.sbox_top_superboxes,
             unlink_on_close=False,
         )
         try:
@@ -736,11 +771,18 @@ def _print_summary(
     )
     print(
         f"  NVMe Persistent Disk  : {resume['nvme_total_mib']:,.2f} MiB "
-        f"(.blk={resume['nvme_blk_mib']:,.2f} MiB, .box={resume['nvme_box_mib']:,.2f} MiB)"
+        f"(.blk={resume['nvme_blk_mib']:,.2f} MiB, .box={resume['nvme_box_mib']:,.2f} MiB, "
+        f".sbox={resume.get('nvme_sbox_mib', 0.0):,.2f} MiB, sbox_size={resume.get('sbox_size', 0)}, "
+        f"index_mode={resume.get('box_index_mode', 'disk')})"
     )
     print("-" * 84)
     print(f"  Cold Session Open     : {resume['resume_open_ms']:.2f} ms (zero cold bytes loaded!)")
-    print(f"  Cold First Query      : {resume['cold_first_query_ms']:.2f} ms across {resume['layers']} layers")
+    print(
+        f"  Cold First / Later Q  : {resume['cold_first_query_ms']:.2f} ms / "
+        f"{resume.get('later_queries_mean_ms', resume['mean_query_ms']):.2f} ms across {resume['layers']} layers "
+        f"(NVMe index read={resume.get('mean_nvme_box_read_mib_all_layers', 0.0):.2f} MiB/q, "
+        f"blk read={resume.get('mean_nvme_blk_read_mib_all_layers', 0.0):.2f} MiB/q)"
+    )
     print(f"  Cold-Session TTFT     : {resume['cold_session_ttft_ms']:.2f} ms (open + first query)")
     if is_cuda:
         print(
@@ -800,6 +842,25 @@ def main() -> None:
     parser.add_argument("--hot-window", type=int, default=512, help="L1_hot chronological ring size (default: 512)")
     parser.add_argument("--chunk-size", type=int, default=16384, help="Prefill write chunk size (default: 16384)")
     parser.add_argument("--box-block-size", type=int, default=16, help="Tokens per NVMe block/box (default: 16)")
+    parser.add_argument(
+        "--sbox-size",
+        type=int,
+        default=8,
+        help="Level-1 boxes per Level-2 Super-Box (.mla.sbox; default: 8 = 8x smaller Stage-1 scan; 0 = flat .mla.box)",
+    )
+    parser.add_argument(
+        "--box-index-mode",
+        type=str,
+        default="disk",
+        choices=["disk", "ram", "gpu"],
+        help="Where Stage-1 box/sbox index lives: disk (0 B RAM/VRAM), ram (resident host RAM), or gpu (resident VRAM)",
+    )
+    parser.add_argument(
+        "--sbox-top-superboxes",
+        type=int,
+        default=0,
+        help="Max Stage-1a Super-Boxes advancing to Level-1 .box verification (0 = auto)",
+    )
     parser.add_argument("--box-top-blocks", type=int, default=32, help="Candidate boxes verified per query (default: 32)")
     parser.add_argument("--k-per-query", type=int, default=8, help="Per-head top-K cold tokens (default: 8)")
     parser.add_argument("--top-tokens", type=int, default=64, help="Top cold tokens budget (default: 64)")

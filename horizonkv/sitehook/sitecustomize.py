@@ -82,6 +82,7 @@ def _parse_attach_kwargs() -> dict[str, Any]:
         "l4_frac": float(os.environ.get("HKV_L4_FRAC", "0.50")),
         "refresh_interval": int(os.environ.get("HKV_REFRESH_INTERVAL", "16")),
         "head_profiles": Path(hp_raw) if hp_raw else None,
+        "sector_align": _env_flag("HKV_SECTOR_ALIGN"),
         "encrypt_l4": enc_l4,
         "encryption_key": enc_key,
     }

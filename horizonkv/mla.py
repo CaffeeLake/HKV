@@ -239,6 +239,16 @@ def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
 def _pread_all(fd: int, size: int, offset: int) -> bytes:
     if size <= 0:
         return b""
+    if size >= 524288:
+        try:
+            from horizonkv.native import native_pread_parallel
+
+            raw = native_pread_parallel(fd, size, offset, num_threads=16)
+            if raw is not None:
+                _drop_page_cache(fd, offset, size)
+                return raw
+        except Exception:
+            pass
     chunks: list[bytes] = []
     got = 0
     while got < size:

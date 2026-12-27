@@ -80,7 +80,9 @@ except ImportError:  # pragma: no cover - torch is optional
 
 __all__ = [
     "PackedKeySBoxes",
+    "ClusteredBallBoxIndex",
     "pack_key_sboxes",
+    "build_clustered_ball_box_index",
     "build_query_boxes",
     "qbox_ub_exact_corners",
     "qbox_ub_numpy",
@@ -1063,3 +1065,529 @@ def qbox_score_dot_torch(
     ub_base = ub_h.amax(dim=0) * float(scale)
     eps = 2.0 ** -51 if ub_base.dtype == t.float64 else 2.0 ** -22
     return ub_base + float(4.0 * eps) * ub_base.abs(), mid_h.amax(dim=0) * float(scale)
+
+
+# ---------------------------------------------------------------------------
+# HorizonKV v0.4.0: Higham-Certified Clustered Sphere+Box Exact Index
+# ---------------------------------------------------------------------------
+
+
+def _nextafter_up_f32(x: np.ndarray) -> np.ndarray:
+    """Bump every finite element upward by 1 float32 ULP (outward rounding guard)."""
+    x32 = np.asarray(x, dtype=np.float32)
+    return np.nextafter(x32, np.float32(np.inf))
+
+
+def _fast_spherical_kmeans(
+    keys: np.ndarray,
+    n_clusters: int,
+    *,
+    n_iters: int = 8,
+    seed: int = 2026,
+    sample_cap: int = 65536,
+) -> np.ndarray:
+    """Fast BLAS-vectorized spherical k-means assignment on L2-normalized keys -> `(N,)` int32 labels."""
+    n, d = int(keys.shape[0]), int(keys.shape[1])
+    k = max(1, min(int(n_clusters), n))
+    if k == 1:
+        return np.zeros((n,), dtype=np.int32)
+    if k == n:
+        return np.arange(n, dtype=np.int32)
+
+    kf = np.ascontiguousarray(keys, dtype=np.float32)
+    norms = np.linalg.norm(kf, axis=1, keepdims=True)
+    safe_norms = np.where(norms > np.float32(1e-12), norms, np.float32(1.0))
+    unit = kf / safe_norms
+
+    rng = np.random.default_rng(seed)
+    # Subsample for fast centroid training when N is huge, then assign all N keys in one BLAS pass
+    if n > sample_cap:
+        fit_idx = rng.choice(n, size=sample_cap, replace=False)
+        fit_u = np.ascontiguousarray(unit[fit_idx], dtype=np.float32)
+    else:
+        fit_u = unit
+
+    n_fit = int(fit_u.shape[0])
+    # Deterministic spread initialization: random start + greedy farthest-cosine seeding on a probe subset
+    probe_n = min(n_fit, max(k * 8, 2048))
+    probe_idx = rng.choice(n_fit, size=probe_n, replace=False) if n_fit > probe_n else np.arange(n_fit)
+    probe = fit_u[probe_idx]
+    cents = np.empty((k, d), dtype=np.float32)
+    first = int(rng.integers(0, probe_n))
+    cents[0] = probe[first]
+    max_sim = probe @ cents[0]
+    for ci in range(1, k):
+        # Farthest cosine distance = smallest max similarity to any chosen centroid
+        nxt = int(np.argmin(max_sim))
+        cents[ci] = probe[nxt]
+        sim_new = probe @ cents[ci]
+        max_sim = np.maximum(max_sim, sim_new)
+
+    batch_sz = 8192
+    for _ in range(max(1, int(n_iters))):
+        sums = np.zeros((k, d), dtype=np.float64)
+        counts = np.zeros((k,), dtype=np.int64)
+        for s0 in range(0, n_fit, batch_sz):
+            s1 = min(s0 + batch_sz, n_fit)
+            u_b = fit_u[s0:s1]
+            lbl = np.argmax(u_b @ cents.T, axis=1)
+            np.add.at(sums, lbl, u_b.astype(np.float64))
+            np.add.at(counts, lbl, 1)
+        non_empty = counts > 0
+        if np.any(non_empty):
+            c_new = sums[non_empty]
+            cn = np.linalg.norm(c_new, axis=1, keepdims=True)
+            cn = np.where(cn > 1e-12, cn, 1.0)
+            cents[non_empty] = (c_new / cn).astype(np.float32)
+        if not np.all(non_empty):
+            # Re-seed any empty cluster to a random point
+            empty_ids = np.flatnonzero(~non_empty)
+            repl = rng.choice(n_fit, size=empty_ids.size, replace=False)
+            cents[empty_ids] = fit_u[repl]
+
+    # Final exact assignment of ALL N keys (batched BLAS GEMM)
+    labels = np.empty((n,), dtype=np.int32)
+    for s0 in range(0, n, batch_sz):
+        s1 = min(s0 + batch_sz, n)
+        labels[s0:s1] = np.argmax(unit[s0:s1] @ cents.T, axis=1).astype(np.int32)
+    return labels
+
+
+@dataclass
+class ClusteredBallBoxIndex:
+    """Higham-certified Clustered Sphere+Box exact top-K index (`min(ball_ub, box_ub)` + subset-sum joint ball).
+
+    Solves the high-dimensional temporal bounding-box curse where temporally contiguous
+    key groups span the entire hypersphere and prune 0% of candidates. By clustering keys
+    into tight directional cells and storing BOTH:
+      1. Exact float32 Euclidean centroid `centroids[c]` + outward-rounded radius
+         `radii[c] >= max_{i in C_c} ||k_i - centroids[c]||_2`, and
+      2. Exact outward-rounded int8 coordinate box `(bmin[c], bmax[c], bscale[c])`,
+    every query enjoys a provably zero-underestimation upper bound:
+      - Dot-product / GQA / MLA:
+          UB(q, c) = min(UB_ball(q, c), UB_box(q, c))
+      - Multi-head ReLU (Qwen4 `QSAIndexer`, exact for H <= 8 via all 2^H subset sums):
+          sum_h ReLU(<q_h, k>) = max_{S subset [H]} <sum_{h in S} q_h, k>
+                               <= max_{S subset [H]} (<q_S, mu_c> + ||q_S||_2 * R_c + eps_S)
+        intersected with sum_h ReLU(min(UB_ball(q_h, c), UB_box(q_h, c))).
+
+    Branch-and-bound search over clusters is mathematically certified to return the EXACT
+    brute-force top-K key indices and scores (0.000000 top-K error, 0 false negatives).
+    """
+
+    keys: np.ndarray            # (N, D) float32 clustered in CSR order
+    orig_indices: np.ndarray    # (N,) int32 mapping CSR slot -> original key position
+    offsets: np.ndarray         # (M + 1,) int32 CSR cluster offsets
+    centroids: np.ndarray       # (M, D) float32 exact cluster means
+    centroid_l2: np.ndarray     # (M,) float64 ||centroids[c]||_2
+    radii: np.ndarray           # (M,) float32 outward-rounded max ||k - mu_c||_2
+    bmin: np.ndarray            # (M, D) int8 outward-rounded coordinate box min
+    bmax: np.ndarray            # (M, D) int8 outward-rounded coordinate box max
+    bscale: np.ndarray          # (M,) float16 outward-rounded coordinate box scale
+    box_max_l2: np.ndarray      # (M,) float64 ||max(|bmin|, |bmax|)||_2 * bscale
+
+    @property
+    def n_keys(self) -> int:
+        return int(self.keys.shape[0])
+
+    @property
+    def dim(self) -> int:
+        return int(self.keys.shape[1])
+
+    @property
+    def n_clusters(self) -> int:
+        return int(self.centroids.shape[0])
+
+    @property
+    def index_bytes(self) -> int:
+        """Bytes of cluster metadata (centroids + radii + boxes + CSR offsets, excluding raw keys)."""
+        return int(
+            self.centroids.nbytes
+            + self.radii.nbytes
+            + self.bmin.nbytes
+            + self.bmax.nbytes
+            + self.bscale.nbytes
+            + self.offsets.nbytes
+        )
+
+    def upper_bounds_dot(self, q: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute certified `UB(q, c) = min(UB_ball, UB_box)` and centroid score `<q, mu_c>`.
+
+        Accepts 1D `(D,)` or 2D `(Q, D)` float32 queries. Returns `(ub, cent_score)` of shape
+        `(M,)` for 1D `q` or `(Q, M)` for 2D `q`.
+        """
+        q_arr = np.asarray(q, dtype=np.float32)
+        squeeze = q_arr.ndim == 1
+        q2 = q_arr[None, :] if squeeze else q_arr
+        if q2.ndim != 2 or int(q2.shape[1]) != self.dim:
+            raise ValueError(f"Expected query shape (D,) or (Q, {self.dim}), got {q_arr.shape}")
+
+        m = self.n_clusters
+        if m == 0:
+            empty = np.empty((0,), dtype=np.float32) if squeeze else np.empty((int(q2.shape[0]), 0), dtype=np.float32)
+            return empty, empty.copy()
+
+        d = self.dim
+        c_d = float((d + 4) * (2.0 ** -22))
+        q_l2 = _safe_l2_norm_numpy(q2, out_dtype=np.dtype(np.float64))  # (Q,)
+
+        # 1. Exact Cauchy-Schwarz Ball Bound: <q, mu_c> + ||q||_2 * (R_c + c_D * ||mu_c||_2) + add_guard
+        cent_dot = np.matmul(q2, self.centroids.T)  # (Q, M) float32
+        ball_rad64 = q_l2[:, None] * (self.radii.astype(np.float64)[None, :] + c_d * self.centroid_l2[None, :])
+        ball_base = cent_dot.astype(np.float64) + ball_rad64
+        # Outward guard for float64 -> float32 cast & final rounding
+        ball_ub = _nextafter_up_f32((ball_base + (4.0 * (2.0 ** -22)) * np.abs(ball_base)).astype(np.float32))
+
+        # 2. Exact Axis-Aligned Box Bound: (q^+ @ bmax.T + q^- @ bmin.T) * bscale + Higham margin
+        q_pos = np.maximum(q2, np.float32(0.0))
+        q_neg = np.minimum(q2, np.float32(0.0))
+        box_raw = (
+            np.matmul(q_pos, self.bmax.astype(np.float32).T)
+            + np.matmul(q_neg, self.bmin.astype(np.float32).T)
+        ) * self.bscale.astype(np.float32)[None, :]
+        box_margin = (c_d * (q_l2[:, None] * self.box_max_l2[None, :])).astype(np.float32)
+        box_ub = _nextafter_up_f32(box_raw + box_margin)
+
+        ub = np.minimum(ball_ub, box_ub)
+        if squeeze:
+            return ub[0], cent_dot[0]
+        return ub, cent_dot
+
+    def upper_bounds_relu_multihead(
+        self,
+        q_heads: np.ndarray,  # (H, D) float32
+        *,
+        inv_sqrt_d: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute Higham-certified multi-head ReLU upper bound `sum_h ReLU(<q_h, k>) * inv_sqrt_d`.
+
+        Intersects two provably sound upper bounds:
+          1. Per-head intersected Ball+Box bound: `sum_h ReLU(min(UB_ball(q_h, c), UB_box(q_h, c)))`
+          2. Exact Joint Subset-Sum Ball bound (for `H <= 8`, e.g., Qwen4 `H_idx = 4` -> 15 subsets):
+             `max_{S subset [H]} (<sum_{h in S} q_h, mu_c> + ||sum_{h in S} q_h||_2 * R_c + eps_S)`
+             which cuts the multi-head Cauchy-Schwarz radius penalty by up to `sqrt(H)`!
+        """
+        qh = np.asarray(q_heads, dtype=np.float32)
+        if qh.ndim != 2 or int(qh.shape[1]) != self.dim:
+            raise ValueError(f"Expected q_heads shape (H, {self.dim}), got {qh.shape}")
+        h = int(qh.shape[0])
+        m = self.n_clusters
+        scale = (1.0 / math.sqrt(self.dim)) if inv_sqrt_d is None else float(inv_sqrt_d)
+        if m == 0 or h == 0:
+            z = np.zeros((m,), dtype=np.float32)
+            return z, z.copy()
+
+        # Bound 1: Per-head intersected Ball+Box ReLU sum
+        ub_h, cent_h = self.upper_bounds_dot(qh)  # (H, M)
+        per_head_sum = np.maximum(ub_h, np.float32(0.0)).sum(axis=0, dtype=np.float64) * scale
+        eps32 = 2.0 ** -22
+        per_head_ub = _nextafter_up_f32((per_head_sum * (1.0 + (h + 2) * eps32)).astype(np.float32))
+        cent_score = (np.maximum(cent_h, np.float32(0.0)).sum(axis=0) * np.float32(scale)).astype(np.float32)
+
+        # Bound 2: Exact Joint Subset-Sum Ball bound for H <= 8 (15 subsets for Qwen4 H=4!)
+        if 1 < h <= 8:
+            n_sub = (1 << h) - 1
+            q_sub = np.empty((n_sub, self.dim), dtype=np.float32)
+            delta_q_l2 = np.empty((n_sub,), dtype=np.float64)
+            for mask in range(1, 1 << h):
+                acc = np.zeros((self.dim,), dtype=np.float64)
+                for bit in range(h):
+                    if mask & (1 << bit):
+                        acc += qh[bit].astype(np.float64)
+                q_s = acc.astype(np.float32)
+                q_sub[mask - 1] = q_s
+                delta_q_l2[mask - 1] = float(np.linalg.norm(acc - q_s.astype(np.float64)))
+            q_sub_ub_all, _ = self.upper_bounds_dot(q_sub)  # (2^H - 1, M)
+            # Exact additive guard for float64->float32 query-sum rounding (sound even under cancellation!)
+            k_max_l2 = self.centroid_l2 + self.radii.astype(np.float64)
+            add_err = delta_q_l2[:, None] * k_max_l2[None, :]
+            sub_max = np.maximum((q_sub_ub_all.astype(np.float64) + add_err).max(axis=0), 0.0) * scale
+            joint_ub = _nextafter_up_f32((sub_max * (1.0 + (2 * h + 4) * eps32)).astype(np.float32))
+            ub = np.minimum(per_head_ub, joint_ub)
+        else:
+            ub = per_head_ub
+
+        return ub, cent_score
+
+    def search_exact_topk_dot(
+        self,
+        q: np.ndarray,
+        k: int,
+        *,
+        init_clusters: int = 8,
+        batch_clusters: int = 8,
+    ) -> Tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Branch-and-bound certified exact top-K dot-product search (0.000000 error vs brute force)."""
+        q1 = np.asarray(q, dtype=np.float32).reshape(self.dim)
+        n = self.n_keys
+        k_eff = max(0, min(int(k), n))
+        if k_eff == 0:
+            return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32), {
+                "clusters_total": self.n_clusters,
+                "clusters_evaluated": 0,
+                "clusters_pruned": self.n_clusters,
+                "keys_evaluated": 0,
+                "keys_pruned": n,
+                "key_prune_ratio": 1.0 if n > 0 else 0.0,
+            }
+
+        ub, cent_sc = self.upper_bounds_dot(q1)
+        return self._branch_and_bound_search(
+            ub=ub,
+            cent_sc=cent_sc,
+            k_eff=k_eff,
+            score_fn=lambda k_mat: np.matmul(k_mat, q1),
+            init_clusters=init_clusters,
+            batch_clusters=batch_clusters,
+        )
+
+    def search_exact_topk_relu(
+        self,
+        q_heads: np.ndarray,
+        k: int,
+        *,
+        inv_sqrt_d: Optional[float] = None,
+        init_clusters: int = 8,
+        batch_clusters: int = 8,
+    ) -> Tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Branch-and-bound certified exact top-K Qwen4 ReLU-summed search (0.000000 error vs brute force)."""
+        qh = np.asarray(q_heads, dtype=np.float32)
+        if qh.ndim != 2 or int(qh.shape[1]) != self.dim:
+            raise ValueError(f"Expected q_heads shape (H, {self.dim}), got {qh.shape}")
+        scale = np.float32((1.0 / math.sqrt(self.dim)) if inv_sqrt_d is None else float(inv_sqrt_d))
+        n = self.n_keys
+        k_eff = max(0, min(int(k), n))
+        if k_eff == 0:
+            return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.float32), {
+                "clusters_total": self.n_clusters,
+                "clusters_evaluated": 0,
+                "clusters_pruned": self.n_clusters,
+                "keys_evaluated": 0,
+                "keys_pruned": n,
+                "key_prune_ratio": 1.0 if n > 0 else 0.0,
+            }
+
+        ub, cent_sc = self.upper_bounds_relu_multihead(qh, inv_sqrt_d=float(scale))
+        qh_t = np.ascontiguousarray(qh.T)
+
+        def _score_relu(k_mat: np.ndarray) -> np.ndarray:
+            dots = np.matmul(k_mat, qh_t)  # (N_sub, H)
+            return np.maximum(dots, np.float32(0.0)).sum(axis=1) * scale
+
+        return self._branch_and_bound_search(
+            ub=ub,
+            cent_sc=cent_sc,
+            k_eff=k_eff,
+            score_fn=_score_relu,
+            init_clusters=init_clusters,
+            batch_clusters=batch_clusters,
+        )
+
+    def _branch_and_bound_search(
+        self,
+        *,
+        ub: np.ndarray,
+        cent_sc: np.ndarray,
+        k_eff: int,
+        score_fn: Any,
+        init_clusters: int,
+        batch_clusters: int,
+    ) -> Tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        m = self.n_clusters
+        visited = np.zeros((m,), dtype=np.bool_)
+        best_scores = np.empty((0,), dtype=np.float32)
+        best_indices = np.empty((0,), dtype=np.int32)
+        keys_eval = 0
+        clusters_eval = 0
+
+        def _eval_cluster_batch(cids: np.ndarray) -> float:
+            nonlocal best_scores, best_indices, keys_eval, clusters_eval
+            if cids.size == 0:
+                return float(best_scores[-1]) if best_scores.size >= k_eff else float("-inf")
+            # Gather contiguous CSR slices for this batch of clusters
+            slices_k: list[np.ndarray] = []
+            slices_i: list[np.ndarray] = []
+            for c in cids.tolist():
+                if visited[c]:
+                    continue
+                visited[c] = True
+                clusters_eval += 1
+                s0, s1 = int(self.offsets[c]), int(self.offsets[c + 1])
+                if s1 > s0:
+                    slices_k.append(self.keys[s0:s1])
+                    slices_i.append(self.orig_indices[s0:s1])
+            if not slices_k:
+                return float(best_scores[-1]) if best_scores.size >= k_eff else float("-inf")
+            k_mat = slices_k[0] if len(slices_k) == 1 else np.concatenate(slices_k, axis=0)
+            i_vec = slices_i[0] if len(slices_i) == 1 else np.concatenate(slices_i, axis=0)
+            keys_eval += int(i_vec.size)
+            sc = np.asarray(score_fn(k_mat), dtype=np.float32)
+
+            if best_scores.size == 0:
+                cand_s, cand_i = sc, i_vec
+            else:
+                cand_s = np.concatenate([best_scores, sc], axis=0)
+                cand_i = np.concatenate([best_indices, i_vec], axis=0)
+
+            if cand_s.size > k_eff:
+                # Deterministic tie-breaking on (-score, index) when scores tie!
+                part = np.argpartition(-cand_s, k_eff - 1)[:k_eff]
+                # Keep any ties equal to the k_eff-th threshold so tie-breaking is exact
+                thresh_val = float(cand_s[part].min())
+                keep_mask = cand_s >= thresh_val
+                if int(keep_mask.sum()) <= k_eff:
+                    cand_s = cand_s[part]
+                    cand_i = cand_i[part]
+                else:
+                    ks = cand_s[keep_mask]
+                    ki = cand_i[keep_mask]
+                    order = np.lexsort((ki, -ks))[:k_eff]
+                    cand_s = ks[order]
+                    cand_i = ki[order]
+            order = np.lexsort((cand_i, -cand_s))
+            best_scores = cand_s[order]
+            best_indices = cand_i[order]
+            return float(best_scores[-1]) if best_scores.size >= k_eff else float("-inf")
+
+        # Phase 1: Seed high threshold tau_k by evaluating top centroid-ranked clusters first!
+        n_init = max(1, min(int(init_clusters), m))
+        cent_order = np.argsort(-cent_sc, kind="stable")
+        # Ensure we collect at least k_eff keys in Phase 1 before pruning
+        seed_list: list[int] = []
+        seed_keys = 0
+        for c in cent_order.tolist():
+            seed_list.append(c)
+            seed_keys += int(self.offsets[c + 1] - self.offsets[c])
+            if len(seed_list) >= n_init and seed_keys >= k_eff:
+                break
+        tau = _eval_cluster_batch(np.array(seed_list, dtype=np.int32))
+
+        # Phase 2: Certified branch-and-bound over remaining clusters sorted by descending UB!
+        rem_mask = (~visited) & (ub >= np.float32(tau))
+        if np.any(rem_mask):
+            rem_ids = np.flatnonzero(rem_mask).astype(np.int32)
+            rem_ids = rem_ids[np.argsort(-ub[rem_ids], kind="stable")]
+            bsz = max(1, int(batch_clusters))
+            pos = 0
+            n_rem = int(rem_ids.size)
+            while pos < n_rem:
+                # Exact stopping theorem: since rem_ids is sorted by descending UB,
+                # once ub[rem_ids[pos]] < tau, ZERO remaining clusters can enter top-K!
+                if float(ub[rem_ids[pos]]) < tau:
+                    break
+                end = min(pos + bsz, n_rem)
+                # Trim tail of batch that already falls strictly below tau
+                while end > pos and float(ub[rem_ids[end - 1]]) < tau:
+                    end -= 1
+                if end <= pos:
+                    break
+                tau = _eval_cluster_batch(rem_ids[pos:end])
+                pos = end
+
+        n_total = self.n_keys
+        stats = {
+            "clusters_total": m,
+            "clusters_evaluated": clusters_eval,
+            "clusters_pruned": m - clusters_eval,
+            "cluster_prune_ratio": round(1.0 - float(clusters_eval) / max(1, m), 6),
+            "keys_total": n_total,
+            "keys_evaluated": keys_eval,
+            "keys_pruned": n_total - keys_eval,
+            "key_prune_ratio": round(1.0 - float(keys_eval) / max(1, n_total), 6),
+            "tau_k": float(tau),
+        }
+        return best_indices, best_scores, stats
+
+
+def build_clustered_ball_box_index(
+    keys: np.ndarray,
+    *,
+    n_clusters: Optional[int] = None,
+    target_cluster_size: int = 32,
+    n_iters: int = 8,
+    seed: int = 2026,
+) -> ClusteredBallBoxIndex:
+    """Build a Higham-certified `ClusteredBallBoxIndex` over `(N, D)` keys.
+
+    Groups keys by directional similarity via BLAS-vectorized spherical k-means, then computes
+    exact outward-rounded Euclidean ball `(centroid, radius)` AND int8 coordinate box
+    `(bmin, bmax, bscale)` per non-empty cluster.
+    """
+    k_raw = np.asarray(keys)
+    if k_raw.ndim != 2:
+        raise ValueError(f"build_clustered_ball_box_index expects 2D (N, D) keys, got {k_raw.shape}")
+    if not np.all(np.isfinite(k_raw)):
+        raise ValueError("build_clustered_ball_box_index received non-finite key values")
+    kf = np.ascontiguousarray(k_raw, dtype=np.float32)
+    n, d = int(kf.shape[0]), int(kf.shape[1])
+    if n == 0:
+        return ClusteredBallBoxIndex(
+            keys=np.empty((0, d), dtype=np.float32),
+            orig_indices=np.empty((0,), dtype=np.int32),
+            offsets=np.zeros((1,), dtype=np.int32),
+            centroids=np.empty((0, d), dtype=np.float32),
+            centroid_l2=np.empty((0,), dtype=np.float64),
+            radii=np.empty((0,), dtype=np.float32),
+            bmin=np.empty((0, d), dtype=np.int8),
+            bmax=np.empty((0, d), dtype=np.int8),
+            bscale=np.empty((0,), dtype=np.float16),
+            box_max_l2=np.empty((0,), dtype=np.float64),
+        )
+
+    eff_k = (
+        max(1, min(int(n_clusters), n))
+        if n_clusters is not None
+        else max(1, min(n, (n + max(1, int(target_cluster_size)) - 1) // max(1, int(target_cluster_size))))
+    )
+    labels = _fast_spherical_kmeans(kf, eff_k, n_iters=n_iters, seed=seed)
+
+    # Compact non-empty clusters into contiguous CSR layout
+    order = np.argsort(labels, kind="stable").astype(np.int32)
+    sorted_lbls = labels[order]
+    uniq_lbls, counts = np.unique(sorted_lbls, return_counts=True)
+    m = int(uniq_lbls.size)
+
+    offsets = np.zeros((m + 1,), dtype=np.int32)
+    np.cumsum(counts, out=offsets[1:])
+    csr_keys = np.ascontiguousarray(kf[order], dtype=np.float32)
+
+    centroids = np.empty((m, d), dtype=np.float32)
+    radii = np.empty((m,), dtype=np.float32)
+    xmin = np.empty((m, d), dtype=np.float32)
+    xmax = np.empty((m, d), dtype=np.float32)
+
+    for c in range(m):
+        s0, s1 = int(offsets[c]), int(offsets[c + 1])
+        grp = csr_keys[s0:s1]
+        # Exact float64 centroid rounded to float32, then exact float64 max Euclidean radius from that float32 centroid!
+        mu32 = grp.mean(axis=0, dtype=np.float64).astype(np.float32)
+        centroids[c] = mu32
+        diff64 = grp.astype(np.float64) - mu32.astype(np.float64)[None, :]
+        r64 = float(np.sqrt(np.sum(diff64 * diff64, axis=1)).max()) if s1 > s0 else 0.0
+        # Outward-round radius to float32 so float64(radii[c]) >= true max ||k_i - mu32||_2 ALWAYS!
+        r32 = np.float32(r64)
+        if float(r32) < r64:
+            r32 = np.nextafter(r32, np.float32(np.inf))
+        radii[c] = np.nextafter(r32, np.float32(np.inf)) if r64 > 0.0 else np.float32(0.0)
+        xmin[c] = grp.min(axis=0)
+        xmax[c] = grp.max(axis=0)
+
+    bmin, bmax, bscale = _pack_minmax_int8(xmin, xmax)
+    centroid_l2 = _safe_l2_norm_numpy(centroids, out_dtype=np.dtype(np.float64))
+    box_max_l2 = (
+        _safe_l2_norm_numpy(np.maximum(np.abs(bmin.astype(np.float32)), np.abs(bmax.astype(np.float32))), out_dtype=np.dtype(np.float64))
+        * bscale.astype(np.float64)
+    )
+
+    return ClusteredBallBoxIndex(
+        keys=csr_keys,
+        orig_indices=order,
+        offsets=offsets,
+        centroids=centroids,
+        centroid_l2=centroid_l2,
+        radii=radii,
+        bmin=bmin,
+        bmax=bmax,
+        bscale=bscale,
+        box_max_l2=box_max_l2,
+    )

@@ -69,6 +69,13 @@ def _import_aesgcm():
         ) from exc
 
 
+def _is_builtin_aesgcm_cls(cls: Any) -> bool:
+    return (
+        getattr(cls, "__name__", "") == "AESGCM"
+        and getattr(cls, "__module__", "").startswith("cryptography.")
+    )
+
+
 def _zero_bytearray(buf: bytearray) -> None:
     """Best-effort in-place zeroization of a mutable bytearray via ctypes.memset."""
     n = len(buf)
@@ -208,6 +215,14 @@ class L4SessionCipher:
         self._subkeys: dict[tuple[int, str], tuple[bytearray, Any]] = {}
         self._layer_ciphers: dict[int, L4LayerCipher] = {}
         self._key_check_hex: Optional[str] = None
+        self._use_native_aead = False
+        if _is_builtin_aesgcm_cls(self._aesgcm_cls):
+            try:
+                from horizonkv.native import native_aead_available
+
+                self._use_native_aead = bool(native_aead_available())
+            except Exception:
+                self._use_native_aead = False
 
     @property
     def is_shredded(self) -> bool:
@@ -262,6 +277,13 @@ class L4SessionCipher:
         sub_buf = _hkdf_sha256(self._master_key, self.session_salt, info, length=L4_KEY_BYTES)
         self._subkeys[key_id] = (sub_buf, None)
         return sub_buf
+
+    def _copy_subkey_for_native(self, layer_idx: int, kind: str) -> bytearray:
+        """Return a short-lived zeroizable copy of the 32-byte subkey under lock for native Zig AEAD."""
+        with self._lock:
+            if self._shredded:
+                raise L4ShreddedError("L4SessionCipher has been crypto-shredded.")
+            return bytearray(self._get_subkey_bytes(layer_idx, kind))
 
     def _get_aead(self, layer_idx: int, kind: str) -> Any:
         key_id = (int(layer_idx), str(kind))
@@ -554,9 +576,23 @@ class L4LayerCipher:
         if n_bytes % plain_rec_bytes != 0:
             raise ValueError(f"Plaintext byte length {n_bytes} is not a multiple of record size {plain_rec_bytes}")
         cnt = n_bytes // plain_rec_bytes
-        aead = self.session._get_aead(self.layer_idx, kind)
         epoch = self._get_epoch(kind)
         aad_pref = self._aad_prefix(kind)
+
+        if self.session._use_native_aead:
+            from horizonkv.native import native_encrypt_records
+
+            sub_copy = self.session._copy_subkey_for_native(self.layer_idx, kind)
+            try:
+                res = native_encrypt_records(
+                    sub_copy, aad_pref, epoch, start_idx, plain_bytes, plain_rec_bytes
+                )
+            finally:
+                _zero_bytearray(sub_copy)
+            if res is not None:
+                return res
+
+        aead = self.session._get_aead(self.layer_idx, kind)
         disk_sz = plain_rec_bytes + L4_HEADER_BYTES
         out = bytearray(cnt * disk_sz)
         mv = memoryview(plain_bytes)
@@ -595,10 +631,37 @@ class L4LayerCipher:
                 f"is not a multiple of encrypted record size {disk_sz}."
             )
         cnt = n_bytes // disk_sz
-        aead = self.session._get_aead(self.layer_idx, kind)
-        invalid_tag = self.session._invalid_tag_cls
         max_epoch, floors = self._get_epoch_bounds(kind)
         aad_pref = self._aad_prefix(kind)
+
+        if self.session._use_native_aead:
+            from horizonkv.native import native_decrypt_records
+
+            sub_copy = self.session._copy_subkey_for_native(self.layer_idx, kind)
+            try:
+                rc, plain_out, fail_id = native_decrypt_records(
+                    sub_copy, aad_pref, max_epoch, floors, start_idx, enc_bytes, plain_rec_bytes
+                )
+            finally:
+                _zero_bytearray(sub_copy)
+            if rc == 0 and plain_out is not None:
+                return plain_out
+            if rc == -2:
+                raise L4IntegrityError(
+                    f"Rollback/replay or invalid write_epoch detected on layer {self.layer_idx} {kind!r} record {fail_id}."
+                )
+            if rc == -3:
+                raise L4IntegrityError(
+                    f"AES-256-GCM auth failed on layer {self.layer_idx} {kind!r} record {fail_id} "
+                    "(possible tampering, block swap, corruption, or wrong session key)."
+                )
+            if rc == -4:
+                raise L4IntegrityError(
+                    f"Out-of-bounds record index on layer {self.layer_idx} {kind!r} record {fail_id}."
+                )
+
+        aead = self.session._get_aead(self.layer_idx, kind)
+        invalid_tag = self.session._invalid_tag_cls
         out = bytearray(cnt * plain_rec_bytes)
         mv = memoryview(enc_bytes)
         unpack_epoch = struct.Struct(">I").unpack_from
@@ -649,10 +712,44 @@ class L4LayerCipher:
         cnt = len(rel_list)
         if cnt == 0:
             return b""
-        aead = self.session._get_aead(self.layer_idx, kind)
-        invalid_tag = self.session._invalid_tag_cls
         max_epoch, floors = self._get_epoch_bounds(kind)
         aad_pref = self._aad_prefix(kind)
+
+        if self.session._use_native_aead:
+            from horizonkv.native import native_decrypt_records
+
+            sub_copy = self.session._copy_subkey_for_native(self.layer_idx, kind)
+            try:
+                rc, plain_out, fail_id = native_decrypt_records(
+                    sub_copy,
+                    aad_pref,
+                    max_epoch,
+                    floors,
+                    span_start_idx,
+                    enc_span_bytes,
+                    plain_rec_bytes,
+                    rel_indices=rel_list,
+                )
+            finally:
+                _zero_bytearray(sub_copy)
+            if rc == 0 and plain_out is not None:
+                return plain_out
+            if rc == -2:
+                raise L4IntegrityError(
+                    f"Rollback/replay or invalid write_epoch detected on layer {self.layer_idx} {kind!r} record {fail_id}."
+                )
+            if rc == -3:
+                raise L4IntegrityError(
+                    f"AES-256-GCM auth failed on layer {self.layer_idx} {kind!r} record {fail_id} "
+                    "(possible tampering, block swap, corruption, or wrong session key)."
+                )
+            if rc == -4:
+                raise L4IntegrityError(
+                    f"Selected relative index out of bounds for span {span_cnt} on layer {self.layer_idx} {kind!r}."
+                )
+
+        aead = self.session._get_aead(self.layer_idx, kind)
+        invalid_tag = self.session._invalid_tag_cls
         out = bytearray(cnt * plain_rec_bytes)
         mv = memoryview(enc_span_bytes)
         unpack_epoch = struct.Struct(">I").unpack_from

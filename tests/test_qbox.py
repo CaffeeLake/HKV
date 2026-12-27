@@ -26,8 +26,10 @@ import numpy as np
 import pytest
 
 from horizonkv.qbox import (
+    ClusteredBallBoxIndex,
     _fp16_scale_ceil,
     _rank_interleaved_topk,
+    build_clustered_ball_box_index,
     build_query_boxes,
     pack_key_sboxes,
     qbox_mid_numpy,
@@ -696,3 +698,92 @@ def test_qbox_higham_norm_underflow_overflow_and_validation() -> None:
     ).cpu().numpy()
     exact_th = (torch.from_numpy(q_tiny) @ torch.from_numpy(k_raw).T).cpu().numpy()
     assert int(np.sum(exact_th > ub_th)) == 0
+
+
+def test_clustered_ball_box_zero_violations_and_exact_topk_dot_and_relu() -> None:
+    """Prove ClusteredBallBoxIndex has 0 upper-bound violations, exact 0.000000 top-K parity vs
+    brute force for BOTH dot-product and multi-head ReLU (Qwen4 H=4 subset-sum bound), and real pruning!"""
+    rng = np.random.default_rng(20260402)
+    n_keys, d = 8_192, 128
+    # Realistic multi-topic semantic manifold (64 latent topics + Euclidean jitter ||eps||_2 ~ 0.22)
+    n_topics = 64
+    topics = rng.normal(0.0, 1.0, size=(n_topics, d)).astype(np.float32)
+    topics /= np.linalg.norm(topics, axis=1, keepdims=True)
+    assign = rng.integers(0, n_topics, size=n_keys)
+    jitter_std = 0.22 / math.sqrt(d)
+    keys = topics[assign] + rng.normal(0.0, jitter_std, size=(n_keys, d)).astype(np.float32)
+    # Include an adversarial zero key & extreme-norm key
+    keys[0] = 0.0
+    keys[1] = topics[0] * 3.5
+
+    idx = build_clustered_ball_box_index(keys, n_clusters=128, n_iters=10, seed=42)
+    assert isinstance(idx, ClusteredBallBoxIndex)
+    assert idx.n_keys == n_keys and idx.dim == d and 1 <= idx.n_clusters <= 128
+
+    # 1. Exact dot-product soundness (0 violations across 64 queries x all clusters) & exact top-K parity!
+    queries = topics[rng.integers(0, n_topics, size=64)] + rng.normal(0.0, jitter_std, size=(64, d)).astype(np.float32)
+    ub_dot, _ = idx.upper_bounds_dot(queries)
+    exact_dots = queries @ keys.T  # (64, N)
+    dot_viol = 0
+    for c in range(idx.n_clusters):
+        s0, s1 = int(idx.offsets[c]), int(idx.offsets[c + 1])
+        orig = idx.orig_indices[s0:s1]
+        true_max = exact_dots[:, orig].max(axis=1)
+        dot_viol += int(np.sum(true_max > ub_dot[:, c]))
+    assert dot_viol == 0, f"ClusteredBallBoxIndex dot UB had {dot_viol} violations!"
+
+    k_top = 32
+    prune_ratios_dot = []
+    for qi in range(16):
+        got_idx, got_sc, st = idx.search_exact_topk_dot(queries[qi], k=k_top)
+        ref_sc_all = exact_dots[qi]
+        ref_order = np.lexsort((np.arange(n_keys, dtype=np.int32), -ref_sc_all))[:k_top]
+        ref_sc = ref_sc_all[ref_order]
+        assert np.array_equal(got_idx, ref_order), f"Dot top-K mismatch on query {qi}!"
+        assert np.allclose(got_sc, ref_sc, atol=1e-5, rtol=1e-5)
+        prune_ratios_dot.append(st["key_prune_ratio"])
+    assert float(np.mean(prune_ratios_dot)) > 0.70, (
+        f"Expected >70% exact key pruning on clustered manifold, got {np.mean(prune_ratios_dot):.3f}"
+    )
+
+    # 2. Multi-head ReLU (Qwen4 H=4) soundness (including joint 2^H subset-sum bound!) & exact top-K parity!
+    inv_sq = 1.0 / math.sqrt(d)
+    relu_viol = 0
+    prune_ratios_relu = []
+    for qi in range(12):
+        # 4 correlated heads (mimicking Qwen4 QSAIndexer)
+        base_t = topics[rng.integers(0, n_topics)]
+        q_h = base_t[None, :] + rng.normal(0.0, 0.25 / math.sqrt(d), size=(4, d)).astype(np.float32)
+        ub_r, _ = idx.upper_bounds_relu_multihead(q_h, inv_sqrt_d=inv_sq)
+        exact_r = np.maximum(q_h @ keys.T, np.float32(0.0)).sum(axis=0) * np.float32(inv_sq)
+        for c in range(idx.n_clusters):
+            s0, s1 = int(idx.offsets[c]), int(idx.offsets[c + 1])
+            orig = idx.orig_indices[s0:s1]
+            if float(exact_r[orig].max()) > float(ub_r[c]):
+                relu_viol += 1
+
+        got_idx, got_sc, st = idx.search_exact_topk_relu(q_h, k=k_top, inv_sqrt_d=inv_sq)
+        ref_order = np.lexsort((np.arange(n_keys, dtype=np.int32), -exact_r))[:k_top]
+        assert np.array_equal(got_idx, ref_order), f"ReLU top-K mismatch on query {qi}!"
+        assert np.allclose(got_sc, exact_r[ref_order], atol=1e-5, rtol=1e-5)
+        prune_ratios_relu.append(st["key_prune_ratio"])
+
+    assert relu_viol == 0, f"Multi-head ReLU joint ball+box UB had {relu_viol} violations!"
+    assert float(np.mean(prune_ratios_relu)) > 0.65, (
+        f"Expected >65% exact ReLU key pruning on clustered manifold, got {np.mean(prune_ratios_relu):.3f}"
+    )
+
+    # 3. Adversarial canceling heads (H=4 + H=10 fallback branch) -> 0 violations!
+    for h_adv in (4, 10):
+        q_adv = rng.normal(0.0, 1.0, size=(h_adv, d)).astype(np.float32)
+        ub_a, _ = idx.upper_bounds_relu_multihead(q_adv, inv_sqrt_d=inv_sq)
+        exact_a = np.maximum(q_adv @ keys.T, np.float32(0.0)).sum(axis=0) * np.float32(inv_sq)
+        for c in range(idx.n_clusters):
+            s0, s1 = int(idx.offsets[c]), int(idx.offsets[c + 1])
+            orig = idx.orig_indices[s0:s1]
+            assert float(exact_a[orig].max()) <= float(ub_a[c])
+
+    # 4. Empty index edge case
+    empty_idx = build_clustered_ball_box_index(np.empty((0, d), dtype=np.float32))
+    ei, es, est = empty_idx.search_exact_topk_dot(queries[0], k=8)
+    assert ei.size == 0 and es.size == 0 and est["keys_evaluated"] == 0

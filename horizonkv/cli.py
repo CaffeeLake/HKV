@@ -34,6 +34,7 @@ def build_wrap_env(
     l2_slots: int = 256,
     refresh_interval: int = 16,
     head_profiles: Optional[str | Path] = None,
+    sector_align: bool = False,
     encrypt_l4: bool = False,
     encryption_key_env: Optional[str] = None,
     quiet: bool = False,
@@ -62,6 +63,10 @@ def build_wrap_env(
         env.pop("HKV_NVME_DIR", None)
     if head_profiles is not None and str(head_profiles).strip():
         env["HKV_HEAD_PROFILES"] = str(Path(head_profiles).expanduser())
+    if sector_align:
+        env["HKV_SECTOR_ALIGN"] = "1"
+    else:
+        env.pop("HKV_SECTOR_ALIGN", None)
     if encrypt_l4:
         env["HKV_ENCRYPT_L4"] = "1"
     else:
@@ -263,6 +268,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         l4_frac=args.l4_frac,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=enc_l4,
         encryption_key=enc_key,
     )
@@ -336,6 +342,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         l4_frac=args.l4_frac,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=enc_l4,
         encryption_key=enc_key,
     )
@@ -448,6 +455,7 @@ def _cmd_serve(args: argparse.Namespace, extra: Sequence[str]) -> int:
         l2_slots=args.l2_slots,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
         encryption_key_env=getattr(args, "encryption_key_env", None),
     )
@@ -485,6 +493,7 @@ def _cmd_wrap(args: argparse.Namespace, cmd: Sequence[str]) -> int:
         l2_slots=args.l2_slots,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        sector_align=bool(getattr(args, "sector_align", False)),
         encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
         encryption_key_env=getattr(args, "encryption_key_env", None),
         quiet=args.quiet,
@@ -576,6 +585,20 @@ def format_info() -> str:
     except Exception:
         pass
 
+    try:
+        from horizonkv.native import native_info
+
+        ninfo = native_info()
+        if ninfo.get("loaded"):
+            zig_status = (
+                f"OK (Zig shared core v{ninfo['version']}, SIMD={ninfo['simd']}, "
+                f"AEAD={ninfo['aead']})"
+            )
+        else:
+            zig_status = "fallback (pure Python/NumPy; install zig 0.17+ to auto-compile)"
+    except Exception:
+        zig_status = "fallback (pure Python/NumPy)"
+
     mlx_ok = "OK" if (mlx_ver != "not installed" and mlx_lm_ver != "not installed") else "UNAVAILABLE"
     if torch_status.startswith("OK") and vllm_status.startswith("OK"):
         vllm_adapter_status = "OK (vLLM imported; CPU-tested)"
@@ -588,6 +611,7 @@ def format_info() -> str:
         f"  Python       : {platform.python_version()} ({platform.system()} {platform.machine()})",
         f"  MLX          : {mlx_ver}  |  mlx-lm: {mlx_lm_ver}",
         f"  Metal Device : {device_str}  ({metal_status})",
+        f"  Native Core  : {zig_status}",
         f"  PyTorch/CUDA : {torch_status}",
         f"  vLLM         : {vllm_status}",
         f"  L4 AEAD      : {crypto_status}",
@@ -597,17 +621,19 @@ def format_info() -> str:
         "Probed Engine Adapters:",
         f"  1. MLX Standard GQA   [{mlx_ok}] (Llama, Qwen2, Qwen3, Mistral, Gemma3, Phi3)",
         "     -> HorizonGQACache + Metal int8 FlashDecoding + NVMe Direct-I/O L4",
-        f"  2. MLX Sparse MoE     [{mlx_ok}] (Qwen3-MoE, Mixtral)",
+        f"  2. MLX Hybrid Gated   [{mlx_ok}] (Qwen3.5, Qwen3-Next GatedDeltaNet + Gated GQA)",
+        "     -> HorizonGQAAttention gated-q_proj + Atomic Encrypted GQA Sessions",
+        f"  3. MLX Sparse MoE     [{mlx_ok}] (Qwen3-MoE, Mixtral)",
         "     -> HorizonGQACache + Tomography-Compiled Per-Group L2/L4",
-        f"  3. MLX Hybrid QSA     [{qwen4_status}]",
+        f"  4. MLX Hybrid QSA     [{qwen4_status}]",
         "     -> HorizonQwen4LayerCache + QD=16 NVMe Direct-I/O L4",
-        f"  4. MLX Latent MLA     [{mlx_ok}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
+        f"  5. MLX Latent MLA     [{mlx_ok}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
         "     -> HorizonMLACache + Absorbed-Space B=16 Box-Bound NVMe Direct-I/O L4",
-        f"  5. PyTorch / CUDA MLA [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
-        "     -> horizonkv.torch_mla.TorchHorizonMLACache + Persistent NVMe Sessions",
-        f"  6. vLLM v1 Connector  [{vllm_adapter_status}] (full_restore KVConnectorBase_V1)",
+        f"  6. PyTorch / CUDA MLA [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
+        "     -> horizonkv.torch_mla.TorchHorizonMLACache + Level-2 .mla.sbox Super-Box",
+        f"  7. vLLM v1 Connector  [{vllm_adapter_status}] (full_restore KVConnectorBase_V1)",
         "     -> horizonkv.vllm_connector.HorizonKVConnector",
-        "  7. TensorFold Zig     [CLI] (mlx_tf, qwen4)",
+        "  8. TensorFold Zig     [CLI] (mlx_tf, qwen4)",
         "     -> `hkv tf` auto-injecting `--horizon-kv <dir>` Direct-I/O L4",
     ]
     return "\n".join(lines)
@@ -625,6 +651,11 @@ def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--l4-frac", type=float, default=0.50, help="Fraction of GQA KV groups with L4 cold archive (default: 0.50).")
     p.add_argument("--refresh-interval", type=int, default=16, help="Decode working-set L4 refresh interval (default: 16).")
     p.add_argument("--head-profiles", type=str, default=None, help="Optional tomography head_profiles.json for GQA compilation.")
+    p.add_argument(
+        "--sector-align",
+        action="store_true",
+        help="Pad NVMe L4 block records to 4 KiB sector boundaries for F_NOCACHE / external USB4 SSDs.",
+    )
     p.add_argument(
         "--encrypt-l4",
         action="store_true",

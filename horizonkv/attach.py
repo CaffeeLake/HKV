@@ -26,7 +26,11 @@ from horizonkv.gqa_cache import (
     HorizonGQACache,
     extract_layer_inv_freq,
     infer_gqa_dims,
+    is_qwen3_5_gated_gqa_attention,
     is_standard_gqa_attention,
+    is_supported_gqa_attention,
+    load_gqa_session,
+    save_gqa_session,
 )
 from horizonkv.mla import (
     HorizonMLAAttention,
@@ -82,6 +86,8 @@ def _has_attn_logit_softcapping(layer: Any) -> bool:
 
 
 def _is_non_attention_layer(layer: Any) -> bool:
+    if getattr(layer, "is_linear", False):
+        return True
     lt = getattr(layer, "layer_type", None)
     if lt in ("linear_attention", "mamba", "ssm", "recurrent"):
         return True
@@ -108,10 +114,10 @@ def detect_architecture(model: Any) -> str:
         if attn is not None and is_mla_attention(attn):
             return "mla"
 
-    # 3. Standard GQA / MHA Transformer
+    # 3. Standard GQA / MHA Transformer OR verified Qwen3.5 / Qwen3-Next Hybrid Gated-GQA
     for layer in layers:
         attn = getattr(layer, "self_attn", None)
-        if attn is not None and is_standard_gqa_attention(attn):
+        if attn is not None and is_supported_gqa_attention(attn):
             return "gqa"
 
     return "unknown"
@@ -175,6 +181,7 @@ def attach(
     l4_frac: float = 0.50,
     refresh_interval: int = 16,
     head_profiles: Optional[Union[str, Path]] = None,
+    sector_align: bool = False,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> nn.Module:
@@ -290,7 +297,7 @@ def attach(
                 layer_specs.append(None)
                 continue
             attn = getattr(layer, "self_attn", None)
-            if attn is not None and is_standard_gqa_attention(attn):
+            if attn is not None and is_supported_gqa_attention(attn):
                 if not isinstance(attn, HorizonGQAAttention):
                     layer.self_attn = HorizonGQAAttention(attn)
                 n_q, n_kv, d_h = infer_gqa_dims(layer.self_attn)
@@ -334,6 +341,11 @@ def attach(
 
         full_pos_map = {li: idx for idx, li in enumerate(full_layer_indices)}
 
+        if eff_encrypt and not any(any(row) for row in l4_grid):
+            raise ValueError(
+                "encrypt_l4=True / encryption_key requires at least one L4 archive group (set l4_frac > 0.0)."
+            )
+
         def _make_gqa_cache() -> list[Any]:
             sess_dir = _session_nvme_dir(base_nvme)
             fallback_caches = None
@@ -365,6 +377,7 @@ def attach(
                     fidx = full_pos_map[li]
                     row_ep = k_ep_grid[fidx] if len(k_ep_grid[fidx]) == n_kv else [int(l2_slots)] * n_kv
                     row_l4 = l4_grid[fidx] if len(l4_grid[fidx]) == n_kv else [l4_frac > 0.0] * n_kv
+                    layer_enc = bool(eff_encrypt and any(row_l4))
                     caches.append(
                         HorizonGQACache(
                             n_q=n_q,
@@ -376,9 +389,10 @@ def attach(
                             l4_mask=row_l4,
                             disk_dir=sess_dir,
                             refresh_interval=refresh_interval,
+                            sector_align=bool(sector_align),
                             inv_freq=inv_freq,
-                            encrypt_l4=eff_encrypt,
-                            _session_cipher=gqa_sc,
+                            encrypt_l4=layer_enc,
+                            _session_cipher=gqa_sc if layer_enc else None,
                         )
                     )
             except Exception:
@@ -390,14 +404,21 @@ def attach(
             return caches
 
         model.make_cache = _make_gqa_cache
+        has_gated = any(
+            isinstance(getattr(layers[li], "self_attn", None), HorizonGQAAttention)
+            and getattr(layers[li].self_attn, "_is_gated_q_proj", False)
+            for li in full_layer_indices
+        )
         model._horizonkv_info = {
             "family": "gqa",
+            "gated_q_proj": has_gated,
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "hot_window": int(hot_window),
             "l2_slots": int(l2_slots),
             "l4_frac": float(l4_frac),
             "refresh_interval": int(refresh_interval),
+            "sector_align": bool(sector_align),
             "encrypt_l4": eff_encrypt,
         }
         return model
@@ -418,6 +439,9 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
     max_offset = 0
     horizon_offsets: set[int] = set()
     n_horizon = 0
+    l4_blocks_read = 0
+    l4_read_bytes = 0
+    l4_read_ms = 0.0
 
     for c in caches:
         if c is None:
@@ -439,6 +463,17 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
                 hot_kv += tot_c
             l4_host += int(c.host_bytes())
             l4_disk += int(c.disk_bytes())
+            if hasattr(c, "l4_io_stats") and callable(c.l4_io_stats):
+                io_st = c.l4_io_stats()
+                l4_blocks_read += int(io_st.get("l4_blocks_read", 0))
+                l4_read_bytes += int(io_st.get("l4_read_bytes", 0))
+                l4_read_ms += float(io_st.get("l4_read_ms", 0.0))
+            else:
+                qs = getattr(c, "last_query_stats", None)
+                if isinstance(qs, dict):
+                    l4_blocks_read += int(qs.get("n_cand_blocks", 0))
+                    l4_read_bytes += int(qs.get("nvme_box_bytes_read", 0)) + int(qs.get("nvme_blk_bytes_read", 0))
+                    l4_read_ms += float(qs.get("box_scan_ms", 0.0)) + float(qs.get("blk_pread_ms", 0.0))
         elif hasattr(c, "nbytes"):
             try:
                 other_gpu += int(c.nbytes)
@@ -468,6 +503,9 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
         "working_set_bytes": working_set,
         "l4_host_bytes": l4_host,
         "l4_nvme_bytes": l4_disk,
+        "l4_blocks_read": l4_blocks_read,
+        "l4_read_bytes": l4_read_bytes,
+        "l4_read_ms": round(l4_read_ms, 4),
         "offset": max_offset,
         "offset_consistent": len(horizon_offsets) <= 1,
         "n_layers": len(caches),
@@ -509,7 +547,7 @@ def save_session(
     *,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
-    """Persist a disk-backed HorizonKV session (Qwen4 or DeepSeek MLA) for zero-prefill cold resume."""
+    """Persist a disk-backed HorizonKV session (Qwen4, DeepSeek MLA, or GQA / Qwen3.5) for zero-prefill cold resume."""
     sdir = Path(session_dir)
     mla_layers = [c for c in caches if isinstance(c, HorizonMLACache)]
     if mla_layers:
@@ -529,7 +567,15 @@ def save_session(
                 f"Refusing to save session with skewed Qwen4 layer offsets: {sorted(offsets)}"
             )
         return save_qwen4_session(caches, sdir, encryption_key=encryption_key)
-    raise ValueError("save_session currently supports disk-backed Qwen4 and DeepSeek MLA caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
+    gqa_layers = [c for c in caches if isinstance(c, HorizonGQACache)]
+    if gqa_layers:
+        offsets = {int(c.offset) for c in gqa_layers}
+        if len(offsets) > 1:
+            raise ValueError(
+                f"Refusing to save session with skewed GQA layer offsets: {sorted(offsets)}"
+            )
+        return save_gqa_session(caches, sdir, encryption_key=encryption_key)
+    raise ValueError("save_session supports Qwen4, DeepSeek MLA, and GQA/Qwen3.5 caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
 
 
 def load_session(
@@ -539,11 +585,18 @@ def load_session(
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
-    """Re-open a persisted HorizonKV NVMe L4 session (auto-detects Qwen4 vs DeepSeek MLA)."""
+    """Re-open a persisted HorizonKV NVMe L4 session (auto-detects Qwen4, DeepSeek MLA, and GQA/Qwen3.5)."""
     import json
 
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text())
+    if meta.get("family") == "gqa" or any(lm.get("type") == "hkv_gqa" for lm in meta.get("layers", [])):
+        return load_gqa_session(
+            sdir,
+            refresh_interval=refresh_interval,
+            encryption_key=encryption_key,
+            require_encryption=require_encryption,
+        )
     if meta.get("family") == "mla" or any(lm.get("type") == "hkv_mla" for lm in meta.get("layers", [])):
         return load_mla_session(
             sdir,

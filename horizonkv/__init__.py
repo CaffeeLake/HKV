@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -13,6 +13,8 @@ from horizonkv.crypto import (
     key_from_env,
     normalize_l4_key,
 )
+from horizonkv.native import native_available, native_info
+from horizonkv.qbox import ClusteredBallBoxIndex, build_clustered_ball_box_index
 
 __all__: list[str] = [
     "__version__",
@@ -25,6 +27,10 @@ __all__: list[str] = [
     "generate_l4_key",
     "normalize_l4_key",
     "key_from_env",
+    "native_available",
+    "native_info",
+    "ClusteredBallBoxIndex",
+    "build_clustered_ball_box_index",
 ]
 
 try:
@@ -36,7 +42,12 @@ try:
         load_session,
         save_session,
     )
-    from horizonkv.gqa_cache import HorizonGQAAttention, HorizonGQACache
+    from horizonkv.gqa_cache import (
+        HorizonGQAAttention,
+        HorizonGQACache,
+        load_gqa_session,
+        save_gqa_session,
+    )
     from horizonkv.mla import (
         HorizonMLAAttention,
         HorizonMLACache,
@@ -62,6 +73,8 @@ try:
         "register_qwen4",
         "save_session",
         "load_session",
+        "save_gqa_session",
+        "load_gqa_session",
         "save_mla_session",
         "load_mla_session",
         "prefill_mla_layerwise_l4",

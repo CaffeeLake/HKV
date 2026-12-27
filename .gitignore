@@ -15,11 +15,19 @@ build/
 venv/
 env/
 
+# Compiled native shared libraries (source horizonkv/_native/hkv_native.zig is tracked)
+*.dylib
+*.so
+*.dll
+*.o
+*.a
+
 # Local data, training runs, and NVMe L4 scratch files
 runs/
 data/
 *.blk
 *.box
+*.sbox
 *.kv
 *.idx
 *.pt

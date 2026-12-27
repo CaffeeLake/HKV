@@ -1,0 +1,510 @@
+"""Zero-dependency ctypes bridge & on-demand Zig builder for HorizonKV's native Zig/SIMD/AEAD engine.
+
+Compiles `horizonkv/_native/hkv_native.zig` via `zig build-lib -dynamic -OReleaseFast` (sharing the
+exact same Zig source & hardware `std.crypto.aead.aes_gcm.Aes256Gcm` + `@Vector` SIMD core with
+TensorFold), and transparently falls back to pure Python/NumPy/`cryptography` if `zig` is not
+installed on the machine.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+
+_LOCK = threading.Lock()
+_LIB: Optional[ctypes.CDLL] = None
+_LOADED = False
+_HAS_AEAD = False
+_HAS_SIMD = False
+_LIB_PATH: Optional[Path] = None
+
+_NATIVE_DIR = Path(__file__).resolve().parent / "_native"
+_SRC_FILE = _NATIVE_DIR / "hkv_native.zig"
+
+
+def _find_zig() -> Optional[str]:
+    env_zig = os.environ.get("ZIG", "").strip()
+    if env_zig and Path(env_zig).is_file():
+        return env_zig
+    found = shutil.which("zig")
+    if found:
+        return found
+    for cand in (
+        Path.home() / "bin" / "zig",
+        Path("/opt/homebrew/bin/zig"),
+        Path("/usr/local/bin/zig"),
+    ):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _lib_filename() -> str:
+    if sys.platform == "darwin":
+        return "libhkv_native.dylib"
+    if os.name == "nt":
+        return "hkv_native.dll"
+    return "libhkv_native.so"
+
+
+def _default_lib_paths() -> list[Path]:
+    name = _lib_filename()
+    arch = platform.machine() or "unknown"
+    return [
+        _NATIVE_DIR / name,
+        Path.home() / ".cache" / "horizonkv" / f"zig_native_v040_{sys.platform}_{arch}" / name,
+    ]
+
+
+def build_native(output_path: Optional[Path] = None, *, force: bool = False) -> Optional[Path]:
+    """Compile `horizonkv/_native/hkv_native.zig` into a shared library using `zig build-lib`."""
+    if not _SRC_FILE.is_file():
+        return None
+    zig = _find_zig()
+    if not zig:
+        return None
+
+    if output_path is not None:
+        target = Path(output_path)
+    else:
+        cand = _NATIVE_DIR / _lib_filename()
+        if os.access(str(_NATIVE_DIR), os.W_OK):
+            target = cand
+        else:
+            arch = platform.machine() or "unknown"
+            target = Path.home() / ".cache" / "horizonkv" / f"zig_native_v040_{sys.platform}_{arch}" / _lib_filename()
+
+    if target.is_file() and not force:
+        try:
+            if target.stat().st_mtime >= _SRC_FILE.stat().st_mtime:
+                return target
+        except OSError:
+            pass
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = target.with_name(f"hkv_native_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}{target.suffix}")
+    cmd = [
+        zig,
+        "build-lib",
+        "-dynamic",
+        "-OReleaseFast",
+        "-mcpu=native",
+        "-lc",
+        f"-femit-bin={tmp_out}",
+        str(_SRC_FILE),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+        if res.returncode != 0 or not tmp_out.is_file():
+            tmp_out.unlink(missing_ok=True)
+            return None
+        os.replace(str(tmp_out), str(target))
+        return target
+    except Exception:
+        tmp_out.unlink(missing_ok=True)
+        return None
+
+
+def _configure_signatures(lib: ctypes.CDLL) -> None:
+    lib.hkv_native_version.argtypes = []
+    lib.hkv_native_version.restype = ctypes.c_int
+
+    lib.hkv_has_simd.argtypes = []
+    lib.hkv_has_simd.restype = ctypes.c_int
+
+    lib.hkv_has_aead.argtypes = []
+    lib.hkv_has_aead.restype = ctypes.c_int
+
+    lib.hkv_aead_encrypt_records.argtypes = [
+        ctypes.c_void_p,  # key32
+        ctypes.c_void_p,  # aad_prefix
+        ctypes.c_size_t,  # aad_prefix_len
+        ctypes.c_uint32,  # epoch
+        ctypes.c_uint64,  # start_idx
+        ctypes.c_size_t,  # count
+        ctypes.c_size_t,  # plain_rec_bytes
+        ctypes.c_void_p,  # in_plain
+        ctypes.c_void_p,  # out_enc
+        ctypes.c_int,     # num_threads
+    ]
+    lib.hkv_aead_encrypt_records.restype = ctypes.c_int
+
+    lib.hkv_aead_decrypt_records.argtypes = [
+        ctypes.c_void_p,  # key32
+        ctypes.c_void_p,  # aad_prefix
+        ctypes.c_size_t,  # aad_prefix_len
+        ctypes.c_uint32,  # max_epoch
+        ctypes.c_void_p,  # floor_cuts
+        ctypes.c_void_p,  # floor_eps
+        ctypes.c_size_t,  # n_floors
+        ctypes.c_uint64,  # span_start_idx
+        ctypes.c_size_t,  # span_count
+        ctypes.c_void_p,  # rel_indices
+        ctypes.c_size_t,  # out_count
+        ctypes.c_size_t,  # plain_rec_bytes
+        ctypes.c_void_p,  # in_enc
+        ctypes.c_void_p,  # out_plain
+        ctypes.c_int,     # num_threads
+        ctypes.POINTER(ctypes.c_uint64),  # out_failed_rec_id
+    ]
+    lib.hkv_aead_decrypt_records.restype = ctypes.c_int
+
+    lib.hkv_pread_parallel.argtypes = [
+        ctypes.c_int,     # fd
+        ctypes.c_void_p,  # out_buf
+        ctypes.c_size_t,  # length
+        ctypes.c_int64,   # offset
+        ctypes.c_int,     # num_threads
+    ]
+    lib.hkv_pread_parallel.restype = ctypes.c_int
+
+    lib.hkv_dcbox_score_mla.argtypes = [
+        ctypes.c_void_p,  # qc
+        ctypes.c_void_p,  # qpe
+        ctypes.c_int,     # nq
+        ctypes.c_int,     # d_c
+        ctypes.c_int,     # d_pe
+        ctypes.c_void_p,  # raw_boxes
+        ctypes.c_size_t,  # rec_stride
+        ctypes.c_size_t,  # n_boxes
+        ctypes.c_void_p,  # out_ub
+        ctypes.c_void_p,  # out_mid
+        ctypes.c_int,     # num_threads
+    ]
+    lib.hkv_dcbox_score_mla.restype = ctypes.c_int
+
+    lib.hkv_sbox_score_qwen4.argtypes = [
+        ctypes.c_void_p,  # q_f
+        ctypes.c_int,     # H_idx
+        ctypes.c_int,     # Di
+        ctypes.c_void_p,  # raw_sboxes
+        ctypes.c_size_t,  # rec_stride
+        ctypes.c_size_t,  # n_sboxes
+        ctypes.c_float,   # inv_sq
+        ctypes.c_void_p,  # out_ub
+        ctypes.c_void_p,  # out_mid
+    ]
+    lib.hkv_sbox_score_qwen4.restype = ctypes.c_int
+
+
+def _load_once() -> Optional[ctypes.CDLL]:
+    global _LIB, _LOADED, _HAS_AEAD, _HAS_SIMD, _LIB_PATH
+    if _LOADED:
+        return _LIB
+    with _LOCK:
+        if _LOADED:
+            return _LIB
+        if os.environ.get("HKV_DISABLE_NATIVE", "").strip().lower() in ("1", "true", "yes"):
+            _LOADED = True
+            return None
+        cand_path: Optional[Path] = None
+        for p in _default_lib_paths():
+            if p.is_file():
+                try:
+                    if (not _SRC_FILE.is_file()) or (p.stat().st_mtime >= _SRC_FILE.stat().st_mtime):
+                        cand_path = p
+                        break
+                except OSError:
+                    pass
+        if cand_path is None:
+            cand_path = build_native()
+        if cand_path is not None:
+            try:
+                lib = ctypes.CDLL(str(cand_path))
+                _configure_signatures(lib)
+                if int(lib.hkv_native_version()) >= 400:
+                    _LIB = lib
+                    _LIB_PATH = cand_path
+                    _HAS_SIMD = bool(lib.hkv_has_simd())
+                    _HAS_AEAD = bool(lib.hkv_has_aead())
+            except Exception:
+                _LIB = None
+                _HAS_AEAD = False
+                _HAS_SIMD = False
+        _LOADED = True
+        return _LIB
+
+
+def native_available() -> bool:
+    return _load_once() is not None
+
+
+def native_aead_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_AEAD
+
+
+def native_info() -> dict[str, Any]:
+    lib = _load_once()
+    return {
+        "loaded": lib is not None,
+        "backend": "zig" if lib is not None else "python",
+        "version": int(lib.hkv_native_version()) if lib is not None else 0,
+        "simd": bool(_HAS_SIMD),
+        "aead": bool(_HAS_AEAD),
+        "path": str(_LIB_PATH) if _LIB_PATH is not None else None,
+    }
+
+
+def _ptr_from_bytes_or_buf(buf: bytes | bytearray | memoryview | np.ndarray) -> tuple[Any, int, int]:
+    """Return `(keep_alive_ref, data_ptr, nbytes)` with zero dangling pointers."""
+    if isinstance(buf, np.ndarray):
+        arr = np.ascontiguousarray(buf)
+        return arr, int(arr.ctypes.data), int(arr.nbytes)
+    if isinstance(buf, (bytes, bytearray)):
+        n = len(buf)
+        if n == 0:
+            return buf, 0, 0
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        return arr, int(arr.ctypes.data), n
+    if isinstance(buf, memoryview):
+        n = buf.nbytes
+        if n == 0:
+            return buf, 0, 0
+        if buf.c_contiguous:
+            arr = np.frombuffer(buf, dtype=np.uint8)
+            return arr, int(arr.ctypes.data), n
+        raw = buf.tobytes()
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        return (raw, arr), int(arr.ctypes.data), len(raw)
+    raise TypeError(f"Unsupported buffer type {type(buf).__name__}")
+
+
+def native_encrypt_records(
+    key32: bytes | bytearray,
+    aad_prefix: bytes,
+    epoch: int,
+    start_idx: int,
+    plain_bytes: bytes | bytearray | memoryview,
+    plain_rec_bytes: int,
+    num_threads: int = 8,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_AEAD:
+        return None
+    if len(key32) != 32 or plain_rec_bytes <= 0:
+        return None
+    n_bytes = len(plain_bytes)
+    if n_bytes == 0:
+        return b""
+    if n_bytes % plain_rec_bytes != 0:
+        return None
+    cnt = n_bytes // plain_rec_bytes
+    disk_sz = plain_rec_bytes + 20
+    out_arr = np.empty((cnt * disk_sz,), dtype=np.uint8)
+    k_keep, k_ptr, _ = _ptr_from_bytes_or_buf(key32)
+    a_keep, a_ptr, _ = _ptr_from_bytes_or_buf(aad_prefix)
+    in_keep, in_ptr, _ = _ptr_from_bytes_or_buf(plain_bytes)
+    rc = int(
+        lib.hkv_aead_encrypt_records(
+            k_ptr,
+            a_ptr,
+            len(aad_prefix),
+            int(epoch),
+            int(start_idx),
+            cnt,
+            int(plain_rec_bytes),
+            in_ptr,
+            int(out_arr.ctypes.data),
+            int(num_threads),
+        )
+    )
+    del k_keep, a_keep, in_keep
+    if rc != 0:
+        return None
+    return out_arr.tobytes()
+
+
+def native_decrypt_records(
+    key32: bytes | bytearray,
+    aad_prefix: bytes,
+    max_epoch: int,
+    floors: Sequence[tuple[int, int]],
+    span_start_idx: int,
+    enc_bytes: bytes | bytearray | memoryview,
+    plain_rec_bytes: int,
+    rel_indices: Optional[np.ndarray | Sequence[int]] = None,
+    num_threads: int = 8,
+) -> tuple[int, Optional[bytes], int]:
+    """Returns `(rc, plain_bytes_or_None, failed_rec_id)`:
+    `rc == 0` success; `rc == -2` epoch/rollback; `rc == -3` GCM tag fail; `rc == -4` bounds; `rc == -99` unavailable."""
+    lib = _load_once()
+    if lib is None or not _HAS_AEAD:
+        return -99, None, 0
+    if len(key32) != 32 or plain_rec_bytes <= 0:
+        return -1, None, 0
+    disk_sz = plain_rec_bytes + 20
+    n_bytes = len(enc_bytes)
+    if n_bytes % disk_sz != 0:
+        return -1, None, 0
+    span_cnt = n_bytes // disk_sz
+    rel_arr: Optional[np.ndarray] = None
+    if rel_indices is not None:
+        rel_arr = np.ascontiguousarray(rel_indices, dtype=np.int32)
+        out_cnt = int(rel_arr.size)
+        if out_cnt == 0:
+            return 0, b"", 0
+    else:
+        out_cnt = span_cnt
+        if out_cnt == 0:
+            return 0, b"", 0
+
+    if floors:
+        cuts_arr = np.ascontiguousarray([int(x[0]) for x in floors], dtype=np.int64)
+        eps_arr = np.ascontiguousarray([int(x[1]) for x in floors], dtype=np.uint32)
+        cuts_ptr = int(cuts_arr.ctypes.data)
+        eps_ptr = int(eps_arr.ctypes.data)
+        n_floors = len(floors)
+    else:
+        cuts_arr = eps_arr = None
+        cuts_ptr = eps_ptr = 0
+        n_floors = 0
+
+    out_arr = np.empty((out_cnt * plain_rec_bytes,), dtype=np.uint8)
+    k_keep, k_ptr, _ = _ptr_from_bytes_or_buf(key32)
+    a_keep, a_ptr, _ = _ptr_from_bytes_or_buf(aad_prefix)
+    in_keep, in_ptr, _ = _ptr_from_bytes_or_buf(enc_bytes)
+    rel_ptr = int(rel_arr.ctypes.data) if rel_arr is not None else 0
+    failed_id = ctypes.c_uint64(0)
+
+    rc = int(
+        lib.hkv_aead_decrypt_records(
+            k_ptr,
+            a_ptr,
+            len(aad_prefix),
+            int(max_epoch),
+            cuts_ptr,
+            eps_ptr,
+            n_floors,
+            int(span_start_idx),
+            span_cnt,
+            rel_ptr,
+            out_cnt,
+            int(plain_rec_bytes),
+            in_ptr,
+            int(out_arr.ctypes.data),
+            int(num_threads),
+            ctypes.byref(failed_id),
+        )
+    )
+    del k_keep, a_keep, in_keep, cuts_arr, eps_arr, rel_arr
+    if rc != 0:
+        return rc, None, int(failed_id.value)
+    return 0, out_arr.tobytes(), 0
+
+
+def native_pread_parallel(fd: int, length: int, offset: int, num_threads: int = 16) -> Optional[bytes]:
+    """Parallel C/POSIX pread() returning exact `length` bytes (or None if native unavailable)."""
+    lib = _load_once()
+    if lib is None or length <= 0:
+        return None
+    buf = np.empty((length,), dtype=np.uint8)
+    rc = int(lib.hkv_pread_parallel(int(fd), int(buf.ctypes.data), int(length), int(offset), int(num_threads)))
+    if rc != 0:
+        raise OSError(-rc if rc < 0 else rc, f"hkv_pread_parallel failed on fd={fd} off={offset} len={length}")
+    return buf.tobytes()
+
+
+def native_pread_parallel_into(fd: int, out_u8: np.ndarray, offset: int, num_threads: int = 16) -> bool:
+    """Zero-copy parallel C/POSIX pread() directly into a contiguous writeable uint8 NumPy array."""
+    lib = _load_once()
+    if lib is None:
+        return False
+    if not (out_u8.flags.c_contiguous and out_u8.flags.writeable):
+        raise ValueError("native_pread_parallel_into requires a C-contiguous, writeable NumPy array.")
+    n = int(out_u8.nbytes)
+    if n == 0:
+        return True
+    rc = int(lib.hkv_pread_parallel(int(fd), int(out_u8.ctypes.data), n, int(offset), int(num_threads)))
+    if rc != 0:
+        raise OSError(-rc if rc < 0 else rc, f"hkv_pread_parallel failed on fd={fd} off={offset} len={n}")
+    return True
+
+
+def native_dcbox_score_mla(
+    qc: np.ndarray,
+    qpe: np.ndarray,
+    raw_boxes: np.ndarray | bytes | memoryview,
+    rec_stride: int,
+    n_boxes: int,
+    num_threads: int = 8,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Zero-unpack SIMD Higham-certified MLA DC-Box scorer directly over raw packed bytes."""
+    lib = _load_once()
+    if lib is None or n_boxes <= 0:
+        return None
+    qc_c = np.ascontiguousarray(qc, dtype=np.float32)
+    qpe_c = np.ascontiguousarray(qpe, dtype=np.float32)
+    nq, d_c = int(qc_c.shape[0]), int(qc_c.shape[1])
+    d_pe = int(qpe_c.shape[1])
+    ub = np.empty((nq, n_boxes), dtype=np.float32)
+    mid = np.empty((nq, n_boxes), dtype=np.float32)
+    b_keep, b_ptr, b_len = _ptr_from_bytes_or_buf(raw_boxes)
+    if b_len < int(n_boxes) * int(rec_stride):
+        return None
+    rc = int(
+        lib.hkv_dcbox_score_mla(
+            int(qc_c.ctypes.data),
+            int(qpe_c.ctypes.data),
+            nq,
+            d_c,
+            d_pe,
+            b_ptr,
+            int(rec_stride),
+            int(n_boxes),
+            int(ub.ctypes.data),
+            int(mid.ctypes.data),
+            int(num_threads),
+        )
+    )
+    del b_keep
+    if rc != 0:
+        return None
+    return ub, mid
+
+
+def native_sbox_score_qwen4(
+    q_f: np.ndarray,
+    raw_sboxes: np.ndarray | bytes | memoryview,
+    rec_stride: int,
+    n_sboxes: int,
+    inv_sq: float,
+) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Zero-unpack SIMD Higham-certified Qwen4 Super-Box scorer directly over raw .sbox bytes."""
+    lib = _load_once()
+    if lib is None or n_sboxes <= 0:
+        return None
+    qf_c = np.ascontiguousarray(q_f, dtype=np.float32)
+    H_idx, Di = int(qf_c.shape[0]), int(qf_c.shape[1])
+    ub = np.empty((n_sboxes,), dtype=np.float32)
+    mid = np.empty((n_sboxes,), dtype=np.float32)
+    b_keep, b_ptr, b_len = _ptr_from_bytes_or_buf(raw_sboxes)
+    if b_len < int(n_sboxes) * int(rec_stride):
+        return None
+    rc = int(
+        lib.hkv_sbox_score_qwen4(
+            int(qf_c.ctypes.data),
+            H_idx,
+            Di,
+            b_ptr,
+            int(rec_stride),
+            int(n_sboxes),
+            float(inv_sq),
+            int(ub.ctypes.data),
+            int(mid.ctypes.data),
+        )
+    )
+    del b_keep
+    if rc != 0:
+        return None
+    return ub, mid

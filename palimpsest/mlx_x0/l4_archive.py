@@ -27,6 +27,9 @@ import fcntl
 import os
 import resource
 import sys
+import tempfile
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -116,9 +119,21 @@ def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> int:
 
 
 def _pread_all(fd: int, size: int, offset: int) -> bytes:
-    """Read exactly `size` bytes at `offset` using a short-read retry loop and drop page cache on Linux."""
+    """Read exactly `size` bytes at `offset` (using Zig 16-thread pread for >=512 KiB) and drop page cache on Linux."""
     if size <= 0:
         return b""
+    if size >= 524288:
+        try:
+            from horizonkv.native import native_pread_parallel
+
+            raw = native_pread_parallel(fd, size, offset, num_threads=16)
+            if raw is not None:
+                _drop_page_cache(fd, offset, size)
+                return raw
+        except OSError:
+            raise
+        except Exception:
+            pass
     chunks: list[bytes] = []
     got = 0
     while got < size:
@@ -197,6 +212,7 @@ class L4Config:
     l4_guide_tokens: int = 256      # cold tokens paged per active group during L4-guided streaming prefill
     encrypt_l4: bool = False        # optional hardware AES-256-GCM AEAD encryption + crypto-shredding for NVMe L4
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None
+    sector_align: bool = False      # optional 4 KiB sector-aligned NVMe block records for F_NOCACHE/USB4 SSDs
 
     def effective_top_tokens(self) -> int:
         if self.top_tokens > 0:
@@ -215,11 +231,13 @@ class GroupL4Archive:
         box_block_size: int = 16,
         box_top_blocks: int = 48,
         unlink_on_close: bool = True,
+        sector_align: bool = False,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         _session_cipher: Optional[Any] = None,
         _layer_cipher: Optional[Any] = None,
         cipher_layer_id: int = 0,
+        _open_existing: bool = False,
     ):
         self.d_h = int(d_h)
         self.page_size = int(page_size)
@@ -227,6 +245,7 @@ class GroupL4Archive:
         self.box_block_size = int(box_block_size)
         self.box_top_blocks = int(box_top_blocks)
         self._unlink_on_close = bool(unlink_on_close)
+        self.sector_align = bool(sector_align)
 
         self._cap: int = 0
         self.n_tok: int = 0
@@ -248,11 +267,14 @@ class GroupL4Archive:
         self._uo_n: int = 0
         self._uo_sorted_dirty: bool = False
 
-        # Exact os.pread byte telemetry & query statistics
+        # Exact os.pread byte telemetry & cumulative query statistics
         self.last_pread_box_bytes: int = 0
         self.last_pread_cand_bytes: int = 0
         self.last_pread_span_bytes: int = 0
         self.last_pread_total_bytes: int = 0
+        self.total_blocks_read: int = 0
+        self.total_bytes_read: int = 0
+        self.total_read_ms: float = 0.0
         self.last_query_stats: dict[str, Any] = {}
 
         # NVMe Direct-I/O mode state (0 permanent host RAM on chronological streams; only < B tail staging!)
@@ -260,6 +282,14 @@ class GroupL4Archive:
         self._box_fd: int = -1
         self._blk_file: Optional[Path] = None
         self._box_file: Optional[Path] = None
+        self._base_readonly: bool = False
+        self._base_n_blocks: int = 0
+        self._delta_blk_fd: int = -1
+        self._delta_box_fd: int = -1
+        self._delta_blk_file: Optional[Path] = None
+        self._delta_box_file: Optional[Path] = None
+        self._delta_session_cipher: Optional[Any] = None
+        self._delta_layer_cipher: Optional[Any] = None
         self._n_blocks: int = 0
         self._tail_n: int = 0
         B, D = self.box_block_size, self.d_h
@@ -300,27 +330,162 @@ class GroupL4Archive:
             self._session_cipher = L4SessionCipher(master_key=encryption_key)
             self._layer_cipher = self._session_cipher.for_layer(int(cipher_layer_id))
         self.encrypt_l4: bool = self._layer_cipher is not None
-        self._disk_blk_bytes: int = (
+        self._raw_disk_blk_bytes: int = (
             self._layer_cipher.disk_record_bytes(self._blk_bytes) if self._layer_cipher is not None else self._blk_bytes
+        )
+        self._disk_blk_bytes: int = (
+            ((self._raw_disk_blk_bytes + 4095) // 4096) * 4096 if self.sector_align else self._raw_disk_blk_bytes
         )
         self._disk_box_bytes: int = (
             self._layer_cipher.disk_record_bytes(self._box_bytes) if self._layer_cipher is not None else self._box_bytes
         )
 
-        if self.disk_path is not None:
-            _ensure_nofile_limit(4096)
-            self.disk_path.parent.mkdir(parents=True, exist_ok=True)
-            self._blk_file = Path(f"{self.disk_path}.blk")
-            self._box_file = Path(f"{self.disk_path}.box")
-            self._blk_fd = os.open(str(self._blk_file), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            self._box_fd = os.open(str(self._box_file), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        if self.disk_path is not None and not _open_existing:
+            self._open_disk_files(self.disk_path, truncate=True, readonly=False)
+
+    def _open_disk_files(
+        self,
+        path: Path,
+        *,
+        truncate: bool,
+        readonly: bool = False,
+        blk_file: Optional[Path] = None,
+        box_file: Optional[Path] = None,
+    ) -> None:
+        _ensure_nofile_limit(4096)
+        B, D = self.box_block_size, self.d_h
+        self._blk_file = blk_file if blk_file is not None else Path(f"{path}.blk")
+        self._box_file = box_file if box_file is not None else Path(f"{path}.box")
+        self._base_readonly = bool(readonly)
+        if readonly:
+            if self._blk_file.exists():
+                self._blk_fd = os.open(str(self._blk_file), os.O_RDONLY)
+                _enable_nocache(self._blk_fd)
+            if self._box_file.exists():
+                self._box_fd = os.open(str(self._box_file), os.O_RDONLY)
+                _enable_nocache(self._box_fd)
+        else:
+            self._blk_file.parent.mkdir(parents=True, exist_ok=True)
+            self._box_file.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if truncate else 0)
+            self._blk_fd = os.open(str(self._blk_file), flags, 0o600)
+            self._box_fd = os.open(str(self._box_file), flags, 0o600)
             _enable_nocache(self._blk_fd)
             _enable_nocache(self._box_fd)
-            self._tail_k = np.empty((B, D), dtype=np.int8)
-            self._tail_v = np.empty((B, D), dtype=np.int8)
-            self._tail_ks = np.empty((B,), dtype=np.float16)
-            self._tail_vs = np.empty((B,), dtype=np.float16)
-            self._tail_pos = np.full((B,), -1, dtype=np.int32)
+        self._tail_k = np.empty((B, D), dtype=np.int8)
+        self._tail_v = np.empty((B, D), dtype=np.int8)
+        self._tail_ks = np.empty((B,), dtype=np.float16)
+        self._tail_vs = np.empty((B,), dtype=np.float16)
+        self._tail_pos = np.full((B,), -1, dtype=np.int32)
+
+    def _ensure_delta_files(self) -> None:
+        """Lazily open isolated append-only delta files so resumed snapshots remain immutable."""
+        if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+            return
+        _ensure_nofile_limit(4096)
+        tag = f".hkv_gqa_delta_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        parent = Path(tempfile.gettempdir())
+        d_blk = parent / f"{tag}.blk"
+        d_box = parent / f"{tag}.box"
+        bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        except Exception:
+            os.close(bfd)
+            d_blk.unlink(missing_ok=True)
+            raise
+        self._delta_blk_file = d_blk
+        self._delta_box_file = d_box
+        self._delta_blk_fd = bfd
+        self._delta_box_fd = xfd
+        _enable_nocache(self._delta_blk_fd)
+        _enable_nocache(self._delta_box_fd)
+        if self._layer_cipher is not None and self._delta_layer_cipher is None:
+            from horizonkv.crypto import L4SessionCipher
+
+            self._delta_session_cipher = L4SessionCipher(master_key=None, ephemeral=True)
+            self._delta_layer_cipher = self._delta_session_cipher.for_layer(self._layer_cipher.layer_idx)
+
+    def _pad_blk_records(self, raw: bytes, cnt: int) -> bytes:
+        if (not self.sector_align) or self._disk_blk_bytes == self._raw_disk_blk_bytes or cnt <= 0:
+            return raw
+        out = np.zeros((cnt, self._disk_blk_bytes), dtype=np.uint8)
+        out[:, : self._raw_disk_blk_bytes] = np.frombuffer(raw, dtype=np.uint8).reshape(cnt, self._raw_disk_blk_bytes)
+        return out.tobytes()
+
+    def _unpad_blk_records(self, raw: bytes, cnt: int) -> bytes:
+        if (not self.sector_align) or self._disk_blk_bytes == self._raw_disk_blk_bytes or cnt <= 0:
+            return raw
+        return np.ascontiguousarray(
+            np.frombuffer(raw, dtype=np.uint8).reshape(cnt, self._disk_blk_bytes)[:, : self._raw_disk_blk_bytes]
+        ).tobytes()
+
+    def _pread_blk_range_plain(self, b0: int, cnt: int) -> tuple[bytes, int]:
+        """Read (and unpad/decrypt) contiguous block range `[b0, b0 + cnt)` across base + delta FDs."""
+        if cnt <= 0:
+            return b"", 0
+        t0 = time.perf_counter()
+        bsz = self._disk_blk_bytes
+        if not self._base_readonly or self._delta_blk_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
+            raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
+            rb = len(raw)
+            unp = self._unpad_blk_records(raw, cnt)
+            plain = self._layer_cipher.decrypt_records("blk", b0, unp, self._blk_bytes) if self._layer_cipher is not None else unp
+        elif b0 >= self._base_n_blocks:
+            local_b0 = b0 - self._base_n_blocks
+            raw = _pread_all(self._delta_blk_fd, cnt * bsz, local_b0 * bsz)
+            rb = len(raw)
+            unp = self._unpad_blk_records(raw, cnt)
+            plain = self._delta_layer_cipher.decrypt_records("blk", b0, unp, self._blk_bytes) if self._delta_layer_cipher is not None else unp
+        else:
+            n_base = self._base_n_blocks - b0
+            n_delta = cnt - n_base
+            raw_b = _pread_all(self._blk_fd, n_base * bsz, b0 * bsz)
+            raw_d = _pread_all(self._delta_blk_fd, n_delta * bsz, 0)
+            rb = len(raw_b) + len(raw_d)
+            unp_b = self._unpad_blk_records(raw_b, n_base)
+            unp_d = self._unpad_blk_records(raw_d, n_delta)
+            if self._layer_cipher is not None:
+                unp_b = self._layer_cipher.decrypt_records("blk", b0, unp_b, self._blk_bytes)
+            if self._delta_layer_cipher is not None:
+                unp_d = self._delta_layer_cipher.decrypt_records("blk", self._base_n_blocks, unp_d, self._blk_bytes)
+            plain = unp_b + unp_d
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.total_blocks_read += cnt
+        self.total_bytes_read += rb
+        self.total_read_ms += dt_ms
+        return plain, rb
+
+    def _pread_box_range_plain(self, b0: int, cnt: int) -> tuple[bytes, int]:
+        """Read (and decrypt) contiguous box range `[b0, b0 + cnt)` across base + delta FDs."""
+        if cnt <= 0:
+            return b"", 0
+        t0 = time.perf_counter()
+        xsz = self._disk_box_bytes
+        if not self._base_readonly or self._delta_box_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
+            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
+            rb = len(raw)
+            plain = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes) if self._layer_cipher is not None else raw
+        elif b0 >= self._base_n_blocks:
+            local_b0 = b0 - self._base_n_blocks
+            raw = _pread_all(self._delta_box_fd, cnt * xsz, local_b0 * xsz)
+            rb = len(raw)
+            plain = self._delta_layer_cipher.decrypt_records("box", b0, raw, self._box_bytes) if self._delta_layer_cipher is not None else raw
+        else:
+            n_base = self._base_n_blocks - b0
+            n_delta = cnt - n_base
+            raw_b = _pread_all(self._box_fd, n_base * xsz, b0 * xsz)
+            raw_d = _pread_all(self._delta_box_fd, n_delta * xsz, 0)
+            rb = len(raw_b) + len(raw_d)
+            if self._layer_cipher is not None:
+                raw_b = self._layer_cipher.decrypt_records("box", b0, raw_b, self._box_bytes)
+            if self._delta_layer_cipher is not None:
+                raw_d = self._delta_layer_cipher.decrypt_records("box", self._base_n_blocks, raw_d, self._box_bytes)
+            plain = raw_b + raw_d
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.total_bytes_read += rb
+        self.total_read_ms += dt_ms
+        return plain, rb
 
     @property
     def is_disk(self) -> bool:
@@ -339,18 +504,22 @@ class GroupL4Archive:
         return self.n_tok // max(1, self.page_size)
 
     def close(self) -> None:
-        if self._blk_fd >= 0:
-            try:
-                os.close(self._blk_fd)
-            except Exception:
-                pass
-            self._blk_fd = -1
-        if self._box_fd >= 0:
-            try:
-                os.close(self._box_fd)
-            except Exception:
-                pass
-            self._box_fd = -1
+        for attr in ("_blk_fd", "_box_fd", "_delta_blk_fd", "_delta_box_fd"):
+            fd = getattr(self, attr, -1)
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+                setattr(self, attr, -1)
+        for p in (self._delta_blk_file, self._delta_box_file):
+            if p is not None:
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        self._delta_blk_file = None
+        self._delta_box_file = None
         if self._unlink_on_close:
             for p in (self._blk_file, self._box_file):
                 if p is not None:
@@ -358,6 +527,11 @@ class GroupL4Archive:
                         p.unlink(missing_ok=True)
                     except Exception:
                         pass
+        dsc = getattr(self, "_delta_session_cipher", None)
+        if dsc is not None:
+            self._delta_session_cipher = None
+            self._delta_layer_cipher = None
+            dsc.release()
         sc = getattr(self, "_session_cipher", None)
         if sc is not None:
             self._session_cipher = None
@@ -428,9 +602,7 @@ class GroupL4Archive:
             for b0 in range(0, self._n_blocks, chunk_blks):
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
-                raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
-                if self._layer_cipher is not None:
-                    raw = self._layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
+                raw, _ = self._pread_blk_range_plain(b0, cnt)
                 blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
                 p_disk = blks["pos"].reshape(-1)
                 nd = int(p_disk.size)
@@ -485,13 +657,24 @@ class GroupL4Archive:
 
         blk_raw = blks.tobytes()
         box_raw = boxes.tobytes()
-        if self._layer_cipher is not None:
-            blk_raw = self._layer_cipher.encrypt_records("blk", self._n_blocks, blk_raw, self._blk_bytes)
-            box_raw = self._layer_cipher.encrypt_records("box", self._n_blocks, box_raw, self._box_bytes)
-        blk_off = self._n_blocks * self._disk_blk_bytes
-        box_off = self._n_blocks * self._disk_box_bytes
-        _pwrite_all(self._blk_fd, blk_raw, blk_off)
-        _pwrite_all(self._box_fd, box_raw, box_off)
+        if self._base_readonly:
+            self._ensure_delta_files()
+            active_cipher = self._delta_layer_cipher
+        else:
+            active_cipher = self._layer_cipher
+        if active_cipher is not None:
+            blk_raw = active_cipher.encrypt_records("blk", self._n_blocks, blk_raw, self._blk_bytes)
+            box_raw = active_cipher.encrypt_records("box", self._n_blocks, box_raw, self._box_bytes)
+        blk_raw = self._pad_blk_records(blk_raw, nb)
+        if self._base_readonly:
+            local_b = self._n_blocks - self._base_n_blocks
+            _pwrite_all(self._delta_blk_fd, blk_raw, local_b * self._disk_blk_bytes)
+            _pwrite_all(self._delta_box_fd, box_raw, local_b * self._disk_box_bytes)
+        else:
+            blk_off = self._n_blocks * self._disk_blk_bytes
+            box_off = self._n_blocks * self._disk_box_bytes
+            _pwrite_all(self._blk_fd, blk_raw, blk_off)
+            _pwrite_all(self._box_fd, box_raw, box_off)
         self._n_blocks += nb
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
@@ -508,20 +691,14 @@ class GroupL4Archive:
                 s0 = i
         runs.append((s0, nb, int(blk_ids[s0]), int(blk_ids[nb - 1]) + 1))
 
-        bsz = self._disk_blk_bytes
-        plain_bsz = self._blk_bytes
-        lcipher = self._layer_cipher
-        fd = self._blk_fd
         out = np.empty((nb,), dtype=self._blk_dtype)
 
         if len(runs) <= 4:
             read_bytes = 0
             for os0, os1, bl, bh in runs:
                 cnt = bh - bl
-                raw = _pread_all(fd, cnt * bsz, bl * bsz)
-                read_bytes += len(raw)
-                if lcipher is not None:
-                    raw = lcipher.decrypt_records("blk", bl, raw, plain_bsz)
+                raw, rb = self._pread_blk_range_plain(bl, cnt)
+                read_bytes += rb
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
             return out, read_bytes
 
@@ -530,15 +707,13 @@ class GroupL4Archive:
         step = (len(runs) + n_w - 1) // n_w
 
         def _worker(sub_runs: list[tuple[int, int, int, int]]) -> int:
-            rb = 0
+            rb_sum = 0
             for os0, os1, bl, bh in sub_runs:
                 cnt = bh - bl
-                raw = _pread_all(fd, cnt * bsz, bl * bsz)
-                rb += len(raw)
-                if lcipher is not None:
-                    raw = lcipher.decrypt_records("blk", bl, raw, plain_bsz)
+                raw, rb = self._pread_blk_range_plain(bl, cnt)
+                rb_sum += rb
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
-            return rb
+            return rb_sum
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
         concurrent.futures.wait(futs)
@@ -675,15 +850,30 @@ class GroupL4Archive:
         self._n_blocks = new_nb
         self._tail_n = new_rem
         self.n_tok = n
-        if self._layer_cipher is not None and new_nb < old_nb:
-            self._layer_cipher.bump_epoch("blk", from_idx=new_nb)
-            self._layer_cipher.bump_epoch("box", from_idx=new_nb)
-        if getattr(self, "_owns_fds", True) and self._blk_fd >= 0 and self._box_fd >= 0 and new_nb < old_nb:
-            try:
-                os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
-                os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
-            except Exception:
-                pass
+        if new_nb < old_nb:
+            if not self._base_readonly and self._layer_cipher is not None:
+                self._layer_cipher.bump_epoch("blk", from_idx=new_nb)
+                self._layer_cipher.bump_epoch("box", from_idx=new_nb)
+            elif self._base_readonly and self._delta_layer_cipher is not None:
+                self._delta_layer_cipher.bump_epoch("blk", from_idx=new_nb)
+                self._delta_layer_cipher.bump_epoch("box", from_idx=new_nb)
+        if not self._base_readonly:
+            if getattr(self, "_owns_fds", True) and self._blk_fd >= 0 and self._box_fd >= 0 and new_nb < old_nb:
+                try:
+                    os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
+                    os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
+                except Exception:
+                    pass
+        else:
+            if self._n_blocks < self._base_n_blocks:
+                self._base_n_blocks = self._n_blocks
+            delta_nb = max(0, self._n_blocks - self._base_n_blocks)
+            if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+                try:
+                    os.ftruncate(self._delta_blk_fd, delta_nb * self._disk_blk_bytes)
+                    os.ftruncate(self._delta_box_fd, delta_nb * self._disk_box_bytes)
+                except Exception:
+                    pass
 
         if n == 0:
             self._sorted = True
@@ -787,10 +977,8 @@ class GroupL4Archive:
         for b0 in range(0, nb, chunk_blocks):
             b1 = min(b0 + chunk_blocks, nb)
             cnt = b1 - b0
-            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
-            box_bytes_read += len(raw)
-            if self._layer_cipher is not None:
-                raw = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes)
+            raw, rb = self._pread_box_range_plain(b0, cnt)
+            box_bytes_read += rb
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
             bmin_np = boxes["bmin"].astype(np.float32)
             bmax_np = boxes["bmax"].astype(np.float32)
@@ -893,10 +1081,8 @@ class GroupL4Archive:
         for b0 in range(0, nb, chunk_blocks):
             b1 = min(b0 + chunk_blocks, nb)
             cnt = b1 - b0
-            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
-            box_bytes_read += len(raw)
-            if self._layer_cipher is not None:
-                raw = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes)
+            raw, rb = self._pread_box_range_plain(b0, cnt)
+            box_bytes_read += rb
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
             bmin_np = boxes["bmin"].astype(np.float32)
             bmax_np = boxes["bmax"].astype(np.float32)
@@ -1854,9 +2040,7 @@ class GroupL4Archive:
             for b0 in range(0, self._n_blocks, chunk_blks):
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
-                raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
-                if self._layer_cipher is not None:
-                    raw = self._layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
+                raw, _ = self._pread_blk_range_plain(b0, cnt)
                 blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
                 out.update(blks["pos"].reshape(-1).tolist())
         if self._tail_n > 0:

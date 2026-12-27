@@ -267,23 +267,34 @@ def _l2_norm(x: mx.array, eps: float = 1e-12) -> mx.array:
 
 
 def extract_rope_inv_freq(rope_module: Any, d_h: int, fallback_base: float = 1000000.0) -> mx.array:
-    """Extract exact inverse-RoPE angular frequencies (d_h/2,) from nn.RoPE or Llama3RoPE."""
+    """Extract exact inverse-RoPE angular frequencies (rope_dim/2,) from nn.RoPE, partial RoPE, or Llama3RoPE."""
     if hasattr(rope_module, "_freqs") and rope_module._freqs is not None:
         return (1.0 / rope_module._freqs.astype(mx.float32))
+    r_dims = int(getattr(rope_module, "dims", d_h) or d_h)
+    r_dims = max(2, min(r_dims, int(d_h)))
     base = float(getattr(rope_module, "base", fallback_base))
-    return 1.0 / (base ** (mx.arange(0, d_h, 2, dtype=mx.float32) / float(d_h)))
+    return 1.0 / (base ** (mx.arange(0, r_dims, 2, dtype=mx.float32) / float(r_dims)))
 
 
 def _inverse_rope(k_rot: mx.array, pos: mx.array, inv_freq: mx.array) -> mx.array:
-    """Zero-memory exact inverse NeoX RoPE. k_rot: (M, d), pos: (M,), inv_freq: (d/2,)."""
-    d = k_rot.shape[-1]
-    half = d // 2
+    """Zero-memory exact inverse NeoX RoPE (full OR partial RoPE).
+
+    Accepts `k_rot` of shape `(..., M, d)`, `pos` of shape `(M,)`, and `inv_freq` of shape `(rope_dim/2,)`.
+    """
+    d = int(k_rot.shape[-1])
+    half = int(inv_freq.shape[0])
+    rope_dim = half * 2
     p = mx.maximum(pos.astype(mx.float32), 0.0)
-    angles = p[:, None] * inv_freq[None, :]
+    angles = p[:, None] * inv_freq[None, :]  # (M, half)
+    if k_rot.ndim == 3:
+        angles = angles[None, :, :]
     cos = mx.cos(angles)
     sin = mx.sin(angles)
-    y1, y2 = k_rot[..., :half], k_rot[..., half:]
-    return mx.concatenate([y1 * cos + y2 * sin, y2 * cos - y1 * sin], axis=-1)
+    y1, y2 = k_rot[..., :half], k_rot[..., half:rope_dim]
+    rot_part = mx.concatenate([y1 * cos + y2 * sin, y2 * cos - y1 * sin], axis=-1)
+    if rope_dim < d:
+        return mx.concatenate([rot_part, k_rot[..., rope_dim:]], axis=-1)
+    return rot_part
 
 
 def _span_max_pool_1d(x: mx.array, k: int, right_decay: float = 0.05) -> mx.array:
@@ -454,6 +465,7 @@ class X0LayerState:
                             disk_path=(Path(ddir) / f"L{layer_idx:02d}_g{g:02d}") if ddir is not None else None,
                             box_block_size=bbsz,
                             box_top_blocks=btblks,
+                            sector_align=bool(getattr(cfg.l4_cfg, "sector_align", False)),
                             _session_cipher=l4_sc,
                             _layer_cipher=l4_sc.for_layer(cid) if l4_sc is not None else None,
                             cipher_layer_id=cid,
@@ -1172,11 +1184,7 @@ class X0LayerState:
                 m_take = min(n_comb, n_exit + look_extra)
                 k_rot_sub = comb_k[:, :m_take, :].astype(mx.float32)
                 p_sub = comb_pos[:m_take]
-                angles = mx.maximum(p_sub.astype(mx.float32), 0.0)[None, :, None] * self._inv_freq[None, None, :]
-                cos_a, sin_a = mx.cos(angles), mx.sin(angles)
-                half = d // 2
-                y1, y2 = k_rot_sub[..., :half], k_rot_sub[..., half:]
-                k_raw_sub = mx.concatenate([y1 * cos_a + y2 * sin_a, y2 * cos_a - y1 * sin_a], axis=-1)
+                k_raw_sub = _inverse_rope(k_rot_sub, p_sub, self._inv_freq)
                 v_sub = comb_v[:, :m_take, :].astype(mx.float32)
                 n_score = min(m_take, n_exit + max(0, self.cfg.span_pool_k - 1))
                 if self.prev_exit_k is not None:
@@ -1797,10 +1805,7 @@ class PalimpsestMLXModel:
                     # Populate L2_ep for non-L4 groups using the learned zero-state admission gate (keeps 100% groups strong!)
                     if has_non_l4_ep and st.use_gate_v2:
                         p_sub = mx.arange(b0, b1, dtype=mx.int32)
-                        angles = p_sub.astype(mx.float32)[None, :, None] * st._inv_freq[None, None, :]
-                        cos_a, sin_a = mx.cos(angles), mx.sin(angles)
-                        half = self.d_h // 2
-                        k_raw_sub = mx.concatenate([kf[..., :half] * cos_a + kf[..., half:] * sin_a, kf[..., half:] * cos_a - kf[..., :half] * sin_a], axis=-1)
+                        k_raw_sub = _inverse_rope(kf, p_sub, st._inv_freq)
                         feats_v2 = build_l1_exit_features(k_raw_sub, vf, b1 - b0)
                         sc_v2 = st.params.adm_gate.score(feats_v2)  # (G, b1-b0)
                         for g in range(self.n_kv):

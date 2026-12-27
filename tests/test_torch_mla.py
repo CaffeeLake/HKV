@@ -1794,3 +1794,184 @@ def test_torch_mla_prefetch_packed_int8_and_resume_forwarding(tmp_path: Path) ->
         assert len(set(ages)) > 1, f"Reloaded mid-decode MLA session stayed lock-step: {ages}"
     finally:
         reloaded.close()
+
+
+def test_torch_mla_sbox_soundness_and_io_reduction(tmp_path: Path) -> None:
+    """Verify Level-2 Super-Box (.mla.sbox) has ZERO upper-bound violations vs Level-1 .box
+    and vs exact dequantized tokens, preserves needle recall & multi-query causality, and slashes NVMe I/O."""
+    torch.manual_seed(2026)
+    d_c, d_pe, H, B, S = 64, 16, 4, 8, 8
+    sink, hot_window = 8, 16
+    # 512 L1 blocks = 4,096 cold tokens + 24 sink/hot = 4,120 tokens -> 64 Super-Boxes!
+    n_blks = 512
+    T = sink + hot_window + n_blks * B
+    needle_pos = sink + 211 * B + 7  # cross-block boundary!
+
+    needle_c = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+    needle_pe = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+    c_all = torch.randn((T, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+    c_all[needle_pos] = needle_c * 1.8
+    pe_all[needle_pos] = needle_pe * 1.8
+
+    q_abs = torch.randn((H, 1, d_c), dtype=torch.float32)
+    q_pe = torch.randn((H, 1, d_pe), dtype=torch.float32)
+    q_abs[0, 0] = needle_c
+    q_pe[0, 0] = needle_pe
+
+    with TorchHorizonMLACache(
+        d_c, d_pe, sink=sink, hot_window=hot_window, device="cpu", dtype=torch.float32,
+        disk_path=tmp_path / "flat_cache", box_block_size=B, box_top_blocks=8,
+        k_per_query=4, top_tokens=32, max_l4_tokens=128, max_cand_blocks=16,
+        sbox_size=0,
+    ) as c_flat, TorchHorizonMLACache(
+        d_c, d_pe, sink=sink, hot_window=hot_window, device="cpu", dtype=torch.float32,
+        disk_path=tmp_path / "sbox_cache", box_block_size=B, box_top_blocks=8,
+        k_per_query=4, top_tokens=32, max_l4_tokens=128, max_cand_blocks=16,
+        sbox_size=S, sbox_top_superboxes=16,
+    ) as c_sbox:
+        c_flat.update(c_all, pe_all)
+        c_sbox.update(c_all, pe_all)
+        assert c_sbox.n_sboxes == n_blks // S
+        assert c_sbox.sbox_disk_bytes() == (n_blks // S) * c_sbox._disk_box_bytes
+
+        # 1. Mathematical soundness: UB_sbox(q, g) >= max_{b in g} UB_box(q, b) for ALL (q, g)!
+        ub_l1 = c_sbox.compute_box_upper_bounds(q_abs[:, 0], q_pe[:, 0])
+        ub_l2 = c_sbox.compute_sbox_upper_bounds(q_abs[:, 0], q_pe[:, 0])
+        assert ub_l2.shape == (H, n_blks // S)
+        ub_l1_grp_max = ub_l1.reshape(H, n_blks // S, S).max(axis=-1)
+        assert np.all(ub_l2 + 1e-4 >= ub_l1_grp_max), (
+            f"Super-Box UB violated L1 Box UB by {float((ub_l1_grp_max - ub_l2).max())}"
+        )
+
+        # 2. Needle recall + real NVMe box-index I/O reduction (> 2x on 512 blocks, > 7x on 610K!)
+        _, _, pos_flat = c_flat.fetch_active_latents(q_abs, q_pe, return_positions=True)
+        _, _, pos_sbox = c_sbox.fetch_active_latents(q_abs, q_pe, return_positions=True)
+        assert needle_pos in set(pos_flat.tolist())
+        assert needle_pos in set(pos_sbox.tolist())
+        flat_io = int(c_flat.last_query_stats["nvme_box_bytes_read"])
+        sbox_io = int(c_sbox.last_query_stats["nvme_box_bytes_read"])
+        assert sbox_io < flat_io * 0.5, f"Expected >2x NVMe index I/O reduction: sbox={sbox_io} vs flat={flat_io}"
+
+        # 3. Strict L_q > 1 causal isolation through 2-stage Super-Box retrieval (identical query-0 cold keys!)
+        q2_a = torch.cat([q_abs, q_abs], dim=1)
+        p2_a = torch.cat([q_pe, q_pe], dim=1)
+        q2_b = torch.cat([q_abs, torch.randn_like(q_abs) * 5.0], dim=1)
+        p2_b = torch.cat([q_pe, torch.randn_like(q_pe) * 5.0], dim=1)
+        ka, pa, pos_a, mask_a = c_sbox.fetch_active_latents(
+            q2_a, p2_a, torch.zeros((2, d_c)), torch.zeros((2, d_pe)), return_positions=True, return_mask=True
+        )
+        ya = torch_mla_absorbed_attention(q2_a, p2_a, ka, pa, scale=0.1, mask="causal")
+        kb, pb, pos_b, mask_b = c_sbox.fetch_active_latents(
+            q2_b, p2_b, torch.zeros((2, d_c)), torch.zeros((2, d_pe)), return_positions=True, return_mask=True
+        )
+        yb = torch_mla_absorbed_attention(q2_b, p2_b, kb, pb, scale=0.1, mask="causal")
+        assert pos_a[mask_a[0]].tolist() == pos_b[mask_b[0]].tolist(), "Query-0 active keys changed when query-1 changed!"
+        assert float((ya[:, :1] - yb[:, :1]).abs().max().item()) < 1e-5
+
+
+def test_torch_mla_sbox_encrypted_persistence_delta_truncate_and_resident_modes(tmp_path: Path) -> None:
+    """Verify encrypted + plaintext .mla.sbox across save, resume, delta appends, deep truncate,
+    resident RAM/GPU index modes, and legacy v0.2/v0.3 session load without .mla.sbox."""
+    import json
+
+    torch.manual_seed(99)
+    d_c, d_pe, H, B, S = 32, 16, 2, 8, 4
+    sink, hot_window = 4, 8
+    # Unaligned block count (35 blocks = 8 full superboxes + 3 trailing L1 boxes!) to exercise tail loading!
+    T = sink + hot_window + 35 * B + 3
+    key = bytes(range(32))
+    c_all = torch.randn((T, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+    needle_pos = sink + 14 * B + 2
+    nc = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+    npe = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+    c_all[needle_pos] = nc * 2.0
+    pe_all[needle_pos] = npe * 2.0
+    qa = torch.stack([nc, torch.randn((d_c,))], dim=0).unsqueeze(1)
+    qp = torch.stack([npe, torch.randn((d_pe,))], dim=0).unsqueeze(1)
+
+    enc_dir = tmp_path / "enc_sbox_sess"
+    with TorchHorizonMLACache(
+        d_c, d_pe, sink=sink, hot_window=hot_window, device="cpu", dtype=torch.float32,
+        disk_path=enc_dir / "layer_000", box_block_size=B, box_top_blocks=6,
+        k_per_query=4, top_tokens=16, max_l4_tokens=64, max_cand_blocks=12,
+        sbox_size=S, sbox_top_superboxes=4, encrypt_l4=True, encryption_key=key,
+        unlink_on_close=False,
+    ) as c:
+        c.update(c_all, pe_all)
+        assert c.n_blocks == 35 and c.n_sboxes == 8
+        c.save_session(enc_dir)
+        assert (enc_dir / "layer_000.mla.sbox").exists()
+
+    # Resume in `box_index_mode="ram"` -> honest host_bytes() + 0 NVMe index reads on 2nd query + delta append crossing S!
+    with TorchHorizonMLACache.load_session(
+        enc_dir, device="cpu", encryption_key=key, box_index_mode="ram", sbox_top_superboxes=4
+    ) as r_ram:
+        assert r_ram.n_sboxes == 8 and r_ram.box_index_mode == "ram"
+        _, _, pos1 = r_ram.fetch_active_latents(qa, qp, return_positions=True)
+        assert needle_pos in set(pos1.tolist())
+        assert r_ram.resident_index_bytes() == 8 * r_ram._box_bytes
+        assert r_ram.host_bytes() >= r_ram.resident_index_bytes()
+
+        # Second query hits warm RAM super-box index (reads ONLY Stage-1b surviving L1 .box spans, 0 .sbox NVMe!)
+        r_ram._dec_c = None
+        _, _, pos2 = r_ram.fetch_active_latents(qa, qp, return_positions=True)
+        assert needle_pos in set(pos2.tolist())
+
+        # Append 48 more tokens (6 more L1 blocks -> crosses trailing 3 + 6 = 9 -> 2 new delta super-boxes!)
+        extra_c = torch.randn((48, d_c), dtype=torch.float32)
+        extra_pe = torch.randn((48, d_pe), dtype=torch.float32)
+        r_ram.update(extra_c, extra_pe)
+        assert r_ram.n_blocks == 41 and r_ram.n_sboxes == 10
+
+        # Deep truncate back across super-box boundary + re-append + verify encrypted anti-rollback still passes!
+        r_ram.truncate(sink + hot_window + 22 * B)
+        assert r_ram.n_blocks == 22 and r_ram.n_sboxes == 5
+        r_ram.update(torch.randn((64, d_c)), torch.randn((64, d_pe)))
+        assert r_ram.n_blocks == 30 and r_ram.n_sboxes == 7
+        r_ram._dec_c = None
+        _, _, pos3 = r_ram.fetch_active_latents(qa, qp, return_positions=True)
+        assert needle_pos in set(pos3.tolist())
+
+        # Re-save delta-modified encrypted session to a fresh directory and reload!
+        resaved = tmp_path / "enc_sbox_resaved"
+        r_ram.save_session(resaved, encryption_key=key)
+
+    with TorchHorizonMLACache.load_session(resaved, device="cpu", encryption_key=key, box_index_mode="gpu") as r_gpu:
+        assert r_gpu.n_blocks == 30 and r_gpu.n_sboxes == 7
+        r_gpu._dec_c = None
+        _, _, pos4 = r_gpu.fetch_active_latents(qa, qp, return_positions=True)
+        assert needle_pos in set(pos4.tolist())
+        assert r_gpu.resident_index_bytes() > 0
+        assert r_gpu.gpu_kv_bytes() >= r_gpu.hot_kv_bytes() + r_gpu.resident_index_bytes()
+
+    # Tamper with encrypted .mla.sbox -> MUST fail closed with L4IntegrityError!
+    from horizonkv.crypto import L4IntegrityError
+
+    sbox_path = enc_dir / "layer_000.mla.sbox"
+    orig_bytes = bytearray(sbox_path.read_bytes())
+    orig_bytes[10] ^= 0xFF
+    sbox_path.write_bytes(bytes(orig_bytes))
+    with TorchHorizonMLACache.load_session(enc_dir, device="cpu", encryption_key=key, sbox_top_superboxes=4) as r_bad:
+        with pytest.raises(L4IntegrityError):
+            r_bad.fetch_active_latents(qa, qp, return_positions=True)
+
+    # Legacy v0.2/v0.3 compatibility: plaintext session without `sbox_file` in session_meta.json loads cleanly!
+    legacy_dir = tmp_path / "legacy_plain"
+    with TorchHorizonMLACache(
+        d_c, d_pe, sink=sink, hot_window=hot_window, device="cpu", dtype=torch.float32,
+        disk_path=legacy_dir / "layer_000", box_block_size=B, sbox_size=0, unlink_on_close=False,
+    ) as c_leg:
+        c_leg.update(c_all, pe_all)
+        c_leg.save_session(legacy_dir)
+    meta_p = legacy_dir / "session_meta.json"
+    env = json.loads(meta_p.read_text())
+    env["layer"].pop("sbox_file", None)
+    env["layer"].pop("sbox_size", None)
+    env["layer"].pop("n_sboxes", None)
+    meta_p.write_text(json.dumps(env, indent=2))
+    with TorchHorizonMLACache.load_session(legacy_dir, device="cpu") as r_leg:
+        assert r_leg.sbox_size == 0 and r_leg.n_sboxes == 0
+        _, _, pos_leg = r_leg.fetch_active_latents(qa, qp, return_positions=True)
+        assert needle_pos in set(pos_leg.tolist())
