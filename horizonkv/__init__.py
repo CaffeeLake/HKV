@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
