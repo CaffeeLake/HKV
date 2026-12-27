@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -58,6 +58,16 @@ try:
         prefill,
         save_session,
     )
+    from horizonkv.delta_softmax import (
+        HorizonDeltaSoftmaxAttention,
+        HorizonDeltaSoftmaxL4Cache,
+        delta_softmax_cache_stats,
+        is_delta_softmax_qwen35_attention,
+        load_delta_softmax_session,
+        make_delta_softmax_horizonkv_cache,
+        patch_delta_softmax_with_horizonkv,
+        save_delta_softmax_session,
+    )
     from horizonkv.gqa_cache import (
         HorizonGQAAttention,
         HorizonGQACache,
@@ -101,6 +111,14 @@ try:
         "HorizonMLAAttention",
         "HorizonGQACache",
         "HorizonGQAAttention",
+        "HorizonDeltaSoftmaxAttention",
+        "HorizonDeltaSoftmaxL4Cache",
+        "is_delta_softmax_qwen35_attention",
+        "patch_delta_softmax_with_horizonkv",
+        "make_delta_softmax_horizonkv_cache",
+        "save_delta_softmax_session",
+        "load_delta_softmax_session",
+        "delta_softmax_cache_stats",
         "mla_absorbed_attention",
         "patch_mla_with_horizonkv",
     ])

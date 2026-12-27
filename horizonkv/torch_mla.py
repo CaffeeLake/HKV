@@ -1825,6 +1825,42 @@ class TorchHorizonMLACache:
             return int(self._tail_n * self._tok_bytes) + extra
         return int(self._n_cold * self._tok_bytes) + self.resident_index_bytes()
 
+    def ram_archive_capacity_bytes(self) -> int:
+        """Exact allocated byte capacity of retained Host-RAM cold archive and index buffers."""
+        if self.is_disk:
+            extra = self.resident_index_bytes() if self.box_index_mode == "ram" else 0
+            return int(self._tail_n * self._tok_bytes) + extra
+        cap_tok = int(self._ram_cap * self._tok_bytes)
+        cap_box = int(len(self._ram_boxes) * self._box_bytes) if self._ram_boxes is not None else 0
+        cap_sbox = int(len(self._ram_sboxes) * self._box_bytes) if self._ram_sboxes is not None else 0
+        return cap_tok + cap_box + cap_sbox
+
+    def _ram_budget_active(self) -> bool:
+        return self._spill_disk_path is not None and self._ram_budget_bytes > 0
+
+    def _ram_index_capacity_bytes(self) -> int:
+        cap_box = int(len(self._ram_boxes) * self._box_bytes) if self._ram_boxes is not None else 0
+        cap_sbox = int(len(self._ram_sboxes) * self._box_bytes) if self._ram_sboxes is not None else 0
+        return cap_box + cap_sbox
+
+    def _est_lazy_ram_index_bytes(self, n_rows: int) -> int:
+        if self.box_top_blocks <= 0 or n_rows <= 0:
+            return 0
+        nb = int(n_rows) // self.box_block_size
+        nsb = (nb // self.sbox_size) if self.sbox_size > 1 else 0
+        return int((nb + nsb) * self._box_bytes)
+
+    def _can_retain_resident_ram_index(self, count: int) -> bool:
+        if self.box_index_mode != "ram":
+            return False
+        if self._ram_budget_bytes > 0 and (
+            self._box_index_mode_config == "auto" or self.tier_policy in ("auto", "ram_first")
+        ):
+            need_bytes = int(count) * self._box_bytes + int(self._tail_n) * self._tok_bytes
+            if need_bytes > self._ram_budget_bytes:
+                return False
+        return True
+
     def blk_disk_bytes(self) -> int:
         """Exact byte count of packed B-token blocks stored on NVMe (0 in RAM mode)."""
         if not self.is_disk:
@@ -1880,6 +1916,7 @@ class TorchHorizonMLACache:
             "resident_index_bytes": self.resident_index_bytes(),
             "gpu_kv_bytes": self.gpu_kv_bytes(),
             "host_bytes": self.host_bytes(),
+            "ram_archive_capacity_bytes": self.ram_archive_capacity_bytes(),
             "blk_disk_bytes": self.blk_disk_bytes(),
             "box_disk_bytes": self.box_disk_bytes(),
             "sbox_disk_bytes": self.sbox_disk_bytes(),
@@ -1890,12 +1927,28 @@ class TorchHorizonMLACache:
     # Internal RAM / NVMe cold-block storage
     # ------------------------------------------------------------------
 
-    def _ensure_ram_cap(self, need: int) -> None:
+    def _ensure_ram_cap(self, need: int, *, exact: bool = False) -> None:
         if need <= self._ram_cap:
             return
-        new_cap = max(512, self._ram_cap * 2)
-        while new_cap < need:
-            new_cap *= 2
+        if exact:
+            new_cap = int(need)
+        else:
+            new_cap = max(512, self._ram_cap * 2)
+            while new_cap < need:
+                new_cap *= 2
+            if self._ram_budget_active():
+                # Reserve proportional capacity for lazy `.mla.box` + `.mla.sbox` RAM indexes so
+                # doubling never starves DC-Box pruning on subsequent queries within the budget.
+                eff_per_tok = float(self._tok_bytes) + float(self._box_bytes) / float(self.box_block_size)
+                if self.sbox_size > 1:
+                    eff_per_tok += float(self._box_bytes) / float(self.box_block_size * self.sbox_size)
+                max_tok_with_idx = int(self._ram_budget_bytes // eff_per_tok)
+                if need <= max_tok_with_idx:
+                    max_tok_cap = max_tok_with_idx
+                else:
+                    cur_idx_cap = self._ram_index_capacity_bytes()
+                    max_tok_cap = max(need, (self._ram_budget_bytes - cur_idx_cap) // self._tok_bytes)
+                new_cap = min(new_cap, max_tok_cap)
         c_t, c_np = _alloc_host_array((new_cap, self.d_c), torch.int8, pin_memory=self.pin_memory)
         pe_t, pe_np = _alloc_host_array((new_cap, self.d_pe), torch.int8, pin_memory=self.pin_memory)
         cs_t, cs_np = _alloc_host_array((new_cap,), torch.float16, pin_memory=self.pin_memory)
@@ -1921,7 +1974,14 @@ class TorchHorizonMLACache:
         if self.is_disk:
             return
         B = self.box_block_size
+        S = self.sbox_size
         nb = self._n_cold // B
+        n_sb_target = (nb // S) if S > 1 else 0
+        budget_rem_bytes: Optional[int] = (
+            max(0, self._ram_budget_bytes - self._ram_cap * self._tok_bytes)
+            if self._ram_budget_active()
+            else None
+        )
         if nb < self._ram_boxes_n:
             self._ram_boxes_n = nb
         if nb > self._ram_boxes_n:
@@ -1929,6 +1989,10 @@ class TorchHorizonMLACache:
                 new_cap = max(256, (len(self._ram_boxes) * 2) if self._ram_boxes is not None else 256)
                 while new_cap < nb:
                     new_cap *= 2
+                if budget_rem_bytes is not None:
+                    cur_sbox_slots = max(n_sb_target, len(self._ram_sboxes) if self._ram_sboxes is not None else 0)
+                    max_box_slots = max(nb, (budget_rem_bytes - cur_sbox_slots * self._box_bytes) // self._box_bytes)
+                    new_cap = min(new_cap, max_box_slots)
                 arr = np.empty((new_cap,), dtype=self._box_dtype)
                 if self._ram_boxes_n > 0 and self._ram_boxes is not None:
                     arr[: self._ram_boxes_n] = self._ram_boxes[: self._ram_boxes_n]
@@ -1957,9 +2021,8 @@ class TorchHorizonMLACache:
                 b0 = b1
             self._ram_boxes_n = nb
 
-        S = self.sbox_size
         if S > 1:
-            n_sb = nb // S
+            n_sb = n_sb_target
             if n_sb < self._ram_sboxes_n:
                 self._ram_sboxes_n = n_sb
             if n_sb > self._ram_sboxes_n:
@@ -1967,6 +2030,10 @@ class TorchHorizonMLACache:
                     new_cap = max(64, (len(self._ram_sboxes) * 2) if self._ram_sboxes is not None else 64)
                     while new_cap < n_sb:
                         new_cap *= 2
+                    if budget_rem_bytes is not None:
+                        box_cap_bytes = (len(self._ram_boxes) if self._ram_boxes is not None else 0) * self._box_bytes
+                        max_sb_slots = max(n_sb, (budget_rem_bytes - box_cap_bytes) // self._box_bytes)
+                        new_cap = min(new_cap, max_sb_slots)
                     sarr = np.empty((new_cap,), dtype=self._box_dtype)
                     if self._ram_sboxes_n > 0 and self._ram_sboxes is not None:
                         sarr[: self._ram_sboxes_n] = self._ram_sboxes[: self._ram_sboxes_n]
@@ -2530,11 +2597,13 @@ class TorchHorizonMLACache:
 
         # Adapt Stage-1 box/sbox index residency to the Host RAM budget (unless GPU index forced)
         if self._box_index_mode_config != "gpu":
-            est_blocks = (n_existing + max(0, int(incoming_tokens))) // B
+            tot_est = n_existing + max(0, int(incoming_tokens))
+            est_blocks = tot_est // B
+            est_tail = tot_est % B
             has_sbox = self._has_sbox_active() and self.sbox_size > 1
             est_sboxes = (est_blocks // self.sbox_size) if has_sbox else 0
             est_idx_cnt = est_sboxes if (has_sbox and est_sboxes > 0) else est_blocks
-            est_idx_bytes = est_idx_cnt * self._box_bytes
+            est_idx_bytes = est_idx_cnt * self._box_bytes + est_tail * self._tok_bytes
             if self._ram_budget_bytes > 0 and est_idx_bytes <= self._ram_budget_bytes:
                 self.box_index_mode = "ram"
             else:
@@ -2556,14 +2625,17 @@ class TorchHorizonMLACache:
         p_1 = pos_i32.reshape(-1).astype(np.int32, copy=False)
 
         if not self.is_disk:
+            new_n = self._n_cold + m
+            req_tok_bytes = max(self._ram_cap, new_n) * self._tok_bytes
+            req_cap_bytes = req_tok_bytes + self._ram_index_capacity_bytes()
             if (
                 self._spill_disk_path is not None
-                and self.host_bytes() + m * self._tok_bytes > self._ram_budget_bytes
+                and req_cap_bytes > self._ram_budget_bytes
             ):
                 self._spill_ram_to_disk(incoming_tokens=m)
             else:
-                self._ensure_ram_cap(self._n_cold + m)
-                s0, s1 = self._n_cold, self._n_cold + m
+                self._ensure_ram_cap(new_n)
+                s0, s1 = self._n_cold, new_n
                 self._ram_c[s0:s1] = c_i8
                 self._ram_pe[s0:s1] = pe_i8
                 self._ram_cs[s0:s1] = cs_1
@@ -3073,6 +3145,33 @@ class TorchHorizonMLACache:
         row_max = np.where(np.isfinite(row_max), row_max, 0.0)
         return av - row_max, ai
 
+    def _width_debiased_ub_cpu(
+        self,
+        qc_np: np.ndarray,
+        qp_np: np.ndarray,
+        ub: np.ndarray,
+        raw_boxes: bytes | memoryview | np.ndarray,
+        cnt: int,
+    ) -> np.ndarray:
+        """Compute analytical width-debiased upper bound `UB(q, b) - E_q[R(q, b)]` for Stage-1a Super-Boxes.
+
+        Cancels uniform coordinate-box scale inflation across 128-token Super-Boxes while preserving
+        directional needle alignment with zero extra disk bytes.
+        """
+        if cnt <= 0:
+            return ub
+        boxes = np.frombuffer(raw_boxes, dtype=self._box_dtype, count=cnt)
+        hw_c = (
+            boxes["c_max"].astype(np.float32) - boxes["c_min"].astype(np.float32)
+        ).mean(axis=1) * boxes["c_scale"].astype(np.float32)
+        hw_p = (
+            boxes["pe_max"].astype(np.float32) - boxes["pe_min"].astype(np.float32)
+        ).mean(axis=1) * boxes["pe_scale"].astype(np.float32)
+        l1_qc = np.abs(qc_np).sum(axis=1)
+        l1_qp = np.abs(qp_np).sum(axis=1)
+        exp_r = np.float32(0.5) * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+        return ub - exp_r
+
     def _scan_index_topk(
         self,
         kind: str,  # "sbox" | "box"
@@ -3083,7 +3182,12 @@ class TorchHorizonMLACache:
         k_mid: int,
         chunk_blocks: int = 16384,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
-        """Scan `count` packed boxes/sboxes (resident GPU/RAM or streaming NVMe + Zig SIMD) for top UB & mid."""
+        """Scan `count` packed boxes/sboxes (resident GPU/RAM or streaming NVMe + Zig SIMD) for top UB & alt channel.
+
+        For Level-1 `.mla.box` (`kind='box'`), Channel 2 is Midpoint.
+        For Level-2 `.mla.sbox` (`kind='sbox'`), Channel 2 is Width-Debiased UB (`UB - E[R]`),
+        which eliminates 128-token Super-Box scale inflation while preserving 100% disk compatibility.
+        """
         scan_dev = self._resolve_box_scan_device()
         xsz = self._box_bytes
         disk_xsz = self._disk_box_bytes
@@ -3093,6 +3197,11 @@ class TorchHorizonMLACache:
         top_ub_i: list[np.ndarray] = []
         top_md_v: list[np.ndarray] = []
         top_md_i: list[np.ndarray] = []
+        use_deb = kind == "sbox"
+
+        can_ram_res = self._can_retain_resident_ram_index(count)
+        if self.box_index_mode == "ram" and not can_ram_res:
+            self._invalidate_resident_index()
 
         # Path 1: GPU-resident index (`box_index_mode == "gpu"`, 0 NVMe + 0 PCIe after warm-up!)
         if self.box_index_mode == "gpu":
@@ -3108,6 +3217,8 @@ class TorchHorizonMLACache:
             qp_pos, qp_neg = torch.clamp(qp, min=0.0), torch.clamp(qp, max=0.0)
             qc_norm = _safe_margin_l2_norm(qc)
             qp_norm = _safe_margin_l2_norm(qp)
+            l1_qc = qc.abs().sum(dim=1) if use_deb else None
+            l1_qp = qp.abs().sum(dim=1) if use_deb else None
             c_dc = float((self.d_c + 4) * (2.0 ** -22))
             c_dp = float((self.d_pe + 4) * (2.0 ** -22))
 
@@ -3127,23 +3238,29 @@ class TorchHorizonMLACache:
                     + c_dp * (qp_norm[:, None] * pe_abs_all[b0:b1][None, :])
                 ).to(torch.float32)
                 ub = ub_c + ub_p + ub_margin
-                mid = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
-                    qp, (0.5 * (pe_min + pe_max)).T
-                ) * ps[None, :]
+                if use_deb:
+                    assert l1_qc is not None and l1_qp is not None
+                    hw_c = (c_max - c_min).mean(dim=1) * cs
+                    hw_p = (pe_max - pe_min).mean(dim=1) * ps
+                    alt = ub - 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                else:
+                    alt = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
+                        qp, (0.5 * (pe_min + pe_max)).T
+                    ) * ps[None, :]
                 ku_c, km_c = min(k_ub, cnt), min(k_mid, cnt)
                 if ku_c >= cnt:
                     vu, iu = ub, torch.arange(cnt, device=dev, dtype=torch.int32)[None, :].expand_as(ub)
                 else:
                     vu, iu = torch.topk(ub, k=ku_c, dim=1, largest=True, sorted=False)
                 if km_c >= cnt:
-                    vm, im = mid, torch.arange(cnt, device=dev, dtype=torch.int32)[None, :].expand_as(mid)
+                    vm, im = alt, torch.arange(cnt, device=dev, dtype=torch.int32)[None, :].expand_as(alt)
                 else:
-                    vm, im = torch.topk(mid, k=km_c, dim=1, largest=True, sorted=False)
+                    vm, im = torch.topk(alt, k=km_c, dim=1, largest=True, sorted=False)
                 top_ub_v.append(vu.cpu().numpy())
                 top_ub_i.append(iu.to(torch.int32).cpu().numpy() + b0)
                 top_md_v.append(vm.cpu().numpy())
                 top_md_i.append(im.to(torch.int32).cpu().numpy() + b0)
-        elif self.box_index_mode == "ram" and scan_dev.type == "cpu":
+        elif can_ram_res and scan_dev.type == "cpu":
             # Path 2: RAM-resident index + zero-unpack Zig SIMD scoring (0 NVMe after warm-up!)
             nvme_sync, _ = self._ensure_resident_index(kind, count)
             nvme_bytes += nvme_sync
@@ -3155,8 +3272,9 @@ class TorchHorizonMLACache:
                 cnt = b1 - b0
                 raw_slice = self._res_ram_buf[b0 * xsz : b1 * xsz]
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw_slice, cnt)
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw_slice, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, k_ub, offset=b0)
-                vm, im = self._topk_2d_np(mid, k_mid, offset=b0)
+                vm, im = self._topk_2d_np(alt, k_mid, offset=b0)
                 top_ub_v.append(vu)
                 top_ub_i.append(iu)
                 top_md_v.append(vm)
@@ -3171,8 +3289,9 @@ class TorchHorizonMLACache:
                 raw = self._pread_sbox_range(b0, cnt) if kind == "sbox" else self._pread_box_range(b0, cnt)
                 nvme_bytes += cnt * disk_xsz
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw, cnt)
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, k_ub, offset=b0)
-                vm, im = self._topk_2d_np(mid, k_mid, offset=b0)
+                vm, im = self._topk_2d_np(alt, k_mid, offset=b0)
                 top_ub_v.append(vu)
                 top_ub_i.append(iu)
                 top_md_v.append(vm)
@@ -3180,7 +3299,7 @@ class TorchHorizonMLACache:
         else:
             # Path 4: Explicit GPU scan (`box_scan_device="cuda"` / `"mps"`), optional RAM source
             ram_src: Optional[np.ndarray] = None
-            if self.box_index_mode == "ram":
+            if can_ram_res:
                 nvme_sync, _ = self._ensure_resident_index(kind, count)
                 nvme_bytes += nvme_sync
                 ram_src = self._res_ram_buf
@@ -3192,6 +3311,8 @@ class TorchHorizonMLACache:
             norm_dt = _margin_norm_dtype(scan_dev)
             qc_norm = _safe_margin_l2_norm(qc)
             qp_norm = _safe_margin_l2_norm(qp)
+            l1_qc = qc.abs().sum(dim=1) if use_deb else None
+            l1_qp = qp.abs().sum(dim=1) if use_deb else None
             c_dc = float((self.d_c + 4) * (2.0 ** -22))
             c_dp = float((self.d_pe + 4) * (2.0 ** -22))
 
@@ -3223,9 +3344,15 @@ class TorchHorizonMLACache:
                     + c_dp * (qp_norm[:, None] * pe_abs_norm[None, :])
                 ).to(torch.float32)
                 ub = ub_c + ub_p + ub_margin
-                mid = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
-                    qp, (0.5 * (pe_min + pe_max)).T
-                ) * ps[None, :]
+                if use_deb:
+                    assert l1_qc is not None and l1_qp is not None
+                    hw_c = (c_max - c_min).mean(dim=1) * cs
+                    hw_p = (pe_max - pe_min).mean(dim=1) * ps
+                    alt = ub - 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                else:
+                    alt = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
+                        qp, (0.5 * (pe_min + pe_max)).T
+                    ) * ps[None, :]
 
                 ku_c, km_c = min(k_ub, cnt), min(k_mid, cnt)
                 if ku_c >= cnt:
@@ -3233,9 +3360,9 @@ class TorchHorizonMLACache:
                 else:
                     vu, iu = torch.topk(ub, k=ku_c, dim=1, largest=True, sorted=False)
                 if km_c >= cnt:
-                    vm, im = mid, torch.arange(cnt, device=scan_dev, dtype=torch.int32)[None, :].expand_as(mid)
+                    vm, im = alt, torch.arange(cnt, device=scan_dev, dtype=torch.int32)[None, :].expand_as(alt)
                 else:
-                    vm, im = torch.topk(mid, k=km_c, dim=1, largest=True, sorted=False)
+                    vm, im = torch.topk(alt, k=km_c, dim=1, largest=True, sorted=False)
                 top_ub_v.append(vu.cpu().numpy())
                 top_ub_i.append(iu.to(torch.int32).cpu().numpy() + b0)
                 top_md_v.append(vm.cpu().numpy())
@@ -3252,8 +3379,10 @@ class TorchHorizonMLACache:
         idx_m: np.ndarray,
         val_m: np.ndarray,
         cap: int,
+        *,
+        ub_to_alt_ratio: int = 7,
     ) -> np.ndarray:
-        """Per-head fair rank-interleaved union (3 UB ranks per 1 Mid rank) up to `cap`.
+        """Per-head fair rank-interleaved union (`ub_to_alt_ratio` UB ranks per 1 alt rank) up to `cap`.
 
         Prevents flat distractor heads with tiny score gaps from crowding out a sharp signal
         head's top-K Super-Boxes.
@@ -3275,9 +3404,9 @@ class TorchHorizonMLACache:
         seen: set[int] = set()
         ru = 0
         rm = 0
+        ratio = max(1, int(ub_to_alt_ratio))
         while len(picked) < cap and (ru < ku or rm < km):
-            # Take up to 7 UB ranks per 1 Mid rank so UB soundness dominates Super-Box survival
-            for _ in range(7):
+            for _ in range(ratio):
                 if ru >= ku or len(picked) >= cap:
                     break
                 for h in range(n_rows):
@@ -3324,7 +3453,7 @@ class TorchHorizonMLACache:
         S = self.sbox_size
         sbox_bytes_read = 0
         pcie_sbox_bytes = 0
-        if self.box_index_mode == "ram":
+        if self.box_index_mode == "ram" and self._can_retain_resident_ram_index(n_sb):
             nvme_sync, _ = self._ensure_resident_index("sbox", n_sb)
             sbox_bytes_read += nvme_sync
             assert self._res_ram_buf is not None
@@ -3488,26 +3617,27 @@ class TorchHorizonMLACache:
                 else:
                     union_sboxes = chunk_sboxes
             else:
-                k_sb_u = max(18, k_ub)
-                k_sb_m = max(4, k_mid // 2)
-                sb_nu, sb_iu, sb_nm, sb_im, sbox_bytes_read, pcie_sbox_bytes = self._scan_index_topk(
-                    "sbox", n_sb, q_nope_abs, q_pe, k_sb_u, k_sb_m, chunk_blocks=chunk_blocks
+                k_sb_u = max(24, k_ub)
+                k_sb_d = max(24, k_ub)
+                sb_nu, sb_iu, sb_nd, sb_id, sbox_bytes_read, pcie_sbox_bytes = self._scan_index_topk(
+                    "sbox", n_sb, q_nope_abs, q_pe, k_sb_u, k_sb_d, chunk_blocks=chunk_blocks
                 )
                 if n_queries > 1 and n_heads > 0:
                     per_q_sboxes = [
                         self._rank_interleave_cap(
                             sb_iu[t * n_heads : (t + 1) * n_heads],
                             sb_nu[t * n_heads : (t + 1) * n_heads],
-                            sb_im[t * n_heads : (t + 1) * n_heads],
-                            sb_nm[t * n_heads : (t + 1) * n_heads],
+                            sb_id[t * n_heads : (t + 1) * n_heads],
+                            sb_nd[t * n_heads : (t + 1) * n_heads],
                             eff_max_sboxes,
+                            ub_to_alt_ratio=1,
                         )
                         for t in range(n_queries)
                     ]
                     union_sboxes = np.unique(np.concatenate(per_q_sboxes)).astype(np.int32)
                 else:
                     union_sboxes = self._rank_interleave_cap(
-                        sb_iu, sb_nu, sb_im, sb_nm, eff_max_sboxes
+                        sb_iu, sb_nu, sb_id, sb_nd, eff_max_sboxes, ub_to_alt_ratio=1
                     )
 
             # Stage 1b: Selective QD=16 parallel NVMe read of ONLY surviving Level-1 .mla.box spans (+ tail blocks)
@@ -3631,7 +3761,9 @@ class TorchHorizonMLACache:
         qc_np = np.ascontiguousarray(q_nope_abs.detach().reshape(-1, self.d_c).to(device="cpu", dtype=torch.float32).numpy())
         qp_np = np.ascontiguousarray(q_pe.detach().reshape(-1, self.d_pe).to(device="cpu", dtype=torch.float32).numpy())
 
-        def _scan_ram_arr_topk(arr: np.ndarray, count: int, ku: int, km: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        def _scan_ram_arr_topk(
+            arr: np.ndarray, count: int, ku: int, km: int, *, use_deb: bool = False
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             tv_u: list[np.ndarray] = []
             ti_u: list[np.ndarray] = []
             tv_m: list[np.ndarray] = []
@@ -3641,8 +3773,9 @@ class TorchHorizonMLACache:
                 cnt = b1 - b0
                 raw_slice = memoryview(arr[b0:b1]).cast("B")
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw_slice, cnt)
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw_slice, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, ku, offset=b0)
-                vm, im = self._topk_2d_np(mid, km, offset=b0)
+                vm, im = self._topk_2d_np(alt, km, offset=b0)
                 tv_u.append(vu)
                 ti_u.append(iu)
                 tv_m.append(vm)
@@ -3701,23 +3834,28 @@ class TorchHorizonMLACache:
                 else:
                     union_sboxes = chunk_sboxes
             else:
-                k_sb_u = max(18, k_ub)
-                k_sb_m = max(4, k_mid // 2)
-                sb_nu, sb_iu, sb_nm, sb_im = _scan_ram_arr_topk(self._ram_sboxes, n_sb, k_sb_u, k_sb_m)
+                k_sb_u = max(24, k_ub)
+                k_sb_d = max(24, k_ub)
+                sb_nu, sb_iu, sb_nd, sb_id = _scan_ram_arr_topk(
+                    self._ram_sboxes, n_sb, k_sb_u, k_sb_d, use_deb=True
+                )
                 if n_queries > 1 and n_heads > 0:
                     per_q_sboxes = [
                         self._rank_interleave_cap(
                             sb_iu[t * n_heads : (t + 1) * n_heads],
                             sb_nu[t * n_heads : (t + 1) * n_heads],
-                            sb_im[t * n_heads : (t + 1) * n_heads],
-                            sb_nm[t * n_heads : (t + 1) * n_heads],
+                            sb_id[t * n_heads : (t + 1) * n_heads],
+                            sb_nd[t * n_heads : (t + 1) * n_heads],
                             eff_max_sboxes,
+                            ub_to_alt_ratio=1,
                         )
                         for t in range(n_queries)
                     ]
                     union_sboxes = np.unique(np.concatenate(per_q_sboxes)).astype(np.int32)
                 else:
-                    union_sboxes = self._rank_interleave_cap(sb_iu, sb_nu, sb_im, sb_nm, eff_max_sboxes)
+                    union_sboxes = self._rank_interleave_cap(
+                        sb_iu, sb_nu, sb_id, sb_nd, eff_max_sboxes, ub_to_alt_ratio=1
+                    )
 
             # Stage 1b: Gather surviving Level-1 boxes directly from RAM (+ tail blocks) and score via Zig SIMD
             tail_b0 = n_sb * S
@@ -4077,9 +4215,9 @@ class TorchHorizonMLACache:
             top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
             nb_ram = n // B
             can_build_ram_idx = True
-            if self._ram_boxes_n < nb_ram and self._spill_disk_path is not None and self._ram_budget_bytes > 0:
+            if self._ram_boxes_n < nb_ram and self._ram_budget_active():
                 est_idx_cnt = nb_ram + ((nb_ram // self.sbox_size) if self.sbox_size > 1 else 0)
-                if n * self._tok_bytes + est_idx_cnt * self._box_bytes > self._ram_budget_bytes:
+                if self._ram_cap * self._tok_bytes + est_idx_cnt * self._box_bytes > self._ram_budget_bytes:
                     can_build_ram_idx = False
             if top_b > 0 and nb_ram > top_b and can_build_ram_idx:
                 t_b0 = time.perf_counter()
@@ -5866,7 +6004,7 @@ class TorchHorizonMLACache:
         if should_hydrate_ram:
             try:
                 B = obj.box_block_size
-                obj._ensure_ram_cap(n_cold)
+                obj._ensure_ram_cap(n_cold, exact=True)
                 pos_cursor = 0
                 if n_blocks > 0:
                     sub = 2048
@@ -6344,6 +6482,9 @@ class TorchHorizonMLASession:
     def host_bytes(self) -> int:
         return sum(layer.host_bytes() for layer in self.layers)
 
+    def ram_archive_capacity_bytes(self) -> int:
+        return sum(layer.ram_archive_capacity_bytes() for layer in self.layers)
+
     def blk_disk_bytes(self) -> int:
         return sum(layer.blk_disk_bytes() for layer in self.layers)
 
@@ -6396,6 +6537,7 @@ class TorchHorizonMLASession:
             "resident_index_bytes": self.resident_index_bytes(),
             "gpu_kv_bytes": self.gpu_kv_bytes(),
             "host_bytes": self.host_bytes(),
+            "ram_archive_capacity_bytes": self.ram_archive_capacity_bytes(),
             "blk_disk_bytes": self.blk_disk_bytes(),
             "box_disk_bytes": self.box_disk_bytes(),
             "sbox_disk_bytes": self.sbox_disk_bytes(),
@@ -6820,7 +6962,7 @@ def _build_active_attention_mask(
             m4 = m4[:, :, q_start : q_start + q_len, :]
         k_mask_len = int(m4.shape[-1])
         max_pos = int(k_pos_l.max().item())
-        if max_pos < k_mask_len:
+        if k_mask_len >= past_offset + eff_chunk_len:
             return m4[..., k_pos_l]
         if k_mask_len == eff_chunk_len and past_offset > 0:
             # Chunk-only 4D mask covering [past_offset, past_offset + eff_chunk_len);
@@ -6839,6 +6981,8 @@ def _build_active_attention_mask(
             if m4.dtype == torch.bool:
                 return torch.where(is_cur[None, None, None, :], gathered, torch.ones_like(gathered))
             return torch.where(is_cur[None, None, None, :], gathered, torch.zeros_like(gathered))
+        if max_pos < k_mask_len:
+            return m4[..., k_pos_l]
         if k_mask_len == T:
             return m4
         raise ValueError(

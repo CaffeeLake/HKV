@@ -758,7 +758,7 @@ class HorizonKVConnectorConfig:
     async_load: bool = False
     evict_box_page_cache: bool = True
     sbox_size: int = 8
-    box_index_mode: str = "disk"
+    box_index_mode: Optional[str] = None
     tier_policy: str = "nvme"
     host_ram_budget_mib: Optional[float] = None
     return_restored_tensors: bool = False
@@ -791,15 +791,18 @@ class HorizonKVConnectorConfig:
         self.sbox_size = int(self.sbox_size)
         if self.sbox_size < 0:
             raise ValueError(f"sbox_size must be non-negative, got {self.sbox_size}")
-        self.box_index_mode = str(self.box_index_mode).strip().lower()
-        if self.box_index_mode not in ("disk", "ram", "gpu", "auto"):
-            raise ValueError(
-                f"box_index_mode must be 'disk', 'ram', 'gpu', or 'auto', got {self.box_index_mode!r}"
-            )
         self.tier_policy = str(self.tier_policy).strip().lower()
         if self.tier_policy not in ("nvme", "ram_first", "auto"):
             raise ValueError(
                 f"tier_policy must be 'nvme', 'ram_first', or 'auto', got {self.tier_policy!r}"
+            )
+        if self.box_index_mode is None or str(self.box_index_mode).strip() == "":
+            self.box_index_mode = "auto" if self.tier_policy in ("auto", "ram_first") else "disk"
+        else:
+            self.box_index_mode = str(self.box_index_mode).strip().lower()
+        if self.box_index_mode not in ("disk", "ram", "gpu", "auto"):
+            raise ValueError(
+                f"box_index_mode must be 'disk', 'ram', 'gpu', or 'auto', got {self.box_index_mode!r}"
             )
         if self.host_ram_budget_mib is not None:
             self.host_ram_budget_mib = float(self.host_ram_budget_mib)
@@ -905,7 +908,10 @@ class HorizonKVConnectorConfig:
         lora_id = str(extra.pop("lora_id", ""))
         mm_hash = str(extra.pop("mm_hash", ""))
         sbox_size = int(extra.pop("sbox_size", 8))
-        box_index_mode = str(extra.pop("box_index_mode", "disk")).strip().lower()
+        raw_box_index_mode = extra.pop("box_index_mode", None)
+        box_index_mode = (
+            None if raw_box_index_mode is None else str(raw_box_index_mode).strip().lower()
+        )
         tier_policy = str(extra.pop("tier_policy", "nvme")).strip().lower()
         raw_ram_budget = extra.pop("host_ram_budget_mib", None)
         if raw_ram_budget is None or raw_ram_budget == "":
@@ -1941,14 +1947,14 @@ def _save_torch_mla_session_atomic(
         layer_index_entries.append(
             {
                 "layer_idx": li,
-                "offset": int(layer.offset),
-                "n_sink": int(layer.n_sink),
-                "hot_len": int(layer.hot_len),
-                "n_cold": int(layer.n_cold),
-                "n_blocks": int(layer.n_blocks),
-                "n_sboxes": int(getattr(layer, "n_sboxes", 0)),
+                "offset": int(lmeta.get("offset", layer.offset)),
+                "n_sink": int(lmeta.get("n_sink", layer.n_sink)),
+                "hot_len": int(lmeta.get("hot_len", layer.hot_len)),
+                "n_cold": int(lmeta.get("n_cold", layer.n_cold)),
+                "n_blocks": int(lmeta.get("n_blocks", layer.n_blocks)),
+                "n_sboxes": int(lmeta.get("n_sboxes", getattr(layer, "n_sboxes", 0))),
                 "sbox_size": int(lmeta.get("sbox_size", getattr(layer, "sbox_size", 0))),
-                "tail_n": int(layer._tail_n),
+                "tail_n": int(lmeta.get("tail_n", layer._tail_n)),
                 "blk_file": lmeta["blk_file"],
                 "box_file": lmeta["box_file"],
                 "sbox_file": sbox_rel,

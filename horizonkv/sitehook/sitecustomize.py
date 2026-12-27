@@ -8,6 +8,9 @@ imports at startup!). ONLY when the user script actually imports `mlx_lm` does i
   2. Monkey-patch `mlx_lm.load` and `mlx_lm.utils.load` (and `sharded_load` if present) so
      ANY unmodified `mlx_lm` CLI, `mlx_lm.server`, or user Python script automatically bolts on
      `horizonkv.attach(model)` with zero code changes.
+  3. Monkey-patch `mlx_lm.generate.generate_step` (and `mlx_lm.generate_step` if exposed) so
+     full-prompt zero-drift layerwise Flash L4 prefill runs transparently according to
+     `HKV_PREFILL_MODE` (default `"auto"`).
 
 Environment variables:
   HKV_BOLT_ON          Set to `1` / `true` / `yes` to enable (inactive otherwise).
@@ -19,6 +22,7 @@ Environment variables:
   HKV_HEAD_PROFILES    Optional path to tomography head_profiles.json for GQA compilation.
   HKV_ENCRYPT_L4       Set to `1` / `true` to enable AES-256-GCM AEAD encryption + crypto-shredding on NVMe L4.
   HKV_L4_KEY_ENV       Name of env var containing a 256-bit hex/base64 L4 master key (implies HKV_ENCRYPT_L4=1).
+  HKV_PREFILL_MODE     Prefill mode for GQA/MLA models: `auto` (default), `layerwise`, or `streaming`.
   HKV_QUIET            Set to `1` to suppress stderr bolt-on banner.
 """
 
@@ -32,7 +36,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-_TARGET_MODULES = frozenset(("mlx_lm", "mlx_lm.utils", "mlx_lm.models"))
+_TARGET_MODULES = frozenset(("mlx_lm", "mlx_lm.utils", "mlx_lm.models", "mlx_lm.generate"))
+_VALID_PREFILL_MODES = frozenset(("auto", "layerwise", "streaming"))
 
 
 def _chain_original_sitecustomize() -> None:
@@ -60,6 +65,17 @@ def _chain_original_sitecustomize() -> None:
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_prefill_mode() -> str:
+    raw = os.environ.get("HKV_PREFILL_MODE", "").strip().lower()
+    if not raw:
+        return "auto"
+    if raw not in _VALID_PREFILL_MODES:
+        raise ValueError(
+            f"Invalid HKV_PREFILL_MODE={raw!r}; expected one of 'auto', 'layerwise', or 'streaming'."
+        )
+    return raw
 
 
 def _parse_attach_kwargs() -> dict[str, Any]:
@@ -155,6 +171,24 @@ def _patch_loaded_module(fullname: str, module: Any) -> None:
             top.load = module.load
         return
 
+    if fullname == "mlx_lm.generate":
+        mode = _parse_prefill_mode()
+        cur = getattr(module, "generate_step", None)
+        if cur is not None:
+            if not (
+                getattr(cur, "_horizonkv_wrapped", False)
+                and getattr(cur, "_horizonkv_prefill_mode", None) == mode
+            ):
+                from horizonkv.cli import wrap_generate_step_with_layerwise
+
+                module.generate_step = wrap_generate_step_with_layerwise(
+                    cur, prefill_mode=mode
+                )
+            top = sys.modules.get("mlx_lm")
+            if top is not None and hasattr(top, "generate_step"):
+                top.generate_step = module.generate_step
+        return
+
     if fullname == "mlx_lm":
         utils_mod = sys.modules.get("mlx_lm.utils")
         if utils_mod is not None and hasattr(utils_mod, "load"):
@@ -167,6 +201,23 @@ def _patch_loaded_module(fullname: str, module: Any) -> None:
         models_mod = sys.modules.get("mlx_lm.models")
         if models_mod is not None:
             _patch_loaded_module("mlx_lm.models", models_mod)
+        gen_mod = sys.modules.get("mlx_lm.generate")
+        if gen_mod is not None:
+            _patch_loaded_module("mlx_lm.generate", gen_mod)
+            if hasattr(module, "generate_step") and hasattr(gen_mod, "generate_step"):
+                module.generate_step = gen_mod.generate_step
+        elif hasattr(module, "generate_step"):
+            mode = _parse_prefill_mode()
+            cur = module.generate_step
+            if not (
+                getattr(cur, "_horizonkv_wrapped", False)
+                and getattr(cur, "_horizonkv_prefill_mode", None) == mode
+            ):
+                from horizonkv.cli import wrap_generate_step_with_layerwise
+
+                module.generate_step = wrap_generate_step_with_layerwise(
+                    cur, prefill_mode=mode
+                )
 
 
 class _HorizonKVPostExecLoader(importlib.abc.Loader):
@@ -222,15 +273,20 @@ def _install_horizonkv_hook() -> bool:
     if not _env_flag("HKV_BOLT_ON"):
         return False
 
+    # Install lazy sys.meta_path finder idempotently FIRST (zero eager mlx/mlx_lm imports!)
+    # so even if site.execsitecustomize() catches an invalid HKV_PREFILL_MODE ValueError below,
+    # importing mlx_lm / mlx_lm.generate still triggers _patch_loaded_module and fails loudly.
+    if not any(getattr(f, "_is_horizonkv_import_hook", False) for f in sys.meta_path):
+        sys.meta_path.insert(0, _HorizonKVMLXImportHook())
+
+    # Fail loudly on invalid HKV_PREFILL_MODE early (stdlib-only; zero mlx/mlx_lm imports!)
+    _parse_prefill_mode()
+
     # Patch any already-loaded mlx_lm modules without eagerly importing anything new
-    for name in ("mlx_lm.models", "mlx_lm.utils", "mlx_lm"):
+    for name in ("mlx_lm.models", "mlx_lm.utils", "mlx_lm.generate", "mlx_lm"):
         mod = sys.modules.get(name)
         if mod is not None:
             _patch_loaded_module(name, mod)
-
-    # Install lazy sys.meta_path finder idempotently (zero eager mlx/mlx_lm imports!)
-    if not any(getattr(f, "_is_horizonkv_import_hook", False) for f in sys.meta_path):
-        sys.meta_path.insert(0, _HorizonKVMLXImportHook())
 
     return True
 

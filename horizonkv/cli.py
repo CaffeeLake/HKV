@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import functools
+import importlib
 import os
 import platform
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -21,6 +23,18 @@ except ImportError:
     cache_stats = None  # type: ignore[assignment]
     close_cache = None  # type: ignore[assignment]
     prefill = None  # type: ignore[assignment]
+
+_ORIG_ATTACH_PREFILL = prefill
+_VALID_PREFILL_MODES = ("auto", "layerwise", "streaming")
+_UNSET = object()
+
+
+def _validate_prefill_mode(prefill_mode: Any) -> str:
+    if not isinstance(prefill_mode, str) or prefill_mode not in _VALID_PREFILL_MODES:
+        raise ValueError(
+            f"Invalid prefill_mode {prefill_mode!r}; expected one of 'auto', 'layerwise', or 'streaming'."
+        )
+    return prefill_mode
 
 
 def get_sitehook_dir() -> Path:
@@ -80,7 +94,7 @@ def build_wrap_env(
     else:
         env.pop("HKV_L4_KEY_ENV", None)
     if prefill_mode is not None and str(prefill_mode).strip():
-        env["HKV_PREFILL_MODE"] = str(prefill_mode).strip()
+        env["HKV_PREFILL_MODE"] = _validate_prefill_mode(str(prefill_mode).strip().lower())
     if quiet:
         env["HKV_QUIET"] = "1"
     return env
@@ -194,51 +208,304 @@ def _encode_chat_prompt_ids(tokenizer: Any, messages: Sequence[Mapping[str, str]
     return _encode_prompt_ids(tokenizer, prompt_str)
 
 
-def _maybe_layerwise_prefill_prefix(
-    model: Any,
-    caches: list[Any],
-    prompt_ids: Sequence[int],
-    args: argparse.Namespace,
-) -> tuple[list[int], int, float]:
-    """Run zero-drift layerwise Flash L4 prefill on `prompt_ids[:-1]` when eligible.
+def _is_prompt_cache_fresh(caches: Any) -> bool:
+    """Return True iff `caches` is a non-empty list/tuple of fresh empty layer caches (offset == 0)."""
+    if not isinstance(caches, (list, tuple)) or len(caches) == 0:
+        return False
+    for c in caches:
+        if c is None:
+            continue
+        off = getattr(c, "offset", 0)
+        if isinstance(off, int) and off != 0:
+            return False
+        empty_fn = getattr(c, "empty", None)
+        if callable(empty_fn) and not empty_fn():
+            return False
+    return True
 
-    Returns `(stream_prompt_ids, prefilled_tokens, prefill_elapsed_sec)`.
-    When triggered, returns `([prompt_ids[-1]], len(prompt_ids) - 1, elapsed)` so
-    `stream_generate(..., prompt_cache=caches)` evaluates the final prompt token and starts
-    decoding immediately with zero streaming drift.
+
+def _resolve_cache_hot_window(caches: Any, info: Mapping[str, Any]) -> int:
+    """Resolve effective `hot_window` matching `horizonkv.attach.prefill()`."""
+    if isinstance(caches, (list, tuple)):
+        from horizonkv.gqa_cache import HorizonGQACache
+        from horizonkv.mla import HorizonMLACache
+
+        gqa_ws = [int(c.layer_state.W) for c in caches if isinstance(c, HorizonGQACache)]
+        if gqa_ws:
+            return min(gqa_ws)
+        mla_ws = [int(c.hot_window) for c in caches if isinstance(c, HorizonMLACache)]
+        if mla_ws:
+            return min(mla_ws)
+    return int(info.get("hot_window", 512))
+
+
+def wrap_generate_step_with_layerwise(
+    orig_generate_step: Any,
+    *,
+    prefill_mode: str = "auto",
+) -> Any:
+    """Wrap `mlx_lm.generate.generate_step` to run full-prompt zero-drift layerwise Flash L4 prefill.
+
+    On eligible HorizonKV GQA/MLA models with a fresh cache and `input_embeddings is None`:
+      - `prefill_mode="streaming"`: passes straight through to `orig_generate_step` untouched.
+      - `prefill_mode="layerwise"`: triggers full-prompt layerwise prefill whenever `len(prompt) >= 1`.
+      - `prefill_mode="auto"`: triggers full-prompt layerwise prefill whenever `len(prompt) > hot_window`.
+
+    When triggered, runs `prefill(model, prompt, prompt_cache, ...)` over the ENTIRE prompt
+    (never splitting `prompt[:-1]`), computes exact first-token logprobs & sampled token with
+    `logits_processors` and `sampler`, yields `(first_y.item(), logprobs.squeeze(0))`, and
+    continues multi-token decoding cleanly via `orig_generate_step(prompt=first_y.reshape(-1), ...)`.
     """
-    ids_list = [int(t) for t in prompt_ids]
-    prefill_mode = str(getattr(args, "prefill_mode", "auto"))
-    info = getattr(model, "_horizonkv_info", {}) or {}
-    family = info.get("family")
-    hot_window = int(info.get("hot_window", getattr(args, "hot_window", 512)))
-    is_fresh = (
-        cache_stats is not None
-        and cache_stats(caches)["offset"] == 0
-        and all(
-            c.empty()
-            for c in caches
-            if c is not None and hasattr(c, "empty") and callable(c.empty)
+    mode = _validate_prefill_mode(prefill_mode)
+    base_generate_step = getattr(orig_generate_step, "_horizonkv_orig", orig_generate_step)
+
+    if mode == "streaming":
+        @functools.wraps(base_generate_step)
+        def _streaming_passthrough(*args: Any, **kwargs: Any) -> Any:
+            return base_generate_step(*args, **kwargs)
+
+        _streaming_passthrough._horizonkv_wrapped = True  # type: ignore[attr-defined]
+        _streaming_passthrough._horizonkv_orig = base_generate_step  # type: ignore[attr-defined]
+        _streaming_passthrough._horizonkv_prefill_mode = "streaming"  # type: ignore[attr-defined]
+        return _streaming_passthrough
+
+    @functools.wraps(base_generate_step)
+    def _layerwise_generate_step(
+        prompt: Any,
+        model: Any,
+        stream: Any = _UNSET,
+        *,
+        max_tokens: int = 256,
+        sampler: Any = None,
+        logits_processors: Any = None,
+        max_kv_size: Any = None,
+        prompt_cache: Any = None,
+        prefill_step_size: int = 2048,
+        kv_bits: Any = None,
+        kv_group_size: int = 64,
+        quantized_kv_start: Any = _UNSET,
+        prompt_progress_callback: Any = None,
+        input_embeddings: Any = None,
+        **extra_kwargs: Any,
+    ) -> Any:
+        def _call_orig(
+            p: Any,
+            *,
+            mt: int,
+            lps: Any,
+            pc: Any,
+            prog_cb: Any,
+            inp_emb: Any,
+        ) -> Any:
+            call_kw: dict[str, Any] = {
+                "max_tokens": mt,
+                "sampler": sampler,
+                "logits_processors": lps,
+                "max_kv_size": max_kv_size,
+                "prompt_cache": pc,
+                "prefill_step_size": prefill_step_size,
+                "kv_bits": kv_bits,
+                "kv_group_size": kv_group_size,
+                "prompt_progress_callback": prog_cb,
+                "input_embeddings": inp_emb,
+            }
+            if quantized_kv_start is not _UNSET:
+                call_kw["quantized_kv_start"] = quantized_kv_start
+            call_kw.update(extra_kwargs)
+            if stream is not _UNSET:
+                return base_generate_step(p, model, stream, **call_kw)
+            return base_generate_step(p, model, **call_kw)
+
+        info = getattr(model, "_horizonkv_info", None)
+        family = info.get("family") if isinstance(info, dict) else None
+
+        can_layerwise = (
+            input_embeddings is None
+            and isinstance(info, dict)
+            and family in ("gqa", "mla")
         )
-    )
-    if (
-        prefill is not None
-        and prefill_mode in ("auto", "layerwise")
-        and family in ("gqa", "mla")
-        and is_fresh
-        and len(ids_list) > hot_window + 1
-    ):
-        t0 = time.perf_counter()
-        prefill(
-            model,
-            ids_list[:-1],
-            caches,
-            mode=prefill_mode,
-            q_chunk=int(args.prefill_step_size),
-        )
-        elapsed = time.perf_counter() - t0
-        return [ids_list[-1]], len(ids_list) - 1, elapsed
-    return ids_list, 0, 0.0
+        if not can_layerwise:
+            yield from _call_orig(
+                prompt,
+                mt=max_tokens,
+                lps=logits_processors,
+                pc=prompt_cache,
+                prog_cb=prompt_progress_callback,
+                inp_emb=input_embeddings,
+            )
+            return
+
+        import mlx.core as mx
+
+        if isinstance(prompt, mx.array):
+            if prompt.ndim != 1 or int(prompt.shape[0]) < 1:
+                yield from _call_orig(
+                    prompt,
+                    mt=max_tokens,
+                    lps=logits_processors,
+                    pc=prompt_cache,
+                    prog_cb=prompt_progress_callback,
+                    inp_emb=input_embeddings,
+                )
+                return
+            prompt_1d = prompt
+        else:
+            if len(prompt) < 1:
+                yield from _call_orig(
+                    prompt,
+                    mt=max_tokens,
+                    lps=logits_processors,
+                    pc=prompt_cache,
+                    prog_cb=prompt_progress_callback,
+                    inp_emb=input_embeddings,
+                )
+                return
+            prompt_1d = mx.array(prompt, dtype=mx.int32)
+
+        total_prompt_tokens = int(prompt_1d.shape[0])
+
+        # Fast-path skip when prompt_cache is already provided and non-fresh, or auto length <= hot_window
+        if prompt_cache is not None and not _is_prompt_cache_fresh(prompt_cache):
+            yield from _call_orig(
+                prompt,
+                mt=max_tokens,
+                lps=logits_processors,
+                pc=prompt_cache,
+                prog_cb=prompt_progress_callback,
+                inp_emb=input_embeddings,
+            )
+            return
+
+        est_hot_window = _resolve_cache_hot_window(prompt_cache, info)
+        if mode == "auto" and total_prompt_tokens <= est_hot_window:
+            yield from _call_orig(
+                prompt,
+                mt=max_tokens,
+                lps=logits_processors,
+                pc=prompt_cache,
+                prog_cb=prompt_progress_callback,
+                inp_emb=input_embeddings,
+            )
+            return
+
+        created_cache = False
+        if prompt_cache is None:
+            from mlx_lm.models.cache import make_prompt_cache
+
+            prompt_cache = make_prompt_cache(model, max_kv_size=max_kv_size)
+            created_cache = True
+
+        try:
+            eff_hot_window = _resolve_cache_hot_window(prompt_cache, info)
+            should_trigger = _is_prompt_cache_fresh(prompt_cache) and (
+                (mode == "layerwise" and total_prompt_tokens >= 1)
+                or (mode == "auto" and total_prompt_tokens > eff_hot_window)
+            )
+            if not should_trigger:
+                yield from _call_orig(
+                    prompt,
+                    mt=max_tokens,
+                    lps=logits_processors,
+                    pc=prompt_cache,
+                    prog_cb=prompt_progress_callback,
+                    inp_emb=input_embeddings,
+                )
+                return
+
+            _attach_mod = importlib.import_module("horizonkv.attach")
+
+            prefill_fn = (
+                prefill
+                if (prefill is not None and prefill is not _ORIG_ATTACH_PREFILL)
+                else _attach_mod.prefill
+            )
+            prog_cb = prompt_progress_callback or (lambda *_: None)
+            eff_sampler = sampler or (lambda lp: mx.argmax(lp, axis=-1))
+            stream_ctx = (
+                mx.stream(stream)
+                if (stream is not _UNSET and stream is not None)
+                else contextlib.nullcontext()
+            )
+
+            prog_cb(0, total_prompt_tokens)
+            with stream_ctx:
+                logits = prefill_fn(
+                    model,
+                    prompt_1d,
+                    prompt_cache,
+                    mode=mode,
+                    q_chunk=int(prefill_step_size),
+                )
+                if max_tokens == 0:
+                    mx.eval(logits)
+                    prog_cb(total_prompt_tokens, total_prompt_tokens)
+                    return
+
+                last_logits = logits[:, -1, :]
+                if logits_processors:
+                    for processor in logits_processors:
+                        last_logits = processor(prompt_1d, last_logits)
+                logprobs = last_logits - mx.logsumexp(last_logits, keepdims=True)
+                first_y = eff_sampler(logprobs)
+                first_logprobs = logprobs.squeeze(0)
+                mx.eval(first_y, first_logprobs)
+                first_tok = first_y.item()
+
+            prog_cb(total_prompt_tokens, total_prompt_tokens)
+            yield first_tok, first_logprobs
+
+            if max_tokens == 1:
+                return
+
+            wrapped_lps = None
+            if logits_processors:
+                def _wrap_lp(lp: Any) -> Any:
+                    def _wrapped_lp(gen_tokens: mx.array, step_logits: mx.array) -> mx.array:
+                        full_tokens = mx.concat([prompt_1d, gen_tokens])
+                        return lp(full_tokens, step_logits)
+
+                    return _wrapped_lp
+
+                wrapped_lps = [_wrap_lp(lp) for lp in logits_processors]
+
+            rem_max_tokens = (max_tokens - 1) if max_tokens > 0 else -1
+            yield from _call_orig(
+                first_y.reshape(-1),
+                mt=rem_max_tokens,
+                lps=wrapped_lps,
+                pc=prompt_cache,
+                prog_cb=None,
+                inp_emb=None,
+            )
+        finally:
+            if created_cache and close_cache is not None:
+                close_cache(prompt_cache)
+
+    _layerwise_generate_step._horizonkv_wrapped = True  # type: ignore[attr-defined]
+    _layerwise_generate_step._horizonkv_orig = base_generate_step  # type: ignore[attr-defined]
+    _layerwise_generate_step._horizonkv_prefill_mode = mode  # type: ignore[attr-defined]
+    return _layerwise_generate_step
+
+
+@contextlib.contextmanager
+def layerwise_generate_step_context(prefill_mode: str = "auto"):
+    """Temporarily wrap `mlx_lm.generate.generate_step` (and `mlx_lm.generate_step` if exposed)."""
+    mode = _validate_prefill_mode(prefill_mode)
+    gen_mod = importlib.import_module("mlx_lm.generate")
+    top_mod = sys.modules.get("mlx_lm")
+    prev_gen_fn = gen_mod.generate_step
+    has_top_attr = top_mod is not None and hasattr(top_mod, "generate_step")
+    prev_top_fn = getattr(top_mod, "generate_step", None) if has_top_attr else None
+    wrapped = wrap_generate_step_with_layerwise(prev_gen_fn, prefill_mode=mode)
+    gen_mod.generate_step = wrapped
+    if has_top_attr:
+        top_mod.generate_step = wrapped
+    try:
+        yield wrapped
+    finally:
+        gen_mod.generate_step = prev_gen_fn
+        if has_top_attr:
+            top_mod.generate_step = prev_top_fn
 
 
 def _plan_chat_turn_ids(
@@ -345,24 +612,23 @@ def _cmd_run(args: argparse.Namespace) -> int:
     prompt_ids = _encode_prompt_ids(tokenizer, prompt_text)
     caches = model.make_cache()
     sampler = make_sampler(temp=float(args.temp))
+    prefill_mode = _validate_prefill_mode(str(getattr(args, "prefill_mode", "auto")))
 
     last_resp = None
     try:
-        stream_prompt_ids, lw_prefilled, lw_elapsed = _maybe_layerwise_prefill_prefix(
-            model, caches, prompt_ids, args
-        )
-        stream_prompt: Any = stream_prompt_ids if stream_prompt_ids else prompt_text
-        for resp in stream_generate(
-            model,
-            tokenizer,
-            prompt=stream_prompt,
-            max_tokens=int(args.max_tokens),
-            sampler=sampler,
-            prompt_cache=caches,
-            prefill_step_size=int(args.prefill_step_size),
-        ):
-            print(resp.text, end="", flush=True)
-            last_resp = resp
+        stream_prompt: Any = prompt_ids if prompt_ids else prompt_text
+        with layerwise_generate_step_context(prefill_mode=prefill_mode):
+            for resp in stream_generate(
+                model,
+                tokenizer,
+                prompt=stream_prompt,
+                max_tokens=int(args.max_tokens),
+                sampler=sampler,
+                prompt_cache=caches,
+                prefill_step_size=int(args.prefill_step_size),
+            ):
+                print(resp.text, end="", flush=True)
+                last_resp = resp
         print()
 
         stats = cache_stats(caches)
@@ -371,12 +637,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
         gen_tps = getattr(last_resp, "generation_tps", 0.0) if last_resp else 0.0
         gen_toks = getattr(last_resp, "generation_tokens", 0) if last_resp else 0
         prompt_toks = getattr(last_resp, "prompt_tokens", 0) if last_resp else 0
-        if lw_prefilled > 0:
-            rem_toks = prompt_toks if prompt_toks > 0 else len(stream_prompt_ids)
-            rem_time = (rem_toks / prompt_tps) if prompt_tps > 0.0 else 0.0
-            prompt_toks = lw_prefilled + rem_toks
-            tot_pre_time = lw_elapsed + rem_time
-            prompt_tps = (prompt_toks / tot_pre_time) if tot_pre_time > 0.0 else 0.0
         dropped_s = _dropped_kv_suffix(stats)
         print(
             f"\n[HorizonKV Telemetry] "
@@ -477,31 +737,30 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 cached_ids = []
                 delta_ids = full_ids
 
-            stream_delta_ids, _, _ = _maybe_layerwise_prefill_prefix(
-                model, caches, delta_ids, args
-            )
+            prefill_mode = _validate_prefill_mode(str(getattr(args, "prefill_mode", "auto")))
 
             print("Assistant> ", end="", flush=True)
             reply_parts: list[str] = []
             turn_token_ids: list[int] = []
             gen_tps: float = 0.0
-            for resp in stream_generate(
-                model,
-                tokenizer,
-                prompt=stream_delta_ids,
-                max_tokens=int(args.max_tokens),
-                sampler=sampler,
-                prompt_cache=caches,
-                prefill_step_size=int(args.prefill_step_size),
-            ):
-                print(resp.text, end="", flush=True)
-                reply_parts.append(resp.text)
-                tok = getattr(resp, "token", None)
-                if tok is not None:
-                    turn_token_ids.append(int(tok))
-                tps_v = getattr(resp, "generation_tps", None)
-                if tps_v is not None:
-                    gen_tps = float(tps_v)
+            with layerwise_generate_step_context(prefill_mode=prefill_mode):
+                for resp in stream_generate(
+                    model,
+                    tokenizer,
+                    prompt=delta_ids,
+                    max_tokens=int(args.max_tokens),
+                    sampler=sampler,
+                    prompt_cache=caches,
+                    prefill_step_size=int(args.prefill_step_size),
+                ):
+                    print(resp.text, end="", flush=True)
+                    reply_parts.append(resp.text)
+                    tok = getattr(resp, "token", None)
+                    if tok is not None:
+                        turn_token_ids.append(int(tok))
+                    tps_v = getattr(resp, "generation_tps", None)
+                    if tps_v is not None:
+                        gen_tps = float(tps_v)
             print()
             reply_text = "".join(reply_parts)
             messages.append({"role": "assistant", "content": reply_text})

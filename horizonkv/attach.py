@@ -21,6 +21,15 @@ from typing import Any, Optional, Sequence, Union
 import mlx.core as mx
 import mlx.nn as nn
 
+from horizonkv.delta_softmax import (
+    HorizonDeltaSoftmaxAttention,
+    HorizonDeltaSoftmaxL4Cache,
+    is_delta_softmax_qwen35_attention,
+    load_delta_softmax_session,
+    make_delta_softmax_horizonkv_cache,
+    patch_delta_softmax_with_horizonkv,
+    save_delta_softmax_session,
+)
 from horizonkv.gqa_cache import (
     HorizonGQAAttention,
     HorizonGQACache,
@@ -115,6 +124,12 @@ def detect_architecture(model: Any) -> str:
         attn = getattr(layer, "self_attn", None)
         if attn is not None and is_mla_attention(attn):
             return "mla"
+
+    # 2b. Delta-Softmax Qwen3.5 (active <think> erasure GC + Survival-Time RoPE NVMe L4)
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is not None and is_delta_softmax_qwen35_attention(attn):
+            return "delta_softmax"
 
     # 3. Standard GQA / MHA Transformer OR verified Qwen3.5 / Qwen3-Next Hybrid Gated-GQA
     for layer in layers:
@@ -298,6 +313,31 @@ def attach(
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
+            "encrypt_l4": eff_encrypt,
+        }
+        return model
+
+    if family == "delta_softmax":
+        patched = patch_delta_softmax_with_horizonkv(model)
+
+        def _make_delta_softmax_cache() -> list[Any]:
+            m = model_ref()
+            if m is None:
+                raise ReferenceError("Attached model has been garbage-collected")
+            return make_delta_softmax_horizonkv_cache(
+                m,
+                nvme_dir=base_nvme,
+                sector_align=bool(sector_align),
+                encrypt_l4=eff_encrypt,
+                encryption_key=norm_key,
+            )
+
+        model.make_cache = _make_delta_softmax_cache
+        model._horizonkv_info = {
+            "family": "delta_softmax",
+            "patched_layers": patched,
+            "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "sector_align": bool(sector_align),
             "encrypt_l4": eff_encrypt,
         }
         return model
@@ -568,6 +608,10 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
     l4_disk = 0
     dropped_kv_tokens = 0
     unarchived_kv_groups = 0
+    erased_pages_gc = 0
+    erased_tokens_gc = 0
+    spilled_pages_l4 = 0
+    spilled_tokens_l4 = 0
     max_offset = 0
     horizon_offsets: set[int] = set()
     n_horizon = 0
@@ -601,6 +645,11 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
             get_unarchived = getattr(c, "unarchived_kv_groups", None)
             if callable(get_unarchived):
                 unarchived_kv_groups += int(get_unarchived())
+            if isinstance(c, HorizonDeltaSoftmaxL4Cache):
+                erased_pages_gc += int(c.erased_pages_gc)
+                erased_tokens_gc += int(c.erased_tokens_gc)
+                spilled_pages_l4 += int(c.spilled_pages_l4)
+                spilled_tokens_l4 += int(c.spilled_tokens_l4)
             if hasattr(c, "l4_io_stats") and callable(c.l4_io_stats):
                 io_st = c.l4_io_stats()
                 l4_blocks_read += int(io_st.get("l4_blocks_read", 0))
@@ -643,6 +692,10 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
         "l4_nvme_bytes": l4_disk,
         "dropped_kv_tokens": dropped_kv_tokens,
         "unarchived_kv_groups": unarchived_kv_groups,
+        "erased_pages_gc": erased_pages_gc,
+        "erased_tokens_gc": erased_tokens_gc,
+        "spilled_pages_l4": spilled_pages_l4,
+        "spilled_tokens_l4": spilled_tokens_l4,
         "l4_blocks_read": l4_blocks_read,
         "l4_read_bytes": l4_read_bytes,
         "l4_read_ms": round(l4_read_ms, 4),
@@ -669,6 +722,9 @@ def close_cache(caches: list[Any]) -> None:
             for a in getattr(ls, "l4_archives", ()):
                 if a is not None and getattr(a, "disk_path", None) is not None and getattr(a, "_unlink_on_close", False):
                     dirs_to_prune.add(Path(a.disk_path).parent)
+        for a in getattr(c, "_l4_archives", ()) or ():
+            if a is not None and getattr(a, "disk_path", None) is not None and getattr(a, "_unlink_on_close", False):
+                dirs_to_prune.add(Path(a.disk_path).parent)
         if hasattr(c, "close") and callable(c.close):
             c.close()
         elif hasattr(c, "close_l4") and callable(c.close_l4):
@@ -707,6 +763,9 @@ def save_session(
                 f"Refusing to save session with skewed Qwen4 layer offsets: {sorted(offsets)}"
             )
         return save_qwen4_session(caches, sdir, encryption_key=encryption_key)
+    ds_layers = [c for c in caches if isinstance(c, HorizonDeltaSoftmaxL4Cache)]
+    if ds_layers:
+        return save_delta_softmax_session(caches, sdir, encryption_key=encryption_key)
     gqa_layers = [c for c in caches if isinstance(c, HorizonGQACache)]
     if gqa_layers:
         offsets = {int(c.offset) for c in gqa_layers}
@@ -715,7 +774,7 @@ def save_session(
                 f"Refusing to save session with skewed GQA layer offsets: {sorted(offsets)}"
             )
         return save_gqa_session(caches, sdir, encryption_key=encryption_key)
-    raise ValueError("save_session supports Qwen4, DeepSeek MLA, and GQA/Qwen3.5 caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
+    raise ValueError("save_session supports Qwen4, DeepSeek MLA, Delta-Softmax Qwen3.5, and GQA/Qwen3.5 caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
 
 
 def load_session(
@@ -730,6 +789,12 @@ def load_session(
 
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text())
+    if meta.get("family") == "delta_softmax":
+        return load_delta_softmax_session(
+            sdir,
+            encryption_key=encryption_key,
+            require_encryption=require_encryption,
+        )
     if meta.get("family") == "gqa" or any(lm.get("type") == "hkv_gqa" for lm in meta.get("layers", [])):
         return load_gqa_session(
             sdir,

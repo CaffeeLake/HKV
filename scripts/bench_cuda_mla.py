@@ -422,6 +422,7 @@ def run_cold_resume_benchmark(
     working_set_bytes = resumed.working_set_bytes()
     gpu_kv_bytes = resumed.gpu_kv_bytes()
     host_bytes = resumed.host_bytes()
+    ram_archive_capacity_bytes = resumed.ram_archive_capacity_bytes()
     blk_disk_bytes = resumed.blk_disk_bytes()
     box_disk_bytes = resumed.box_disk_bytes()
     sbox_disk_bytes = resumed.sbox_disk_bytes()
@@ -514,6 +515,8 @@ def run_cold_resume_benchmark(
         "gpu_kv_compression_x": round(dense_fp16_kv_bytes / max(1, gpu_kv_bytes), 2),
         "host_ram_mib": round(host_bytes / (1024**2), 6),
         "host_ram_bytes": host_bytes,
+        "ram_archive_capacity_mib": round(ram_archive_capacity_bytes / (1024**2), 6),
+        "ram_archive_capacity_bytes": ram_archive_capacity_bytes,
         "nvme_blk_mib": round(blk_disk_bytes / (1024**2), 2),
         "nvme_box_mib": round(box_disk_bytes / (1024**2), 2),
         "nvme_sbox_mib": round(sbox_disk_bytes / (1024**2), 2),

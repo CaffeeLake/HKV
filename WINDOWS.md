@@ -125,6 +125,12 @@ re-discover them:
    tracks `fd -> path` in `_FD_PATHS` (cleaned on `_close_tracked()`) and
    reopens an independent handle per call on Windows.
 
+4. **Windows `nvcc` `-DUSE_CUDA=1` flag (`pytorch#148317`).** When compiling
+   [`horizonkv/csrc/flash_decode_int8.cu`](horizonkv/csrc/flash_decode_int8.cu)
+   with MSVC + CUDA on Windows, [`horizonkv/flash_decode_cuda.py`](horizonkv/flash_decode_cuda.py)
+   automatically passes `-DUSE_CUDA=1` in `extra_cuda_cflags` to avoid the
+   upstream PyTorch Windows header conflict.
+
 ## Limitations
 
 - **Apple Silicon MLX path is not available on Windows.** `horizonkv.attach`,

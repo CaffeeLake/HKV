@@ -142,7 +142,7 @@ class TestVerifyReceipts(unittest.TestCase):
             "T4.rows",
         )
         extra_table = "\n| Col | Val |\n|---|---:|\n| Foo | `123` |\n"
-        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 17 README benchmark tables")
+        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 18 README benchmark tables")
 
     def test_adversarial_prose_bullets_extra_text_and_duplicates(self) -> None:
         ruler_prefix = "- Custom synthetic RULER-style subset"
@@ -187,12 +187,12 @@ class TestVerifyReceipts(unittest.TestCase):
             "V050_T1.qwen25_7b_1m_gqa_32k_layerwise.prefill",
         )
         self._assert_readme_fails(
-            "**`195.1 / 195.6`**",
-            "**`105.1 / 195.6`**",
+            "**`287.9 / 282.1`**",
+            "**`105.1 / 282.1`**",
             "V050_T2.ram_first_full.query",
         )
         self._assert_readme_fails(
-            "`full_restore=55.38 ms` (`cos=0.99998`)",
+            "`full_restore=68.63 ms` (`cos=0.99998`)",
             "`full_restore=15.38 ms` (`cos=0.99998`)",
             "V050_T3.c4[2]",
         )
@@ -431,6 +431,23 @@ class TestVerifyReceipts(unittest.TestCase):
             "[`reports/phase10_v030_crypto_receipt.json`](reports/phase10_v030_crypto_receipt.json)",
             "removed",
             "reports/phase10_v030_crypto_receipt.json",
+        )
+
+    def test_v051_long_gen_table_and_receipt_mutations_fail(self) -> None:
+        self._assert_readme_fails(
+            "| HorizonKV NVMe L4 (`ri=32`, async) | `17/18` | `6/6` / `6/6` / `5/6` |",
+            "| HorizonKV NVMe L4 (`ri=32`, async) | `18/18` | `6/6` / `6/6` / `6/6` |",
+            "V051_T1.hkv_ri32_async.total",
+        )
+        self._assert_receipt_fails(
+            "phase12_v051_qwen4_long_gen_io_receipt.json",
+            lambda d: d["arms"]["hkv_ri16_async"]["tasks"]["task1_code_gen"]["grade"].__setitem__("code_tests_passed", 5),
+            "task1 recomputed tests",
+        )
+        self._assert_receipt_fails(
+            "phase12_v051_qwen4_long_gen_io_receipt.json",
+            lambda d: d["arms"]["hkv_ri16_sync"]["tasks"]["task2_multihop_correction"]["turn_total_io"].__setitem__("l4_read_bytes", 12345),
+            "l4_read_bytes != kv + idx + sbox",
         )
 
 

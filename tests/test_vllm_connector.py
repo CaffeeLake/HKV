@@ -3571,3 +3571,94 @@ def test_vllm_connector_mps_multilayer_roundtrip(tmp_path: Path):
                 ).item()
             )
             assert cos_ref > 0.999, f"Layer {li} MPS/CPU dc_box vs dense cos={cos_ref:.6f}"
+
+
+def test_audit_ram_first_export_counts_and_auto_box_index_mode(tmp_path: Path) -> None:
+    """Audit #5 & #8 regressions:
+      - Exporting a RAM-first session via `HorizonKVConnector` writes identical `n_blocks`,
+        `n_sboxes`, and `tail_n` across `session_index.json` and `session_meta.json`.
+      - `HorizonKVConnectorConfig(tier_policy='auto', host_ram_budget_mib=...)` automatically
+        defaults `box_index_mode='auto'` so cold queries retain the `.mla.sbox` index in RAM."""
+    torch.manual_seed(58)
+    d_c, d_pe, H, B, S = 64, 16, 4, 16, 8
+    T = 1057  # 16 sink + 16 hot + 1025 cold = 64 blocks + 8 sboxes + 1 tail!
+    nvme_dir = tmp_path / "vllm_audit_58"
+
+    cfg_save = HorizonKVConnectorConfig(
+        nvme_dir=nvme_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=1,
+        sink=16,
+        hot_window=16,
+        box_block_size=B,
+        sbox_size=S,
+        tier_policy="ram_first",
+        host_ram_budget_mib=64.0,
+        device="cpu",
+        dtype="bfloat16",
+    )
+    assert cfg_save.box_index_mode == "auto"
+
+    token_ids = list(range(100, 100 + T))
+    c_in = torch.randn((T, d_c), dtype=torch.bfloat16)
+    pe_in = torch.randn((T, d_pe), dtype=torch.bfloat16)
+    with HorizonKVConnector(config=cfg_save, role=KVConnectorRole.WORKER) as conn:
+        tel = _save_multilayer_prefix(
+            conn,
+            request_id="req-ram-export",
+            token_ids=token_ids,
+            c_per_layer=[c_in],
+            pe_per_layer=[pe_in],
+            chunk_size=256,
+        )
+        assert tel["sessions_saved"] == 1
+        sdir = Path(tel["sessions"]["req-ram-export"]["session_dir"])
+
+    meta = json.loads((sdir / "session_meta.json").read_text(encoding="utf-8"))
+    idx = json.loads((sdir / "session_index.json").read_text(encoding="utf-8"))
+    ml = meta["layers"][0]
+    il = idx["layers"][0]
+    assert ml["n_blocks"] == il["n_blocks"] == 64
+    assert ml["n_sboxes"] == il["n_sboxes"] == 8
+    assert ml["tail_n"] == il["tail_n"] == 1
+    assert ml["n_cold"] == il["n_cold"] == 1025
+
+    # Audit #8: README config (tier_policy="auto", host_ram_budget_mib=...) without explicit
+    # box_index_mode automatically enables box_index_mode="auto" and caches index in RAM.
+    cfg_auto = HorizonKVConnectorConfig(
+        nvme_dir=nvme_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=1,
+        sink=16,
+        hot_window=16,
+        box_block_size=B,
+        sbox_size=S,
+        tier_policy="auto",
+        host_ram_budget_mib=2.0,
+        mode="dc_box_demand",
+        allow_external_demand_attention=True,
+        device="cpu",
+        dtype="bfloat16",
+    )
+    assert cfg_auto.box_index_mode == "auto"
+    assert HorizonKVConnectorConfig(nvme_dir=nvme_dir).box_index_mode == "disk"
+
+    with HorizonKVConnector(config=cfg_auto, role=KVConnectorRole.WORKER) as worker:
+        matched, _ = worker.get_num_new_matched_tokens(
+            "req-auto-idx", token_ids + [999999], num_computed_tokens=0
+        )
+        assert matched == T
+        worker.update_state_after_alloc("req-auto-idx", blocks=None, num_external_tokens=matched)
+        worker.bind_connector_metadata(worker.build_connector_meta())
+        worker.start_load_kv(forward_context=None)
+        lname = _layer_names(1)[0]
+        q_abs = torch.randn((H, 1, d_c), dtype=torch.bfloat16)
+        q_pe = torch.randn((H, 1, d_pe), dtype=torch.bfloat16)
+        _, _, _, st1 = worker.wait_for_layer_load(lname, q_nope_abs=q_abs, q_pe=q_pe)
+        # Verify the underlying session retained the index in RAM under box_index_mode="auto"
+        loaded_sess = next(iter(worker._loaded_sessions.values()))
+        assert loaded_sess.layers[0].resident_index_bytes() > 0, (
+            f"Expected box_index_mode='auto' to cache box index in RAM; stats={st1}"
+        )

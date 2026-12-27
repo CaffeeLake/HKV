@@ -1555,7 +1555,7 @@ def test_qwen4_staggered_async_prefetch_correctness_and_safety(tmp_path: Path):
             mx.array(rng_sb.standard_normal((1, nb_sb, 16)).astype(np.float32), dtype=mx.bfloat16),
         )
         assert c_sbox.n_sboxes == 405 and c_sbox._sbox_tail_n == 5
-        recs_sb, _pf_ublks, pf_nb, pf_off, pf_ms = c_sbox._prefetch_decode_blocks_cpu(
+        recs_sb, _pf_ublks, pf_nb, pf_off, pf_ms, *_ = c_sbox._prefetch_decode_blocks_cpu(
             rng_sb.standard_normal((2, 16)).astype(np.float32),
             nb_sb * 4 - 1,
             c_sbox.n_blocks,
@@ -2698,9 +2698,10 @@ def test_universal_prefill_auto_routing_gqa_and_mla(tmp_path: Path, monkeypatch:
 
 def test_cli_prefill_mode_flag(tmp_path: Path):
     """Verify `--prefill-mode` parses cleanly on `run`, `chat`, `serve`, `wrap` with default `'auto'`,
-    and `_maybe_layerwise_prefill_prefix` triggers zero-drift prefill only when eligible.
+    and `wrap_generate_step_with_layerwise` triggers full-prompt zero-drift prefill only when eligible.
     """
-    from horizonkv.cli import _maybe_layerwise_prefill_prefix, build_parser
+    import importlib
+    from horizonkv.cli import build_parser, wrap_generate_step_with_layerwise
 
     parser = build_parser()
     sub_choices = next(a for a in parser._actions if a.dest == "command").choices
@@ -2719,35 +2720,681 @@ def test_cli_prefill_mode_flag(tmp_path: Path):
     with pytest.raises(SystemExit):
         parser.parse_args(["run", "m", "-p", "hi", "--prefill-mode", "invalid_mode"])
 
-    # build_wrap_env cleanly propagates HKV_PREFILL_MODE
+    # build_wrap_env cleanly propagates & validates HKV_PREFILL_MODE
     env = build_wrap_env(prefill_mode="layerwise", base_env={"PATH": ""})
     assert env["HKV_PREFILL_MODE"] == "layerwise"
+    with pytest.raises(ValueError, match="Invalid prefill_mode"):
+        build_wrap_env(prefill_mode="bogus", base_env={"PATH": ""})
 
-    # End-to-end check of `_maybe_layerwise_prefill_prefix` used by `_cmd_run` & `_cmd_chat`
+    # End-to-end eligibility check of `wrap_generate_step_with_layerwise` used by run/chat/serve/wrap
+    gen_mod = importlib.import_module("mlx_lm.generate")
     mx.random.seed(55)
     m = _make_standard_gqa_lm(gemma_style_layer1=False)
     mx.eval(m.parameters())
     attach(m, nvme_dir=tmp_path / "cli_lw", hot_window=16, l2_slots=8, l4_frac=1.0)
-    args_auto = parser.parse_args(["run", "m", "-p", "hi", "--hot-window", "16", "--prefill-step-size", "16"])
-    args_stream = parser.parse_args(
-        ["run", "m", "-p", "hi", "--hot-window", "16", "--prefill-step-size", "16", "--prefill-mode", "streaming"]
-    )
 
-    prompt_ids = list(range(40))
-    cs = m.make_cache()
+    prompt_arr = mx.array(list(range(40)), dtype=mx.int32)
+    orig_calls: list[int] = []
+
+    def _spy_orig(prompt, model, *args, **kwargs):
+        orig_calls.append(int(prompt.shape[0]))
+        return gen_mod.generate_step(prompt, model, *args, **kwargs)
+
+    wrapped_stream = wrap_generate_step_with_layerwise(_spy_orig, prefill_mode="streaming")
+    wrapped_auto = wrap_generate_step_with_layerwise(_spy_orig, prefill_mode="auto")
+
+    cs_s = m.make_cache()
+    cs_a = m.make_cache()
     try:
-        # streaming mode skips layerwise prefill and returns full prompt_ids
-        rem_s, n_pre_s, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_stream)
-        assert rem_s == prompt_ids and n_pre_s == 0 and cs[0].offset == 0
+        # streaming mode passes straight through to orig_generate_step with full 40-token prompt
+        toks_s = list(wrapped_stream(prompt_arr, m, max_tokens=1, prompt_cache=cs_s, prefill_step_size=16))
+        assert len(toks_s) == 1
+        assert orig_calls == [40]
 
-        # auto mode with len=40 > hot_window+1=17 runs layerwise prefill on prompt_ids[:-1] and returns [prompt_ids[-1]]
-        rem_a, n_pre_a, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_auto)
-        assert rem_a == [prompt_ids[-1]]
-        assert n_pre_a == 39
-        assert cs[0].offset == 39
+        # auto mode with len=40 > hot_window=16 runs full-prompt layerwise prefill (0 orig calls for max_tokens=1!)
+        orig_calls.clear()
+        toks_a = list(wrapped_auto(prompt_arr, m, max_tokens=1, prompt_cache=cs_a, prefill_step_size=16))
+        assert len(toks_a) == 1
+        assert cs_a[0].offset == 40
+        assert orig_calls == []
 
-        # Second call on non-fresh cache (offset=39) skips layerwise prefill!
-        rem_2, n_pre_2, _ = _maybe_layerwise_prefill_prefix(m, cs, prompt_ids, args_auto)
-        assert rem_2 == prompt_ids and n_pre_2 == 0
+        # Second call on non-fresh cache (offset=40) passes through to orig_generate_step!
+        toks_cont = list(wrapped_auto(mx.array([1, 2, 3], dtype=mx.int32), m, max_tokens=1, prompt_cache=cs_a, prefill_step_size=16))
+        assert len(toks_cont) == 1
+        assert orig_calls == [3]
     finally:
-        close_cache(cs)
+        close_cache(cs_s)
+        close_cache(cs_a)
+
+
+# ---------------------------------------------------------------------------
+# Test 6: Audit #4 (Cohere, OLMo2, Qwen2 & unknown layout rejection),
+#         Audit #6 (hkv wrap / sitecustomize HKV_PREFILL_MODE),
+#         Audit #7 (full-prompt generate_step wrapper 0.000000 parity)
+# ---------------------------------------------------------------------------
+
+
+def _randomize_module_norms(model: nn.Module) -> None:
+    """Populate zero-initialized LayerNorm2D / norm weights with seeded non-trivial values."""
+    for layer in getattr(model, "layers", []):
+        attn = getattr(layer, "self_attn", None)
+        if attn is None:
+            continue
+        for attr in ("q_norm", "k_norm"):
+            nm = getattr(attn, attr, None)
+            if nm is not None and hasattr(nm, "weight") and nm.weight is not None:
+                nm.weight = mx.random.normal(nm.weight.shape) * 0.25 + 1.0
+
+
+@pytest.mark.parametrize("arch_case", ["cohere_qk_norm", "cohere_no_qk_norm", "olmo2", "qwen2"])
+def test_audit4_cohere_olmo2_qwen2_gqa_parity_and_decode(tmp_path: Path, arch_case: str):
+    """Real `mlx_lm.models.cohere.Model` (use_qk_norm=True/False, logit_scale!=1.0),
+    real `mlx_lm.models.olmo2.Model` (full-projection q_norm/k_norm + post-norm block),
+    and real `mlx_lm.models.qwen2.Model` control: both `prefill(..., mode='auto')` (layerwise)
+    and `mode='streaming'` match Stock top-1 token and `max_abs_diff < 1e-2` (layerwise < 0.003).
+    """
+    from horizonkv.attach import prefill
+
+    seed_map = {
+        "cohere_qk_norm": 401,
+        "cohere_no_qk_norm": 402,
+        "olmo2": 403,
+        "qwen2": 404,
+    }
+    mx.random.seed(seed_map[arch_case])
+    rng = np.random.default_rng(seed_map[arch_case])
+    vocab = 128
+
+    if arch_case.startswith("cohere"):
+        cohere_cfg = pytest.importorskip("mlx_lm.models.cohere.config")
+        cohere_mod = pytest.importorskip("mlx_lm.models.cohere.model")
+        use_qk = arch_case == "cohere_qk_norm"
+        args = cohere_cfg.ModelArgs(
+            model_type="cohere",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=vocab,
+            layer_norm_eps=1e-5,
+            logit_scale=0.0625,
+            use_qk_norm=use_qk,
+        )
+        model = cohere_mod.Model(args)
+        if use_qk:
+            _randomize_module_norms(model)
+    elif arch_case == "olmo2":
+        olmo2_cfg = pytest.importorskip("mlx_lm.models.olmo2.config")
+        olmo2_mod = pytest.importorskip("mlx_lm.models.olmo2.model")
+        args = olmo2_cfg.ModelArgs(
+            model_type="olmo2",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=vocab,
+            head_dim=16,
+            tie_word_embeddings=False,
+        )
+        model = olmo2_mod.Model(args)
+    else:
+        qwen2_cfg = pytest.importorskip("mlx_lm.models.qwen2.config")
+        qwen2_mod = pytest.importorskip("mlx_lm.models.qwen2.model")
+        args = qwen2_cfg.ModelArgs(
+            model_type="qwen2",
+            hidden_size=64,
+            num_hidden_layers=2,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=vocab,
+            tie_word_embeddings=False,
+        )
+        model = qwen2_mod.Model(args)
+
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+
+    # Long prompt (T=64 > hot_window=16) to trigger layerwise L4 prefill, and short prompt (T=24) for exact streaming!
+    toks_long = mx.array(rng.integers(0, vocab, size=(1, 64), dtype=np.int32))
+    toks_stream = mx.array(rng.integers(0, vocab, size=(1, 24), dtype=np.int32))
+    next_tok = mx.array([[7]], dtype=mx.int32)
+
+    # Stock exact references BEFORE attach()
+    from mlx_lm.models.cache import KVCache
+
+    stock_c_long = [KVCache() for _ in model.layers]
+    stock_long = model(toks_long, cache=stock_c_long)[:, -1:, :]
+    stock_dec_after_long = model(next_tok, cache=stock_c_long)
+    stock_stream = model(toks_stream)[:, -1:, :]
+    mx.eval(stock_long, stock_dec_after_long, stock_stream)
+
+    assert detect_architecture(model) == "gqa"
+    attach(
+        model,
+        nvme_dir=tmp_path / f"nvme_{arch_case}",
+        hot_window=16,
+        l2_slots=32,
+        l4_frac=1.0,
+        refresh_interval=4,
+    )
+    assert model._horizonkv_info["family"] == "gqa"
+    assert model._horizonkv_info["patched_layers"] == 2
+
+    # 1. Auto mode (T=64 > hot_window=16 -> triggers layerwise Flash L4 prefill)
+    c_auto = model.make_cache()
+    try:
+        out_auto = prefill(model, toks_long, c_auto, mode="auto", q_chunk=16)
+        mx.eval(out_auto)
+        assert out_auto.shape == (1, 1, vocab)
+        assert all(c.offset == 64 for c in c_auto)
+        diff_auto = float(mx.max(mx.abs(out_auto.astype(mx.float32) - stock_long.astype(mx.float32))).item())
+        assert diff_auto < 0.003, f"{arch_case} layerwise max_abs_diff={diff_auto:.6f} >= 0.003"
+        assert int(mx.argmax(out_auto[0, 0]).item()) == int(mx.argmax(stock_long[0, 0]).item())
+
+        # Post-prefill single-token decode via HorizonGQAAttention (exercises Cohere LayerNorm2D / OLMo2 full QK-norm)
+        out_dec = model(next_tok, cache=c_auto)
+        mx.eval(out_dec)
+        assert out_dec.shape == (1, 1, vocab)
+        assert all(c.offset == 65 for c in c_auto)
+        assert mx.all(mx.isfinite(out_dec)).item()
+        diff_dec = float(mx.max(mx.abs(out_dec.astype(mx.float32) - stock_dec_after_long.astype(mx.float32))).item())
+        assert diff_dec < 5e-2, f"{arch_case} post-layerwise decode max_abs_diff={diff_dec:.6f}"
+        assert int(mx.argmax(out_dec[0, 0]).item()) == int(mx.argmax(stock_dec_after_long[0, 0]).item())
+    finally:
+        close_cache(c_auto)
+
+    # 2. Streaming mode (T=24 with hot_window=32 -> exercises HorizonGQAAttention.__call__ directly with zero eviction!)
+    attach(
+        model,
+        nvme_dir=tmp_path / f"nvme_st_{arch_case}",
+        hot_window=32,
+        l2_slots=16,
+        l4_frac=1.0,
+        refresh_interval=4,
+    )
+    c_stream = model.make_cache()
+    try:
+        out_stream = prefill(model, toks_stream, c_stream, mode="streaming", q_chunk=12)
+        mx.eval(out_stream)
+        assert out_stream.shape == (1, 1, vocab)
+        assert all(c.offset == 24 for c in c_stream)
+        diff_stream = float(mx.max(mx.abs(out_stream.astype(mx.float32) - stock_stream.astype(mx.float32))).item())
+        assert diff_stream < 0.003, f"{arch_case} streaming max_abs_diff={diff_stream:.6f} >= 0.003"
+        assert int(mx.argmax(out_stream[0, 0]).item()) == int(mx.argmax(stock_stream[0, 0]).item())
+    finally:
+        close_cache(c_stream)
+
+    # 3. Streaming mode PAST hot_window (T=64 with hot_window=16, l2_slots=64 -> retains all 64 tokens across L0+L1+L2 int8!)
+    attach(
+        model,
+        nvme_dir=tmp_path / f"nvme_st_long_{arch_case}",
+        hot_window=16,
+        l2_slots=64,
+        l4_frac=1.0,
+        refresh_interval=4,
+    )
+    c_st_long = model.make_cache()
+    try:
+        out_st_long = prefill(model, toks_long, c_st_long, mode="streaming", q_chunk=16)
+        mx.eval(out_st_long)
+        diff_st_long = float(mx.max(mx.abs(out_st_long.astype(mx.float32) - stock_long.astype(mx.float32))).item())
+        assert diff_st_long < 5e-2, f"{arch_case} streaming-long max_abs_diff={diff_st_long:.6f} >= 5e-2"
+        assert int(mx.argmax(out_st_long[0, 0]).item()) == int(mx.argmax(stock_long[0, 0]).item())
+    finally:
+        close_cache(c_st_long)
+
+
+def test_audit4_strict_rejection_of_unknown_nonstandard_gqa_layouts():
+    """Layerwise GQA prefill & GQA detection MUST strictly reject unknown block layouts & bad Q/K norm shapes."""
+    from horizonkv.gqa_cache import is_standard_gqa_attention, prefill_gqa_layerwise_l4
+
+    dim, n_q, n_kv, d_h = 32, 4, 2, 8
+
+    class _MiniAttn(nn.Module):
+        def __init__(self, bad_qnorm: bool = False):
+            super().__init__()
+            self.n_heads = n_q
+            self.n_kv_heads = n_kv
+            self.head_dim = d_h
+            self.scale = d_h**-0.5
+            self.q_proj = nn.Linear(dim, n_q * d_h, bias=False)
+            self.k_proj = nn.Linear(dim, n_kv * d_h, bias=False)
+            self.v_proj = nn.Linear(dim, n_kv * d_h, bias=False)
+            self.o_proj = nn.Linear(n_q * d_h, dim, bias=False)
+            self.rope = nn.RoPE(d_h)
+            if bad_qnorm:
+                # Wrong shape: neither (d_h,), (n_q*d_h,), nor (n_q, d_h)
+                self.q_norm = nn.RMSNorm(d_h + 3)
+
+    assert is_standard_gqa_attention(_MiniAttn(bad_qnorm=False)) is True
+    assert is_standard_gqa_attention(_MiniAttn(bad_qnorm=True)) is False
+
+    # Case 1: Apertus-style custom norm names (attention_layernorm + feedforward_layernorm)
+    class _ApertusLikeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention_layernorm = nn.RMSNorm(dim)
+            self.self_attn = _MiniAttn()
+            self.feedforward_layernorm = nn.RMSNorm(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+    # Case 2: Jamba-style input_layernorm + pre_ff_layernorm (MUST NOT be misclassified as parallel Cohere!)
+    class _JambaLikeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(dim)
+            self.self_attn = _MiniAttn()
+            self.pre_ff_layernorm = nn.RMSNorm(dim)
+            self.feed_forward = nn.Linear(dim, dim, bias=False)
+
+    # Case 3: Missing norms altogether
+    class _NormlessLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _MiniAttn()
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+    class _WrapModel(nn.Module):
+        def __init__(self, layer):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, dim)
+            self.layers = [layer]
+            self.norm = nn.RMSNorm(dim)
+            self.lm_head = nn.Linear(dim, 32, bias=False)
+
+    ids = mx.array([[1, 2, 3, 4]], dtype=mx.int32)
+    for bad_layer in (_ApertusLikeLayer(), _JambaLikeLayer(), _NormlessLayer()):
+        bad_m = _WrapModel(bad_layer)
+        c = HorizonGQACache(n_q=n_q, n_kv=n_kv, head_dim=d_h, hot_window=8, sink=2, k_ep=4)
+        try:
+            with pytest.raises(ValueError, match="Unsupported non-standard GQA TransformerBlock"):
+                prefill_gqa_layerwise_l4(bad_m, ids, [c])
+            assert c.offset == 0, "Cache MUST remain untouched when layout validation fails!"
+        finally:
+            c.close()
+
+
+def test_audit6_hkv_wrap_sitecustomize_prefill_mode_and_lazy_import(tmp_path: Path):
+    """Verify `hkv wrap` / `sitecustomize` wires `HKV_PREFILL_MODE=layerwise|streaming` into
+    `mlx_lm.generate.generate_step` with zero eager `mlx` import and loud failure on invalid modes.
+    """
+    probe_script = r"""
+import sys
+# 1. Verify ZERO eager mlx / mlx_lm imports at startup!
+assert "mlx" not in sys.modules, "sitecustomize eagerly imported mlx!"
+assert "mlx.core" not in sys.modules, "sitecustomize eagerly imported mlx.core!"
+assert "mlx_lm" not in sys.modules, "sitecustomize eagerly imported mlx_lm!"
+
+import importlib
+import os
+import mlx.core as mx
+import mlx_lm
+from mlx_lm.models.qwen2.config import ModelArgs
+from mlx_lm.models.qwen2.model import Model
+import horizonkv
+attach_mod = importlib.import_module("horizonkv.attach")
+
+gen_mod = importlib.import_module("mlx_lm.generate")
+mode = os.environ["HKV_PREFILL_MODE"]
+assert getattr(gen_mod.generate_step, "_horizonkv_wrapped", False), "generate_step not wrapped"
+assert getattr(gen_mod.generate_step, "_horizonkv_prefill_mode", None) == mode
+
+mx.random.seed(606)
+args = ModelArgs(
+    model_type="qwen2",
+    hidden_size=64,
+    num_hidden_layers=2,
+    intermediate_size=128,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    rms_norm_eps=1e-6,
+    vocab_size=64,
+    tie_word_embeddings=False,
+)
+model = Model(args)
+model.set_dtype(mx.bfloat16)
+mx.eval(model.parameters())
+horizonkv.attach(model, hot_window=16, l2_slots=8, l4_frac=1.0)
+
+lw_calls = []
+orig_prefill = attach_mod.prefill
+def _spy_prefill(m, ids, caches, *, mode="auto", q_chunk=1024):
+    lw_calls.append((mode, int(ids.shape[-1]) if hasattr(ids, "shape") else len(ids)))
+    return orig_prefill(m, ids, caches, mode=mode, q_chunk=q_chunk)
+attach_mod.prefill = _spy_prefill
+
+stream_prompt_lens = []
+orig_call = Model.__call__
+def _spy_model_call(self, inputs, cache=None):
+    L = int(inputs.shape[1])
+    if L > 1:
+        stream_prompt_lens.append(L)
+    return orig_call(self, inputs, cache=cache)
+Model.__call__ = _spy_model_call
+
+caches = model.make_cache()
+try:
+    prompt = mx.array(list(range(40)), dtype=mx.int32)
+    out = list(gen_mod.generate_step(prompt, model, max_tokens=3, prompt_cache=caches, prefill_step_size=16))
+    assert len(out) == 3
+    if mode == "layerwise":
+        assert lw_calls == [("layerwise", 40)], f"Expected 1 layerwise prefill of 40, got {lw_calls}"
+        assert stream_prompt_lens == [], f"Expected 0 streaming prompt calls in layerwise mode, got {stream_prompt_lens}"
+    elif mode == "streaming":
+        assert lw_calls == [], f"Expected 0 layerwise prefill calls in streaming mode, got {lw_calls}"
+        assert len(stream_prompt_lens) >= 1, f"Expected streaming prompt calls, got {stream_prompt_lens}"
+    print(f"WRAP_PREFILL_{mode.upper()}_OK")
+finally:
+    horizonkv.close_cache(caches)
+"""
+    for mode in ("layerwise", "streaming"):
+        env = build_wrap_env(nvme_dir=tmp_path / f"wrap_{mode}", prefill_mode=mode, quiet=True)
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert f"WRAP_PREFILL_{mode.upper()}_OK" in proc.stdout
+
+    # Invalid HKV_PREFILL_MODE MUST fail loudly when importing mlx_lm.generate!
+    bad_env = build_wrap_env(nvme_dir=tmp_path / "wrap_bad", prefill_mode="auto", quiet=True)
+    bad_env["HKV_PREFILL_MODE"] = "invalid_xyz"
+    proc_bad = subprocess.run(
+        [sys.executable, "-c", "import mlx_lm.generate"],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bad.returncode != 0
+    assert "Invalid HKV_PREFILL_MODE" in proc_bad.stderr
+
+
+def test_audit7_full_prompt_generate_step_wrapper_exact_parity(tmp_path: Path):
+    """Full-prompt `generate_step` wrapper matches direct `horizonkv.prefill()` to `0.000000` on
+    first-token logprobs & sampled token, and handles `max_tokens=1`, stop tokens, `logits_processors`,
+    progress callbacks, non-fresh caches, multi-token continuation, and MLA models cleanly.
+    """
+    import importlib
+    from horizonkv.attach import prefill
+    from horizonkv.cli import layerwise_generate_step_context, wrap_generate_step_with_layerwise
+
+    gen_mod = importlib.import_module("mlx_lm.generate")
+
+    # Invalid prefill_mode raises ValueError loudly
+    with pytest.raises(ValueError, match="Invalid prefill_mode"):
+        wrap_generate_step_with_layerwise(gen_mod.generate_step, prefill_mode="bogus")
+    with pytest.raises(ValueError, match="Invalid prefill_mode"):
+        with layerwise_generate_step_context(prefill_mode="bogus"):
+            pass
+
+    # Build a GQA model with hot_window=16 and T=48 (3x hot_window so old prompt[:-1] split WOULD drift!)
+    mx.random.seed(707)
+    vocab = 128
+    model = _make_standard_gqa_lm(vocab=vocab, dim=64, n_heads=4, n_kv_heads=2, head_dim=32, gemma_style_layer1=False)
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    attach(model, nvme_dir=tmp_path / "audit7_gqa", hot_window=16, l2_slots=8, l4_frac=1.0, refresh_interval=4)
+
+    prompt_list = [(i * 7 + 3) % vocab for i in range(48)]
+    prompt_arr = mx.array(prompt_list, dtype=mx.int32)
+
+    # 1. Compute direct `horizonkv.prefill()` + manual multi-step continuation reference
+    c_ref = model.make_cache()
+    try:
+        ref_logits0 = prefill(model, prompt_arr, c_ref, mode="layerwise", q_chunk=16)
+        ref_last0 = ref_logits0[:, -1, :]
+        ref_lp0 = (ref_last0 - mx.logsumexp(ref_last0, keepdims=True)).squeeze(0)
+        ref_tok0 = int(mx.argmax(ref_lp0, axis=-1).item())
+        mx.eval(ref_lp0)
+
+        # Manual 4-token greedy trajectory starting from direct prefill()
+        ref_tokens = [ref_tok0]
+        ref_lps = [ref_lp0]
+        cur_y = ref_tok0
+        for _ in range(3):
+            step_logits = model(mx.array([[cur_y]], dtype=mx.int32), cache=c_ref)[:, -1, :]
+            step_lp = (step_logits - mx.logsumexp(step_logits, keepdims=True)).squeeze(0)
+            cur_y = int(mx.argmax(step_lp, axis=-1).item())
+            mx.eval(step_lp)
+            ref_tokens.append(cur_y)
+            ref_lps.append(step_lp)
+    finally:
+        close_cache(c_ref)
+
+    # 2. Exact 0.000000 parity on first token AND full 4-token continuation + progress callback
+    wrapped_auto = wrap_generate_step_with_layerwise(gen_mod.generate_step, prefill_mode="auto")
+    c_wrap = model.make_cache()
+    progress_events: list[tuple[int, int]] = []
+    try:
+        gen_out = list(
+            wrapped_auto(
+                prompt_arr,
+                model,
+                max_tokens=4,
+                prompt_cache=c_wrap,
+                prefill_step_size=16,
+                prompt_progress_callback=lambda done, tot: progress_events.append((int(done), int(tot))),
+            )
+        )
+        assert len(gen_out) == 4
+        assert progress_events == [(0, 48), (48, 48)]
+        assert gen_out[0][0] == ref_tok0
+        first_diff = float(mx.max(mx.abs(gen_out[0][1].astype(mx.float32) - ref_lp0.astype(mx.float32))).item())
+        assert first_diff == 0.0, f"First-token logprobs drifted from direct prefill(): {first_diff}"
+        assert [t for t, _ in gen_out] == ref_tokens
+        for step_i in range(4):
+            d_i = float(mx.max(mx.abs(gen_out[step_i][1].astype(mx.float32) - ref_lps[step_i].astype(mx.float32))).item())
+            assert d_i == 0.0, f"Step {step_i} logprobs mismatch: {d_i}"
+    finally:
+        close_cache(c_wrap)
+
+    # 3. `max_tokens=1`: yields exactly 1 token, exact 0.000000 logprobs, cache.offset == 48, 0 orig_generate_step calls!
+    orig_called = {"n": 0}
+
+    def _forbid_orig(*args, **kwargs):
+        orig_called["n"] += 1
+        return gen_mod.generate_step(*args, **kwargs)
+
+    wrapped_one = wrap_generate_step_with_layerwise(_forbid_orig, prefill_mode="layerwise")
+    c_one = model.make_cache()
+    try:
+        out_one = list(wrapped_one(prompt_arr, model, max_tokens=1, prompt_cache=c_one, prefill_step_size=16))
+        assert len(out_one) == 1
+        assert out_one[0][0] == ref_tok0
+        assert float(mx.max(mx.abs(out_one[0][1].astype(mx.float32) - ref_lp0.astype(mx.float32))).item()) == 0.0
+        assert c_one[0].offset == 48
+        assert orig_called["n"] == 0
+    finally:
+        close_cache(c_one)
+
+    # 4. `logits_processors`: verify exact full token history on step 0 AND continuation steps!
+    forced_tok0 = (ref_tok0 + 5) % vocab
+    forced_tok1 = (ref_tok0 + 11) % vocab
+    seen_histories: list[list[int]] = []
+
+    def _recording_lp(tokens: mx.array, logits: mx.array) -> mx.array:
+        hist = [int(x) for x in tokens.tolist()]
+        seen_histories.append(hist)
+        boost = mx.zeros_like(logits)
+        if len(hist) == 48:
+            boost[:, forced_tok0] = 50.0
+        elif len(hist) == 49:
+            boost[:, forced_tok1] = 50.0
+        return logits + boost
+
+    c_lp = model.make_cache()
+    try:
+        out_lp = list(
+            wrapped_auto(
+                prompt_arr,
+                model,
+                max_tokens=3,
+                logits_processors=[_recording_lp],
+                prompt_cache=c_lp,
+                prefill_step_size=16,
+            )
+        )
+        assert len(out_lp) == 3
+        assert out_lp[0][0] == forced_tok0
+        assert out_lp[1][0] == forced_tok1
+        # Verify step 0 received exact `prompt`, step 1 received `prompt + [forced_tok0]`,
+        # step 2 received `prompt + [forced_tok0, forced_tok1]`!
+        assert seen_histories[0] == prompt_list
+        assert seen_histories[1] == prompt_list + [forced_tok0]
+        assert seen_histories[2] == prompt_list + [forced_tok0, forced_tok1]
+        # Verify processed first-token logprobs match manually processed direct prefill() to 0.000000!
+        manual_boost = mx.zeros_like(ref_last0)
+        manual_boost[:, forced_tok0] = 50.0
+        manual_l0 = ref_last0 + manual_boost
+        manual_lp0 = (manual_l0 - mx.logsumexp(manual_l0, keepdims=True)).squeeze(0)
+        mx.eval(manual_lp0)
+        assert float(mx.max(mx.abs(out_lp[0][1].astype(mx.float32) - manual_lp0.astype(mx.float32))).item()) == 0.0
+    finally:
+        close_cache(c_lp)
+
+    # 5. `stream_generate` via `layerwise_generate_step_context` with stop tokens (EOS on token 0 & token 2)
+    class _MiniTokenizer:
+        def __init__(self, eos_ids: set[int]):
+            self.eos_token_ids = set(eos_ids)
+            self.eos_token_id = next(iter(eos_ids))
+            self.bos_token = None
+            self.chat_template = None
+
+        def get_vocab(self) -> dict[str, int]:
+            return {f"<{i}>": i for i in range(vocab)}
+
+        def decode(self, ids: list[int]) -> str:
+            return "".join(f"<{int(i)}>" for i in ids)
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            return [0]
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            return ""
+
+    # 5a. Stop immediately on token 0 (`ref_tok0` is EOS)
+    c_eos0 = model.make_cache()
+    try:
+        tok_eos0 = _MiniTokenizer({ref_tok0})
+        with layerwise_generate_step_context(prefill_mode="auto"):
+            resps0 = list(
+                gen_mod.stream_generate(
+                    model, tok_eos0, prompt=prompt_list, max_tokens=5, prompt_cache=c_eos0, prefill_step_size=16
+                )
+            )
+        assert len(resps0) == 1
+        assert resps0[0].token == ref_tok0
+        assert resps0[0].finish_reason == "stop"
+        assert resps0[0].prompt_tokens == 48
+        assert float(mx.max(mx.abs(resps0[0].logprobs.astype(mx.float32) - ref_lp0.astype(mx.float32))).item()) == 0.0
+        assert c_eos0[0].offset == 48
+    finally:
+        close_cache(c_eos0)
+
+    # 5b. Unbounded `max_tokens=-1` stopping cleanly on 3rd token (`ref_tokens[2]` is EOS)
+    c_eos2 = model.make_cache()
+    try:
+        tok_eos2 = _MiniTokenizer({ref_tokens[2]})
+        with layerwise_generate_step_context(prefill_mode="auto"):
+            resps2 = list(
+                gen_mod.stream_generate(
+                    model, tok_eos2, prompt=prompt_list, max_tokens=-1, prompt_cache=c_eos2, prefill_step_size=16
+                )
+            )
+        assert [r.token for r in resps2] == ref_tokens[:3]
+        assert resps2[-1].finish_reason == "stop"
+        assert resps2[-1].prompt_tokens == 48
+    finally:
+        close_cache(c_eos2)
+
+    # Verify `layerwise_generate_step_context` restored `mlx_lm.generate.generate_step` cleanly
+    assert not getattr(gen_mod.generate_step, "_horizonkv_wrapped", False)
+
+    # 6. Non-fresh cache (`offset > 0`) under `prefill_mode="layerwise"` cleanly falls through without error!
+    c_nf = model.make_cache()
+    try:
+        wrapped_lw = wrap_generate_step_with_layerwise(gen_mod.generate_step, prefill_mode="layerwise")
+        _ = list(wrapped_lw(prompt_arr[:10], model, max_tokens=1, prompt_cache=c_nf, prefill_step_size=16))
+        assert c_nf[0].offset == 10
+        cont = list(wrapped_lw(prompt_arr[10:15], model, max_tokens=2, prompt_cache=c_nf, prefill_step_size=16))
+        assert len(cont) == 2
+        assert c_nf[0].offset >= 15
+    finally:
+        close_cache(c_nf)
+
+    # 7. Exact 0.000000 parity on an attached MLA model as well!
+    class _MiniMLAAttn(nn.Module):
+        def __init__(self, hidden: int = 64, num_heads: int = 4, d_c: int = 32, d_nope: int = 16, d_pe: int = 16, d_v: int = 16):
+            super().__init__()
+            self.num_heads = num_heads
+            self.q_lora_rank = None
+            self.kv_lora_rank = d_c
+            self.qk_nope_head_dim = d_nope
+            self.qk_rope_head_dim = d_pe
+            self.v_head_dim = d_v
+            self.q_head_dim = d_nope + d_pe
+            self.scale = self.q_head_dim**-0.5
+            self.q_proj = nn.Linear(hidden, num_heads * self.q_head_dim, bias=False)
+            self.kv_a_proj_with_mqa = nn.Linear(hidden, d_c + d_pe, bias=False)
+            self.kv_a_layernorm = nn.RMSNorm(d_c)
+            self.kv_b_proj = nn.Linear(d_c, num_heads * (d_nope + d_v), bias=False)
+            self.o_proj = nn.Linear(num_heads * d_v, hidden, bias=False)
+            self.rope = nn.RoPE(d_pe, traditional=True)
+
+    class _MiniMLALayer(nn.Module):
+        def __init__(self, hidden: int = 64):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(hidden)
+            self.self_attn = _MiniMLAAttn(hidden=hidden)
+            self.post_attention_layernorm = nn.RMSNorm(hidden)
+            self.mlp = nn.Linear(hidden, hidden, bias=False)
+
+        def __call__(self, x, mask=None, cache=None):
+            h = x + self.self_attn(self.input_layernorm(x), mask=mask, cache=cache)
+            return h + self.mlp(self.post_attention_layernorm(h))
+
+    class _MiniMLAModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(vocab, 64)
+            self.layers = [_MiniMLALayer(64), _MiniMLALayer(64)]
+            self.norm = nn.RMSNorm(64)
+            self.lm_head = nn.Linear(64, vocab, bias=False)
+
+        def __call__(self, inputs, cache=None):
+            h = self.embed_tokens(inputs)
+            if cache is None:
+                cache = [None] * len(self.layers)
+            for layer, c in zip(self.layers, cache):
+                h = layer(h, mask=c.make_mask(h.shape[1]) if c is not None else "causal", cache=c)
+            return self.lm_head(self.norm(h))
+
+    mx.random.seed(808)
+    mla_m = _MiniMLAModel()
+    mla_m.set_dtype(mx.bfloat16)
+    mx.eval(mla_m.parameters())
+    attach(mla_m, nvme_dir=tmp_path / "audit7_mla", hot_window=16, refresh_interval=4)
+
+    mc_ref = mla_m.make_cache()
+    mc_wrap = mla_m.make_cache()
+    try:
+        mla_ref_logits = prefill(mla_m, prompt_arr, mc_ref, mode="auto", q_chunk=16)[:, -1, :]
+        mla_ref_lp = (mla_ref_logits - mx.logsumexp(mla_ref_logits, keepdims=True)).squeeze(0)
+        mla_ref_tok = int(mx.argmax(mla_ref_lp, axis=-1).item())
+        mx.eval(mla_ref_lp)
+
+        mla_out = list(wrapped_auto(prompt_arr, mla_m, max_tokens=2, prompt_cache=mc_wrap, prefill_step_size=16))
+        assert len(mla_out) == 2
+        assert mla_out[0][0] == mla_ref_tok
+        assert float(mx.max(mx.abs(mla_out[0][1].astype(mx.float32) - mla_ref_lp.astype(mx.float32))).item()) == 0.0
+    finally:
+        close_cache(mc_ref)
+        close_cache(mc_wrap)
+

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
 import warnings
 from pathlib import Path
@@ -56,9 +57,11 @@ def _load_ext() -> Optional[Any]:
             from torch.utils.cpp_extension import load
 
             src = Path(__file__).resolve().parent / "csrc" / "flash_decode_int8.cu"
+            extra_cuda_cflags = ["-DUSE_CUDA=1"] if sys.platform == "win32" else None
             _EXT_MODULE = load(
                 name="horizonkv_flash_decode_int8",
                 sources=[str(src)],
+                extra_cuda_cflags=extra_cuda_cflags,
                 verbose=False,
             )
             return _EXT_MODULE

@@ -480,6 +480,58 @@ def _normalize_gqa_custom_mask(
     raise TypeError(f"Unsupported mask dtype {m4.dtype} for HorizonGQAAttention.")
 
 
+def _is_supported_qk_norm_module(norm: Any, n_heads: int, head_dim: int) -> bool:
+    """Validate that an optional Q/K norm module matches a verified per-head or full-projection shape."""
+    if norm is None:
+        return True
+    w = getattr(norm, "weight", None)
+    if w is None:
+        return True
+    if w.ndim == 1:
+        return int(w.shape[-1]) in (head_dim, n_heads * head_dim)
+    if w.ndim == 2:
+        return tuple(int(s) for s in w.shape) == (n_heads, head_dim)
+    return False
+
+
+def _apply_qk_norm(
+    x: mx.array,
+    norm: Optional[nn.Module],
+    B: int,
+    L: int,
+    n_heads: int,
+    head_dim: int,
+) -> mx.array:
+    """Apply optional Q/K norm and return `(B, L, n_heads, head_dim)`.
+
+    Supports:
+      - Full-projection 1D norm (OLMo2 `nn.RMSNorm(n_heads * head_dim)`) applied on
+        `(B, L, n_heads * head_dim)` BEFORE splitting heads.
+      - Per-head 2D norm (Cohere `LayerNorm2D(n_heads, head_dim)`) applied on
+        `(B, L, n_heads, head_dim)` BEFORE transposing to `(B, n_heads, L, head_dim)`.
+      - Per-head 1D norm (Qwen3, Qwen3.5, Gemma3 `nn.RMSNorm(head_dim)`) applied on
+        `(B, L, n_heads, head_dim)`.
+    """
+    if norm is None:
+        return x if x.ndim == 4 else x.reshape(B, L, n_heads, head_dim)
+    w = getattr(norm, "weight", None)
+    if w is not None:
+        if w.ndim == 1 and int(w.shape[-1]) == n_heads * head_dim and n_heads > 1:
+            x_flat = x.reshape(B, L, n_heads * head_dim) if x.ndim == 4 else x
+            return norm(x_flat).reshape(B, L, n_heads, head_dim)
+        if (w.ndim == 1 and int(w.shape[-1]) == head_dim) or (
+            w.ndim == 2 and tuple(int(s) for s in w.shape) == (n_heads, head_dim)
+        ):
+            x_4d = x if x.ndim == 4 else x.reshape(B, L, n_heads, head_dim)
+            return norm(x_4d)
+        raise ValueError(
+            f"Unsupported Q/K norm weight shape {tuple(w.shape)} for "
+            f"(n_heads={n_heads}, head_dim={head_dim})."
+        )
+    x_4d = x if x.ndim == 4 else x.reshape(B, L, n_heads, head_dim)
+    return norm(x_4d)
+
+
 def infer_gqa_dims(attn: nn.Module) -> tuple[int, int, int]:
     """Infer `(n_heads, n_kv_heads, head_dim)` from any standard mlx_lm GQA Attention module."""
     orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
@@ -487,10 +539,29 @@ def infer_gqa_dims(attn: nn.Module) -> tuple[int, int, int]:
     n_kv = int(getattr(orig, "n_kv_heads", getattr(orig, "num_key_value_heads", n_q)) or 0)
     head_dim = int(getattr(orig, "head_dim", 0) or 0)
     if head_dim <= 0:
-        if getattr(orig, "q_norm", None) is not None and hasattr(orig.q_norm, "weight"):
-            head_dim = int(orig.q_norm.weight.shape[-1])
-        elif getattr(orig, "k_norm", None) is not None and hasattr(orig.k_norm, "weight"):
-            head_dim = int(orig.k_norm.weight.shape[-1])
+        use_qk_norm = bool(getattr(orig, "use_qk_norm", True))
+        q_norm = getattr(orig, "q_norm", None) if use_qk_norm else None
+        k_norm = getattr(orig, "k_norm", None) if use_qk_norm else None
+        if q_norm is not None and hasattr(q_norm, "weight"):
+            qw = q_norm.weight
+            if qw.ndim == 2:
+                head_dim = int(qw.shape[-1])
+            elif qw.ndim == 1:
+                w_q = getattr(getattr(orig, "q_proj", None), "weight", None)
+                if w_q is not None and n_q > 1 and int(qw.shape[-1]) == int(w_q.shape[0]):
+                    head_dim = int(qw.shape[-1]) // n_q
+                else:
+                    head_dim = int(qw.shape[-1])
+        elif k_norm is not None and hasattr(k_norm, "weight"):
+            kw = k_norm.weight
+            if kw.ndim == 2:
+                head_dim = int(kw.shape[-1])
+            elif kw.ndim == 1:
+                w_k = getattr(getattr(orig, "k_proj", None), "weight", None)
+                if w_k is not None and n_kv > 1 and int(kw.shape[-1]) == int(w_k.shape[0]):
+                    head_dim = int(kw.shape[-1]) // n_kv
+                else:
+                    head_dim = int(kw.shape[-1])
         elif hasattr(orig, "k_proj") and hasattr(orig.k_proj, "weight") and n_kv > 0:
             head_dim = int(orig.k_proj.weight.shape[0]) // n_kv
         elif hasattr(orig, "v_proj") and hasattr(orig.v_proj, "weight") and n_kv > 0:
@@ -539,33 +610,33 @@ class HorizonGQAAttention(nn.Module):
         kv_len = offset + L
         custom_mask_4d, custom_mask_is_add = _normalize_gqa_custom_mask(mask, n_q, L, kv_len)
 
-        # 1. Q/K/V projections (supports standard q/k/v_proj, fused qkv_proj, AND Qwen3.5 gated q_proj!)
+        # 1. Q/K/V projections + optional QK-Norm (supports standard q/k/v_proj, fused qkv_proj,
+        #    Qwen3.5 gated q_proj, OLMo2 full-projection QK-norm, Cohere 2D LayerNorm2D, Qwen3/Gemma3 per-head norm!)
+        use_qk_norm = bool(getattr(attn, "use_qk_norm", True))
+        q_norm = getattr(attn, "q_norm", None) if use_qk_norm else None
+        k_norm = getattr(attn, "k_norm", None) if use_qk_norm else None
+
         gate: Optional[mx.array] = None
         if self._is_gated_q_proj:
             q_proj_out = attn.q_proj(x)
-            q, gate = mx.split(q_proj_out.reshape(B, L, n_q, 2 * d_h), 2, axis=-1)
+            q_raw_4d, gate = mx.split(q_proj_out.reshape(B, L, n_q, 2 * d_h), 2, axis=-1)
             gate = gate.reshape(B, L, n_q * d_h)
-            k = attn.k_proj(x).reshape(B, L, n_kv, d_h)
+            q = _apply_qk_norm(q_raw_4d, q_norm, B, L, n_q, d_h)
+            k = _apply_qk_norm(attn.k_proj(x), k_norm, B, L, n_kv, d_h)
             v = attn.v_proj(x).reshape(B, L, n_kv, d_h)
         elif hasattr(attn, "qkv_proj"):
             qkv = attn.qkv_proj(x)
             q_end = n_q * d_h
             k_end = q_end + n_kv * d_h
-            q, k, v = mx.split(qkv, [q_end, k_end], axis=-1)
-            q = q.reshape(B, L, n_q, d_h)
-            k = k.reshape(B, L, n_kv, d_h)
-            v = v.reshape(B, L, n_kv, d_h)
+            q_flat, k_flat, v_flat = mx.split(qkv, [q_end, k_end], axis=-1)
+            q = _apply_qk_norm(q_flat, q_norm, B, L, n_q, d_h)
+            k = _apply_qk_norm(k_flat, k_norm, B, L, n_kv, d_h)
+            v = v_flat.reshape(B, L, n_kv, d_h)
         else:
-            q, k, v = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
-            q = q.reshape(B, L, n_q, d_h)
-            k = k.reshape(B, L, n_kv, d_h)
-            v = v.reshape(B, L, n_kv, d_h)
-
-        # Optional QK-Norm (Qwen3, Qwen3-MoE, Qwen3.5, Qwen3-Next, Gemma3, etc.)
-        if getattr(attn, "q_norm", None) is not None:
-            q = attn.q_norm(q)
-        if getattr(attn, "k_norm", None) is not None:
-            k = attn.k_norm(k)
+            q_flat, k_flat, v_flat = attn.q_proj(x), attn.k_proj(x), attn.v_proj(x)
+            q = _apply_qk_norm(q_flat, q_norm, B, L, n_q, d_h)
+            k = _apply_qk_norm(k_flat, k_norm, B, L, n_kv, d_h)
+            v = v_flat.reshape(B, L, n_kv, d_h)
 
         q_raw = q.transpose(0, 2, 1, 3)  # (1, H, L, D)
         k_raw = k.transpose(0, 2, 1, 3)  # (1, G, L, D)
@@ -677,6 +748,12 @@ def is_standard_gqa_attention(attn: Any) -> bool:
     w_o = getattr(attn.o_proj, "weight", None)
     if w_o is not None and not hasattr(attn.o_proj, "bits"):
         if int(w_o.shape[1]) != n_q * d_h:
+            return False
+    use_qk_norm = bool(getattr(attn, "use_qk_norm", True))
+    if use_qk_norm:
+        if not _is_supported_qk_norm_module(getattr(attn, "q_norm", None), n_q, d_h):
+            return False
+        if not _is_supported_qk_norm_module(getattr(attn, "k_norm", None), n_kv, d_h):
             return False
     return True
 
@@ -846,6 +923,87 @@ def _make_non_hkv_layer_mask(layer: Any, inner: Any, cache: Any, seq_len: int) -
     return "causal"
 
 
+_KNOWN_GQA_BLOCK_SUBMODULES = frozenset((
+    "self_attn",
+    "mlp",
+    "block_sparse_moe",
+    "feed_forward",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+))
+
+
+def _contains_nn_module(obj: Any) -> bool:
+    if isinstance(obj, nn.Module):
+        return True
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_nn_module(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_contains_nn_module(x) for x in obj.values())
+    return False
+
+
+def _classify_gqa_block_layout(layer: nn.Module) -> str:
+    """Classify a HorizonKV GQA TransformerBlock into a verified residual/norm layout.
+
+    Returns one of:
+      - `"standard"`: pre-norm sequential (Llama, Qwen2/3/3.5, Mistral, Mixtral, Phi3)
+      - `"sandwich"`: pre+post sandwich norm (Gemma2, Gemma3)
+      - `"parallel"`: parallel attn + MLP sharing `input_layernorm` (Cohere, Phi)
+      - `"post_norm"`: post-attention + post-FFN norms with no `input_layernorm` (OLMo2, OLMo3, EXAONE4)
+
+    Raises `ValueError` for unknown/non-standard block layouts so layerwise prefill never
+    silently skips norms, drops parallel branches, or mis-wires residual connections.
+    """
+    children = layer.children() if hasattr(layer, "children") and callable(layer.children) else {}
+    unknown_children = sorted(
+        k for k, v in children.items()
+        if k not in _KNOWN_GQA_BLOCK_SUBMODULES and _contains_nn_module(v)
+    )
+    if unknown_children:
+        raise ValueError(
+            f"Unsupported non-standard GQA TransformerBlock layout on {type(layer).__name__}: "
+            f"unrecognized submodules {unknown_children!r}. Use streaming prefill (`mode='streaming'`) instead."
+        )
+    if getattr(layer, "layer_scalar", None) is not None:
+        raise ValueError(
+            f"Unsupported non-standard GQA TransformerBlock layout on {type(layer).__name__}: "
+            "non-standard `layer_scalar` residual scaling is not supported in layerwise prefill."
+        )
+    n_ffn = sum(
+        getattr(layer, attr, None) is not None
+        for attr in ("mlp", "block_sparse_moe", "feed_forward")
+    )
+    if n_ffn > 1:
+        raise ValueError(
+            f"Unsupported non-standard GQA TransformerBlock layout on {type(layer).__name__}: "
+            "multiple FFN submodules found."
+        )
+
+    has_in = getattr(layer, "input_layernorm", None) is not None
+    has_pa = getattr(layer, "post_attention_layernorm", None) is not None
+    has_pre_ffn = getattr(layer, "pre_feedforward_layernorm", None) is not None
+    has_post_ffn = getattr(layer, "post_feedforward_layernorm", None) is not None
+
+    if has_in and has_pa and has_pre_ffn and has_post_ffn:
+        return "sandwich"
+    if has_in and has_pa and not has_pre_ffn and not has_post_ffn:
+        return "standard"
+    if has_in and not has_pa and not has_pre_ffn and not has_post_ffn:
+        return "parallel"
+    if not has_in and has_pa and not has_pre_ffn and has_post_ffn:
+        return "post_norm"
+
+    raise ValueError(
+        f"Unsupported non-standard GQA TransformerBlock norm layout on {type(layer).__name__} "
+        f"(input_layernorm={has_in}, post_attention_layernorm={has_pa}, "
+        f"pre_feedforward_layernorm={has_pre_ffn}, post_feedforward_layernorm={has_post_ffn}). "
+        "Use streaming prefill (`mode='streaming'`) instead."
+    )
+
+
 def prefill_gqa_layerwise_l4(
     model: nn.Module,
     input_ids: mx.array,
@@ -905,6 +1063,34 @@ def prefill_gqa_layerwise_l4(
                     f"layer {li} {type(c).__name__} is non-empty."
                 )
 
+    # Validate all HorizonGQACache layer block layouts & Q/K norm shapes upfront before mutating any cache
+    layer_layouts: dict[int, str] = {}
+    for li, (layer, c) in enumerate(zip(layers, caches)):
+        if not isinstance(c, HorizonGQACache):
+            continue
+        if c.layer_state.l2_bits != 8:
+            raise ValueError(
+                f"prefill_gqa_layerwise_l4 requires 8-bit L2/L4 quantization, got l2_bits={c.layer_state.l2_bits}"
+            )
+        layer_layouts[li] = _classify_gqa_block_layout(layer)
+        raw_attn = getattr(layer, "self_attn", None)
+        if raw_attn is None:
+            raise ValueError(f"Layer {li} ({type(layer).__name__}) has no `self_attn` module.")
+        attn_chk = raw_attn._orig if isinstance(raw_attn, HorizonGQAAttention) else raw_attn
+        if bool(getattr(attn_chk, "use_qk_norm", True)):
+            qn = getattr(attn_chk, "q_norm", None)
+            kn = getattr(attn_chk, "k_norm", None)
+            if not _is_supported_qk_norm_module(qn, c.n_q, c.head_dim):
+                raise ValueError(
+                    f"Unsupported q_norm weight shape {tuple(qn.weight.shape)} on layer {li} "
+                    f"for (n_heads={c.n_q}, head_dim={c.head_dim})."
+                )
+            if not _is_supported_qk_norm_module(kn, c.n_kv, c.head_dim):
+                raise ValueError(
+                    f"Unsupported k_norm weight shape {tuple(kn.weight.shape)} on layer {li} "
+                    f"for (n_kv_heads={c.n_kv}, head_dim={c.head_dim})."
+                )
+
     h = inner.embed_tokens(input_ids)
     if _is_gemma_embedding_scaled(model, inner):
         args_obj = getattr(inner, "args", None) or getattr(model, "args", None)
@@ -917,18 +1103,16 @@ def prefill_gqa_layerwise_l4(
         cache = caches[li]
         if isinstance(cache, HorizonGQACache):
             st = cache.layer_state
-            if st.l2_bits != 8:
-                raise ValueError(
-                    f"prefill_gqa_layerwise_l4 requires 8-bit L2/L4 quantization, got l2_bits={st.l2_bits}"
-                )
+            block_layout = layer_layouts[li]
             raw_attn = layer.self_attn
             attn = raw_attn._orig if isinstance(raw_attn, HorizonGQAAttention) else raw_attn
             n_q, n_kv, d_h = cache.n_q, cache.n_kv, cache.head_dim
             is_gated = is_qwen3_5_gated_gqa_attention(attn)
             has_qkv = hasattr(attn, "qkv_proj")
             rope = getattr(attn, "rope", None)
-            k_norm = getattr(attn, "k_norm", None)
-            q_norm = getattr(attn, "q_norm", None)
+            use_qk_norm = bool(getattr(attn, "use_qk_norm", True))
+            k_norm = getattr(attn, "k_norm", None) if use_qk_norm else None
+            q_norm = getattr(attn, "q_norm", None) if use_qk_norm else None
             in_norm = getattr(layer, "input_layernorm", None)
             post_attn_norm = getattr(layer, "post_attention_layernorm", None)
             pre_ffn_norm = getattr(layer, "pre_feedforward_layernorm", None)
@@ -938,7 +1122,7 @@ def prefill_gqa_layerwise_l4(
                 or getattr(layer, "block_sparse_moe", None)
                 or getattr(layer, "feed_forward", None)
             )
-            use_clip_res = bool(pre_ffn_norm is not None and h.dtype == mx.float16)
+            use_clip_res = bool(block_layout == "sandwich" and h.dtype == mx.float16)
             attn_scale = float(getattr(attn, "scale", d_h**-0.5))
             act_dtype = h.dtype
 
@@ -951,20 +1135,18 @@ def prefill_gqa_layerwise_l4(
                 hc = h[:, c0:c1, :]
                 x = in_norm(hc) if in_norm is not None else hc
                 if is_gated:
-                    kc_raw = attn.k_proj(x).reshape(1, Lc, n_kv, d_h)
+                    kc_flat = attn.k_proj(x)
                     vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
                 elif has_qkv:
                     qkv = attn.qkv_proj(x)
                     q_end = n_q * d_h
                     k_end = q_end + n_kv * d_h
                     _, kc_flat, vc_flat = mx.split(qkv, [q_end, k_end], axis=-1)
-                    kc_raw = kc_flat.reshape(1, Lc, n_kv, d_h)
                     vc = vc_flat.reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
                 else:
-                    kc_raw = attn.k_proj(x).reshape(1, Lc, n_kv, d_h)
+                    kc_flat = attn.k_proj(x)
                     vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
-                if k_norm is not None:
-                    kc_raw = k_norm(kc_raw)
+                kc_raw = _apply_qk_norm(kc_flat, k_norm, 1, Lc, n_kv, d_h)
                 kc_t = kc_raw.transpose(0, 2, 1, 3)  # (1, n_kv, Lc, d_h)
                 kc = rope(kc_t, offset=c0) if rope is not None else kc_t
                 mx.eval(kc, vc)
@@ -1127,16 +1309,17 @@ def prefill_gqa_layerwise_l4(
                 gate: Optional[mx.array] = None
                 if is_gated:
                     q_proj_out = attn.q_proj(x)
-                    qc_raw, gate = mx.split(q_proj_out.reshape(1, L_c, n_q, 2 * d_h), 2, axis=-1)
+                    qc_4d, gate = mx.split(q_proj_out.reshape(1, L_c, n_q, 2 * d_h), 2, axis=-1)
                     gate = gate.reshape(1, L_c, n_q * d_h)
+                    qc_raw = _apply_qk_norm(qc_4d, q_norm, 1, L_c, n_q, d_h)
                 elif has_qkv:
                     qkv = attn.qkv_proj(x)
-                    qc_raw = qkv[..., : n_q * d_h].reshape(1, L_c, n_q, d_h)
+                    qc_flat = qkv[..., : n_q * d_h]
+                    qc_raw = _apply_qk_norm(qc_flat, q_norm, 1, L_c, n_q, d_h)
                 else:
-                    qc_raw = attn.q_proj(x).reshape(1, L_c, n_q, d_h)
+                    qc_flat = attn.q_proj(x)
+                    qc_raw = _apply_qk_norm(qc_flat, q_norm, 1, L_c, n_q, d_h)
 
-                if q_norm is not None:
-                    qc_raw = q_norm(qc_raw)
                 qs = qc_raw.transpose(0, 2, 1, 3)  # (1, n_q, L_c, d_h)
                 if rope is not None:
                     qs = rope(qs, offset=s0)
@@ -1153,25 +1336,34 @@ def prefill_gqa_layerwise_l4(
                     out = (out * mx.sigmoid(gate)).astype(act_dtype)
                 attn_out = attn.o_proj(out)
 
-                if pre_ffn_norm is not None:
-                    if post_attn_norm is not None:
-                        attn_out = post_attn_norm(attn_out)
+                if block_layout == "parallel":
+                    # Cohere / Phi parallel attention + MLP sharing `x = input_layernorm(hc)` in bounded tiles
+                    if ffn is not None:
+                        ffn_out = ffn(x)
+                        h_out = attn_out + ffn_out + hc
+                    else:
+                        h_out = hc + attn_out
+                elif block_layout == "post_norm":
+                    # OLMo2 / OLMo3 / EXAONE4 post-norm block (no input_layernorm)
+                    h_res = hc + post_attn_norm(attn_out)
+                    if ffn is not None:
+                        h_out = h_res + post_ffn_norm(ffn(h_res))
+                    else:
+                        h_out = h_res
+                elif block_layout == "sandwich":
+                    # Gemma2 / Gemma3 pre+post sandwich norm block
+                    attn_out = post_attn_norm(attn_out)
                     h_res = _clip_residual_fp16(hc, attn_out) if use_clip_res else (hc + attn_out)
                     if ffn is not None:
-                        ffn_out = ffn(pre_ffn_norm(h_res))
-                        if post_ffn_norm is not None:
-                            ffn_out = post_ffn_norm(ffn_out)
+                        ffn_out = post_ffn_norm(ffn(pre_ffn_norm(h_res)))
                         h_out = _clip_residual_fp16(h_res, ffn_out) if use_clip_res else (h_res + ffn_out)
                     else:
                         h_out = h_res
                 else:
+                    # Standard pre-norm sequential block (Llama, Qwen2/3/3.5, Mistral, Mixtral, Phi3)
                     h_res = hc + attn_out
                     if ffn is not None:
-                        ffn_in = post_attn_norm(h_res) if post_attn_norm is not None else h_res
-                        ffn_out = ffn(ffn_in)
-                        if post_ffn_norm is not None:
-                            ffn_out = post_ffn_norm(ffn_out)
-                        h_out = h_res + ffn_out
+                        h_out = h_res + ffn(post_attn_norm(h_res))
                     else:
                         h_out = h_res
 
@@ -1212,6 +1404,15 @@ def prefill_gqa_layerwise_l4(
         logits = lm_head(h_last)
     else:
         logits = inner.embed_tokens.as_linear(h_last)
+    logit_scale: Optional[float] = None
+    for obj in (inner, model):
+        args_obj = getattr(obj, "args", None) if obj is not None else None
+        ls = getattr(args_obj, "logit_scale", None) if args_obj is not None else None
+        if ls is not None:
+            logit_scale = float(ls)
+            break
+    if logit_scale is not None and logit_scale != 1.0:
+        logits = logits * logit_scale
     final_cap = getattr(model, "final_logit_softcapping", None)
     if final_cap is not None and float(final_cap) > 0.0:
         cap = float(final_cap)

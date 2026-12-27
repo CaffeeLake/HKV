@@ -2586,3 +2586,208 @@ def test_mps_device_parity_and_cold_resume(tmp_path: Path) -> None:
                 ).cpu()
                 cos = float(F.cosine_similarity(out_res[0, 0].unsqueeze(0), cpu_outs[li][0, 0].unsqueeze(0)).item())
                 assert cos > 0.9999, f"MPS cold-resume ({idx_mode}) diverged from CPU ref: cos={cos}"
+
+
+def test_audit_short_prefix_tiled_continuation_4d_mask_parity() -> None:
+    """Audit #1 regression: a short cached prefix (16 tok) followed by a 256-token continuation
+    split into 128-token tiles MUST recognize a continuation-only 4D mask `(1, 1, 256, 256)`
+    before checking `max_pos < k_mask_len`, giving 0.000000 diff vs a full `(1, 1, 256, 272)` mask
+    for both boolean and float additive masks."""
+    from horizonkv.torch_mla import _build_active_attention_mask
+
+    past = 16
+    L = 256
+    q_len = 128
+    tot_k = past + q_len  # 144 < 256 (ambiguous if checked against max_pos first!)
+    k_pos = torch.arange(tot_k, dtype=torch.int32)
+
+    q_abs = torch.arange(past, past + L)[:, None]
+    k_full = torch.arange(past + L)[None, :]
+    full_bool = (k_full <= q_abs)[None, None, :, :]
+    cont_bool = (torch.arange(L)[None, :] <= torch.arange(L)[:, None])[None, None, :, :]
+
+    full_add = torch.where(full_bool, torch.zeros((1, 1, L, past + L)), torch.full((1, 1, L, past + L), -1e9))
+    cont_add = torch.where(cont_bool, torch.zeros((1, 1, L, L)), torch.full((1, 1, L, L), -1e9))
+
+    m_full_b = _build_active_attention_mask(
+        full_bool, k_pos, past_offset=past, q_start=0, q_len=q_len, chunk_len=L, device=torch.device("cpu")
+    )
+    m_cont_b = _build_active_attention_mask(
+        cont_bool, k_pos, past_offset=past, q_start=0, q_len=q_len, chunk_len=L, device=torch.device("cpu")
+    )
+    assert torch.equal(m_full_b, m_cont_b)
+    # Query 0 of continuation (pos=16) MUST see all 16 prefix tokens + itself (17 True keys, not 1!)
+    assert int(m_cont_b[0, 0, 0].sum().item()) == past + 1
+
+    m_full_a = _build_active_attention_mask(
+        full_add, k_pos, past_offset=past, q_start=0, q_len=q_len, chunk_len=L, device=torch.device("cpu")
+    )
+    m_cont_a = _build_active_attention_mask(
+        cont_add, k_pos, past_offset=past, q_start=0, q_len=q_len, chunk_len=L, device=torch.device("cpu")
+    )
+    assert torch.equal(m_full_a, m_cont_a)
+
+    # End-to-end 2-layer Hugging Face DeepSeek-V3 parity: continuation-only 4D mask vs full 4D mask!
+    torch.manual_seed(17)
+    cfg = _tiny_v3_config()
+    cfg._attn_implementation = "eager"
+    base = DeepseekV3ForCausalLM(cfg).eval()
+    m1 = copy.deepcopy(base).eval()
+    m2 = copy.deepcopy(base).eval()
+    s1 = wrap_hf_deepseek_mla(m1, dtype=torch.float32, sink=16, hot_window=512, refresh_interval=1)
+    s2 = wrap_hf_deepseek_mla(m2, dtype=torch.float32, sink=16, hot_window=512, refresh_interval=1)
+    try:
+        prefix = torch.randint(0, cfg.vocab_size, (1, past))
+        cont = torch.randint(0, cfg.vocab_size, (1, L))
+        with torch.no_grad():
+            _ = m1(prefix, cache=s1, use_cache=True)
+            _ = m2(prefix, cache=s2, use_cache=True)
+            out_full = m1(cont, attention_mask=full_add, cache=s1, use_cache=True).logits
+            out_cont = m2(cont, attention_mask=cont_add, cache=s2, use_cache=True).logits
+            max_diff = float((out_full - out_cont).abs().max().item())
+            assert max_diff == 0.0, f"Short-prefix tiled continuation 4D mask drifted: max_diff={max_diff}"
+            assert torch.equal(out_full.argmax(dim=-1), out_cont.argmax(dim=-1))
+    finally:
+        s1.close()
+        s2.close()
+
+
+def test_audit_ram_capacity_budget_and_oversized_flat_index_guard(tmp_path: Path) -> None:
+    """Audit #2 & #3 regressions:
+      - Allocated RAM archive capacity (`ram_archive_capacity_bytes()`) strictly respects `host_ram_budget_mib`
+        after writing, after querying (lazy index build), and after reopening via `load_session()`.
+      - Disk-backed tier (`auto` / `ram_first`) NEVER retains an oversized flat `.mla.box` index when
+        `n_sboxes <= eff_max_sboxes` causes query routing to fall back to flat scan."""
+    torch.manual_seed(303)
+    d_c, d_pe, H, B, S = 512, 64, 4, 16, 8
+
+    # Audit #2: 1 MiB budget at 1,600 tokens (cold ~0.89 MiB raw, doubled would exceed 1 MiB!)
+    budget_mib = 1.0
+    budget_bytes = int(budget_mib * 1024 * 1024)
+    sdir = tmp_path / "cap_1mib"
+    with TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=16,
+        hot_window=64,
+        device="cpu",
+        dtype=torch.float32,
+        disk_path=sdir / "layer_000",
+        box_block_size=B,
+        box_top_blocks=16,
+        sbox_size=S,
+        tier_policy="ram_first",
+        host_ram_budget_mib=budget_mib,
+        unlink_on_close=False,
+    ) as c:
+        for _ in range(10):
+            c.update(torch.randn((160, d_c)), torch.randn((160, d_pe)))
+        assert c.ram_archive_capacity_bytes() <= budget_bytes, (
+            f"Allocated RAM capacity {c.ram_archive_capacity_bytes()} exceeded budget {budget_bytes} after write!"
+        )
+        qa = torch.randn((H, 1, d_c))
+        qp = torch.randn((H, 1, d_pe))
+        c.query_cold(qa, qp)
+        assert c.ram_archive_capacity_bytes() <= budget_bytes, (
+            f"Allocated RAM capacity {c.ram_archive_capacity_bytes()} exceeded budget {budget_bytes} after query!"
+        )
+        c.save_session(sdir)
+
+    with TorchHorizonMLACache.load_session(
+        sdir,
+        device="cpu",
+        tier_policy="ram_first",
+        host_ram_budget_mib=budget_mib,
+    ) as reloaded:
+        assert reloaded.ram_archive_capacity_bytes() <= budget_bytes
+        if not reloaded.is_disk:
+            assert reloaded.ram_archive_capacity_bytes() == reloaded.host_bytes()
+        reloaded.query_cold(qa, qp)
+        assert reloaded.ram_archive_capacity_bytes() <= budget_bytes
+
+    # Audit #3: 0.05 MiB (52,428 B) budget with 16,384 tokens -> 127 sboxes <= eff_max_sboxes -> flat scan
+    # Flat index is ~167 KiB (> 52,428 B) so 0 index bytes must be retained! At 32,768 tokens (255 sboxes),
+    # Stage-1a uses sbox (~41.8 KiB <= 52,428 B) and DOES retain it!
+    d_c_s, d_pe_s = 64, 16  # box_bytes = 2*64 + 2*16 + 4 = 164 B -> 1022 blks = 167,608 B, 255 sboxes = 41,820 B!
+    for pol in ("auto", "ram_first"):
+        d16 = tmp_path / f"hybrid16_{pol}"
+        with TorchHorizonMLACache(
+            d_c_s,
+            d_pe_s,
+            sink=16,
+            hot_window=16,
+            device="cpu",
+            dtype=torch.float32,
+            disk_path=d16 / "layer_000",
+            box_block_size=16,
+            box_top_blocks=16,
+            max_cand_blocks=32,
+            sbox_size=8,
+            box_index_mode="auto",
+            tier_policy=pol,
+            host_ram_budget_mib=0.05,
+            unlink_on_close=True,
+        ) as c16:
+            c16.update(torch.randn((16384, d_c_s)), torch.randn((16384, d_pe_s)))
+            assert c16.is_disk
+            c16.query_cold(torch.randn((4, 1, d_c_s)), torch.randn((4, 1, d_pe_s)))
+            assert c16.resident_index_bytes() == 0, (
+                f"Oversized flat index retained {c16.resident_index_bytes()} B under 0.05 MiB budget ({pol})"
+            )
+            assert c16.host_bytes() <= int(0.05 * 1024 * 1024)
+
+            # Grow to 32,768 tokens -> 255 sboxes > eff_max_sboxes (128) -> sbox scan fits in 0.05 MiB!
+            c16.update(torch.randn((16384, d_c_s)), torch.randn((16384, d_pe_s)))
+            c16.query_cold(torch.randn((4, 1, d_c_s)), torch.randn((4, 1, d_pe_s)))
+            assert 0 < c16.resident_index_bytes() <= int(0.05 * 1024 * 1024)
+
+
+def test_issue11_width_debiased_sbox_channel_improves_tail_rank(tmp_path: Path) -> None:
+    """Issue #11 regression: verify Stage-1a Super-Box scanning computes analytical width-debiased UB
+    (`UB - E[R]`) and recalls needles buried at non-boundary slots inside deep SBOX-8 archives."""
+    torch.manual_seed(2026)
+    d_c, d_pe, H, B, S = 256, 32, 16, 16, 8
+    sink, hot = 16, 64
+    n_sboxes = 300  # > eff_max_sboxes (256) so Stage-1a SBOX-8 actively triggers!
+    T = sink + hot + n_sboxes * S * B
+    needle_positions = [sink + 47 * S * B + 5, sink + 143 * S * B + 2, sink + 261 * S * B + 11]
+
+    c_all = torch.randn((T, d_c), dtype=torch.float32)
+    pe_all = torch.randn((T, d_pe), dtype=torch.float32)
+    needles = []
+    for pos in needle_positions:
+        nc = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+        np_ = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+        c_all[pos] = nc * 1.4
+        pe_all[pos] = np_ * 1.4
+        needles.append((pos, nc, np_))
+
+    with TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=sink,
+        hot_window=hot,
+        device="cpu",
+        dtype=torch.bfloat16,
+        disk_path=tmp_path / "sbox_deb",
+        box_block_size=B,
+        box_top_blocks=32,
+        k_per_query=8,
+        top_tokens=64,
+        max_l4_tokens=256,
+        max_cand_blocks=64,
+        sbox_size=S,
+        box_index_mode="disk",
+        unlink_on_close=True,
+    ) as cache:
+        cache.update(c_all.to(torch.bfloat16), pe_all.to(torch.bfloat16))
+        assert cache.n_sboxes == n_sboxes
+        for pos, nc, np_ in needles:
+            qa = F.normalize(torch.randn((H, 1, d_c)), dim=-1) * math.sqrt(d_c)
+            qp = F.normalize(torch.randn((H, 1, d_pe)), dim=-1) * math.sqrt(d_pe)
+            qa[0, 0] = nc
+            qp[0, 0] = np_
+            _, _, pos_ret = cache.query_cold(qa.to(torch.bfloat16), qp.to(torch.bfloat16), return_positions=True)
+            assert set(range(pos - 1, pos + 5)).issubset(set(pos_ret.tolist())), (
+                f"Missed non-boundary needle at pos={pos} (slot={(pos - sink) % B})"
+            )

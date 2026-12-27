@@ -1,9 +1,9 @@
 """Automated Receipt & README Integrity Checker (`scripts/verify_receipts.py`).
 
 Uses Python's standard library only. Strictly validates:
-  - Exact table count (17), column headers (including units), row count, and column count per row.
-  - Every cell in all 17 benchmark tables (v0.5.0 Zero-Drift Layerwise MLA/GQA, 3-Tier Host-RAM/NVMe
-    Pareto, HF DeepseekV3 + vLLM MPS E2E; v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning; v0.3.0 1M /
+  - Exact table count (18), column headers (including units), row count, and column count per row.
+  - Every cell in all 18 benchmark tables (v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O; v0.5.0
+    Zero-Drift Layerwise MLA/GQA, 3-Tier Host-RAM/NVMe Pareto, HF DeepseekV3 + vLLM MPS E2E; v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning; v0.3.0 1M /
     Decode A/B; KL/PPL; Coding Agent; DeepSeek MLX MLA; Community GPU/CPU Synthetic MLA across
     Apple CPU / AMD ROCm 7.2 / NVIDIA CUDA T4 / Windows RTX 5070; Offload H2H; Qwen3-30B;
     Dense GQA; Anti-Saturation; and LongBench) via exact normalized string equality against values
@@ -29,7 +29,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from statistics import harmonic_mean
+from statistics import harmonic_mean, mean
 from typing import Callable, NamedTuple
 
 
@@ -45,7 +45,7 @@ class MarkdownTable(NamedTuple):
 CheckFn = Callable[[bool, str], None]
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_EXPECTED_TABLE_COUNT = 17
+_EXPECTED_TABLE_COUNT = 18
 
 
 def _load(reports_dir: Path, name: str) -> dict:
@@ -221,6 +221,60 @@ def _validated_crypto_mismatches(check: CheckFn, vc: dict, label: str) -> int | 
         f"{label} decode_token_mismatches_per_round_of_128 must be a list of {repeats!r} zero ints, got {mismatches!r}",
     )
     return 0 if ok else None
+
+
+def _verify_table_v051_long_gen(check: CheckFn, t: MarkdownTable, lg: dict) -> None:
+    headers = [
+        f"Arm (Qwen4-35B-A3B, 32K, max {int(lg['max_new_tokens']):,} tok)",
+        "Total (18)",
+        "Exec code / Multi-hop / JSON",
+        "Clean EOS",
+        "Mean tok/s",
+        "p50 / p95 / p99 (ms)",
+        "Mean SSD read (MiB/turn)",
+        "Mean SSD write (MiB/turn)",
+    ]
+    if not _check_table_shape(check, "V051_T1", t, headers, 6):
+        return
+    arms = lg["arms"]
+    stock_kv = float(arms["stock_qsa"]["full_attn_gpu_kv_mib"])
+    specs = (
+        ("stock_qsa", f"Stock QSA (full GPU KV, {stock_kv:.1f} MiB)"),
+        ("hkv_ri1", "HorizonKV NVMe L4 (ri=1, sync)"),
+        ("hkv_ri16_sync", "HorizonKV NVMe L4 (ri=16, sync)"),
+        ("hkv_ri16_async", "HorizonKV NVMe L4 (ri=16, async)"),
+        ("hkv_ri32_sync", "HorizonKV NVMe L4 (ri=32, sync)"),
+        ("hkv_ri32_async", "HorizonKV NVMe L4 (ri=32, async)"),
+    )
+    cols = ("arm", "total", "split", "eos", "tok_s", "lat", "ssd_rd", "ssd_wr")
+    for ri, (ak, label) in enumerate(specs):
+        tasks = arms[ak]["tasks"]
+        t1 = tasks["task1_code_gen"]
+        t2 = tasks["task2_multihop_correction"]
+        t3 = tasks["task3_cross_section_runbook"]
+        s1 = int(t1["grade"]["code_tests_passed"])
+        s2 = int(t2["grade"]["checks_passed"])
+        s3 = int(t3["grade"]["checks_passed"])
+        tot = s1 + s2 + s3
+        eos_cnt = sum(1 for x in (t1, t2, t3) if bool(x["clean_eos"]))
+        toks = mean(float(x["sustained_tok_s"]) for x in (t1, t2, t3))
+        p50 = mean(float(x["step_latency_ms"]["p50"]) for x in (t1, t2, t3))
+        p95 = mean(float(x["step_latency_ms"]["p95"]) for x in (t1, t2, t3))
+        p99 = mean(float(x["step_latency_ms"]["p99"]) for x in (t1, t2, t3))
+        rd = mean(int(x["turn_total_io"]["l4_read_bytes"]) for x in (t1, t2, t3)) / (1024.0**2)
+        wr = mean(int(x["turn_total_io"]["l4_write_bytes"]) for x in (t1, t2, t3)) / (1024.0**2)
+        exp = [
+            label,
+            f"{tot}/18",
+            f"{s1}/6 / {s2}/6 / {s3}/6",
+            f"{eos_cnt}/3",
+            f"{toks:.1f}",
+            f"{p50:.1f} / {p95:.1f} / {p99:.1f}",
+            f"{rd:,.1f}",
+            f"{wr:.2f}",
+        ]
+        for ci, e in enumerate(exp):
+            _expect_exact(check, f"V051_T1.{ak}.{cols[ci]}", t.rows[ri][ci], e)
 
 
 def _verify_table_v050_layerwise(check: CheckFn, t: MarkdownTable, lw: dict) -> None:
@@ -1330,6 +1384,7 @@ def verify_all(repo_root: Path) -> list[str]:
         if not cond:
             errors.append(msg)
 
+    v51_lg = _load(reports, "phase12_v051_qwen4_long_gen_io_receipt.json")
     v5_lw = _load(reports, "phase12_v050_layerwise_gqa_mla_receipt.json")
     v5_tp = _load(reports, "phase12_v050_tier_pareto_receipt.json")
     v5_hf = _load(reports, "phase12_v050_hf_torch_mla_mps_e2e_receipt.json")
@@ -1508,27 +1563,70 @@ def verify_all(repo_root: Path) -> list[str]:
         "v0.5.0 HF MPS E2E check_4 vLLM connector failed",
     )
 
-    # 2. Exact structural & cell-by-cell validation for all 17 benchmark tables
+    # v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O receipt internal integrity checks
+    check(int(v51_lg.get("context_tokens", 0)) == 32768, "v0.5.1 long-gen receipt context_tokens != 32768")
+    check(int(v51_lg.get("max_new_tokens", 0)) >= 512, "v0.5.1 long-gen receipt max_new_tokens < 512")
+    for ak in ("stock_qsa", "hkv_ri1", "hkv_ri16_sync", "hkv_ri16_async", "hkv_ri32_sync", "hkv_ri32_async"):
+        check(ak in v51_lg.get("arms", {}), f"v0.5.1 long-gen receipt missing arm {ak}")
+        if ak in v51_lg.get("arms", {}):
+            tasks = v51_lg["arms"][ak]["tasks"]
+            t1 = tasks["task1_code_gen"]
+            t2 = tasks["task2_multihop_correction"]
+            t3 = tasks["task3_cross_section_runbook"]
+            # Recompute passed test counts from per-test/per-check dictionaries
+            t1_recomp = sum(1 for v in t1["grade"].get("tests", {}).values() if bool(v.get("passed")))
+            check(
+                t1_recomp == int(t1["grade"]["code_tests_passed"]),
+                f"v0.5.1 {ak}.task1 recomputed tests={t1_recomp} != code_tests_passed={t1['grade']['code_tests_passed']}",
+            )
+            t2_recomp = sum(1 for v in t2["grade"].get("checks", {}).values() if bool(v))
+            check(
+                t2_recomp == int(t2["grade"]["checks_passed"]),
+                f"v0.5.1 {ak}.task2 recomputed checks={t2_recomp} != checks_passed={t2['grade']['checks_passed']}",
+            )
+            t3_recomp = sum(1 for v in t3["grade"].get("checks", {}).values() if bool(v))
+            check(
+                t3_recomp == int(t3["grade"]["checks_passed"]),
+                f"v0.5.1 {ak}.task3 recomputed checks={t3_recomp} != checks_passed={t3['grade']['checks_passed']}",
+            )
+            for tk, tv in (("task1", t1), ("task2", t2), ("task3", t3)):
+                io = tv["turn_total_io"]
+                check(
+                    int(io["l4_read_bytes"]) == int(io["l4_kv_read_bytes"]) + int(io["l4_idx_read_bytes"]) + int(io["l4_sbox_read_bytes"]),
+                    f"v0.5.1 {ak}.{tk} l4_read_bytes != kv + idx + sbox",
+                )
+    pb_lg = v51_lg.get("part_b_prefix_resume_vs_early_edit", {})
+    check(pb_lg.get("b1_exact_prefix_resume", {}).get("exact_hit_zero_ghosting") is True, "v0.5.1 Part B B1 failed exact_hit_zero_ghosting")
+    check(pb_lg.get("b2_edit_10pct_prefix_checkpoint_90pct_suffix", {}).get("exact_hit_zero_ghosting") is True, "v0.5.1 Part B B2 failed exact_hit_zero_ghosting")
+    check(pb_lg.get("b3_edit_10pct_full_reprefill", {}).get("exact_hit_zero_ghosting") is True, "v0.5.1 Part B B3 failed exact_hit_zero_ghosting")
+    check(
+        float(v5_tp["tiers"]["ram_first_full"].get("ram_archive_capacity_mib", 1e9))
+        <= float(v5_tp["tiers"]["ram_first_full"]["host_ram_budget_mib"]),
+        "v0.5.0 tier_pareto ram_first_full ram_archive_capacity_mib exceeds host_ram_budget_mib",
+    )
+
+    # 2. Exact structural & cell-by-cell validation for all 18 benchmark tables
     tables = parse_markdown_tables(readme)
     check(len(tables) == _EXPECTED_TABLE_COUNT, f"Expected {_EXPECTED_TABLE_COUNT} README benchmark tables, found {len(tables)}")
     if len(tables) == _EXPECTED_TABLE_COUNT:
-        _verify_table_v050_layerwise(check, tables[0], v5_lw)
-        _verify_table_v050_tier_pareto(check, tables[1], v5_tp)
-        _verify_table_v050_hf_mps(check, tables[2], v5_hf)
-        _verify_table_v040_sbox(check, tables[3], sb)
-        _verify_table_v040_crypto(check, tables[4], vc, zc, v3_mm, v4_mm)
-        _verify_table_v040_dense(check, tables[5], dn)
-        _verify_table1_qwen4_1m(check, tables[6], stock_1m, hkv_1m, v3)
-        _verify_table2_v030_decode_ab(check, tables[7], v3)
-        _verify_table_qwen4_kl(check, tables[8], p9)
-        _verify_table_coding_agent(check, tables[9], ca)
-        _verify_table4_mla(check, tables[10], mla)
-        _verify_table_gpu_mla(check, tables[11], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
-        _verify_table5_offload(check, tables[12], p9)
-        _verify_table6_qwen3(check, tables[13], q3, p9)
-        _verify_table7_gqa(check, tables[14], l8, q7)
-        _verify_table8_antisat(check, tables[15], anti, nvme500)
-        _verify_table9_longbench(check, tables[16], l8)
+        _verify_table_v051_long_gen(check, tables[0], v51_lg)
+        _verify_table_v050_layerwise(check, tables[1], v5_lw)
+        _verify_table_v050_tier_pareto(check, tables[2], v5_tp)
+        _verify_table_v050_hf_mps(check, tables[3], v5_hf)
+        _verify_table_v040_sbox(check, tables[4], sb)
+        _verify_table_v040_crypto(check, tables[5], vc, zc, v3_mm, v4_mm)
+        _verify_table_v040_dense(check, tables[6], dn)
+        _verify_table1_qwen4_1m(check, tables[7], stock_1m, hkv_1m, v3)
+        _verify_table2_v030_decode_ab(check, tables[8], v3)
+        _verify_table_qwen4_kl(check, tables[9], p9)
+        _verify_table_coding_agent(check, tables[10], ca)
+        _verify_table4_mla(check, tables[11], mla)
+        _verify_table_gpu_mla(check, tables[12], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
+        _verify_table5_offload(check, tables[13], p9)
+        _verify_table6_qwen3(check, tables[14], q3, p9)
+        _verify_table7_gqa(check, tables[15], l8, q7)
+        _verify_table8_antisat(check, tables[16], anti, nvme500)
+        _verify_table9_longbench(check, tables[17], l8)
 
     # 3. Exact unique validation for receipt-backed prose bullets
     _verify_prose_bullets(check, readme, reports, v5_lw, v5_tp, mla, q3, l8, p9, sk, qb, t4_32_mla)
@@ -1568,6 +1666,44 @@ def verify_all(repo_root: Path) -> list[str]:
         f"synchronous NVMe refresh ({float(hkv_1m['sustained_decode_1m']['refresh_1']['sustained_decode_tok_s']):.1f} tok/s) remains slower than "
         f"stock GPU-resident QSAIndexer ({float(stock_1m['decode_tok_s']):.1f} tok/s).",
     )
+    # v0.5.1 Section 1a prose bullets (sync-vs-async & Part B exact vs 10%-edit resume)
+    cmp_sa = v51_lg["comparisons"]["sync_vs_async"]
+    sa16 = cmp_sa["ri16_sync_vs_async"]["per_task"]
+    sa32 = cmp_sa["ri32_sync_vs_async"]["per_task"]
+    _expect_unique_bullet(
+        check,
+        "Bullet.V051.SyncAsync",
+        lines,
+        "- Sync vs 1-step-ahead async fidelity",
+        f"- Sync vs 1-step-ahead async fidelity (q_{{t-1}} prefetch): At ri=16, sync and async both scored 18/18 "
+        f"(3/3 EOS, matching greedy prefix {int(sa16['task1_code_gen']['matching_prefix_tokens'])} / "
+        f"{int(sa16['task2_multihop_correction']['matching_prefix_tokens'])} / "
+        f"{int(sa16['task3_cross_section_runbook']['matching_prefix_tokens'])} tokens across the 3 tasks before wording diverged). "
+        f"At ri=32, sync scored 18/18 while async scored 17/18 "
+        f"({int(sa32['task1_code_gen']['matching_prefix_tokens'])} / "
+        f"{int(sa32['task2_multihop_correction']['matching_prefix_tokens'])} / "
+        f"{int(sa32['task3_cross_section_runbook']['matching_prefix_tokens'])} matching prefix tokens, "
+        f'writing "checksum_modulus": 97 instead of 997 on Task 3), confirming a real 1-step lag tradeoff at ri=32 and validating ri=16 as the default.',
+    )
+    b1 = pb_lg["b1_exact_prefix_resume"]
+    b2 = pb_lg["b2_edit_10pct_prefix_checkpoint_90pct_suffix"]
+    b3 = pb_lg["b3_edit_10pct_full_reprefill"]
+    pbc = pb_lg["comparisons"]
+    _expect_unique_bullet(
+        check,
+        "Bullet.V051.PartB",
+        lines,
+        "- Exact-prefix resume vs 10%-depth edit",
+        f"- Exact-prefix resume vs 10%-depth edit (Part B, {int(pb_lg['context_tokens']):,} tok): Exact-prefix cold resume "
+        f"(load_session={float(b1['load_session_ms']):.2f} ms, follow-up {float(b1['followup_e2e_ms']):.2f} ms) finished in "
+        f"{float(b1['total_resume_plus_followup_ms']):.2f} ms ({float(pbc['exact_resume_vs_full_reprefill_speedup_x']):.2f}× faster than full re-prefill, "
+        f"{int(b1['followup_io']['l4_read_bytes']) / (1024.0**2):.2f} MiB read / {int(b1['followup_io']['l4_write_bytes']) / (1024.0**2):.2f} MiB write, "
+        f"{b1['expected']} exact hit). Editing 1 line at 10% depth ({b1['expected']} -> {b2['expected']}) and loading a 10% prefix checkpoint "
+        f"({float(b2['load_10pct_prefix_ms']):.2f} ms) still re-prefilled the 90% downstream suffix ({int(b2['suffix_tokens_reprefilled']):,} tok) in "
+        f"{float(b2['total_ms']):,.2f} ms ({float(pbc['prefix_ckpt_90pct_vs_full_reprefill_speedup_x']):.3f}× vs full {float(b3['total_ms']):,.2f} ms, "
+        f"{int(b2['total_l4_read_bytes']) / (1024.0**2):,.2f} MiB read / {int(b2['total_l4_write_bytes']) / (1024.0**2):.2f} MiB write, "
+        f"zero stale ghosting) because Qwen4's 30 GatedDeltaNet recurrent SSM layers are non-trimmable.",
+    )
     _expect_unique_line(
         check,
         "Line.V030.ThermalDriftRepeat",
@@ -1579,6 +1715,7 @@ def verify_all(repo_root: Path) -> list[str]:
         f"p99 {float(sr32['p99_ms']):.2f} -> {float(rep32['p99_ms']):.2f} ms):",
     )
     for req_link in (
+        "reports/phase12_v051_qwen4_long_gen_io_receipt.json",
         "reports/phase12_v050_layerwise_gqa_mla_receipt.json",
         "reports/phase12_v050_tier_pareto_receipt.json",
         "reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json",

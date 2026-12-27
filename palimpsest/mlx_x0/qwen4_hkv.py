@@ -352,6 +352,14 @@ class HorizonQwen4LayerCache:
         self._async_prefetch_hits: int = 0
         self._async_prefetch_wait_ms: float = 0.0
 
+        # Exact NVMe Direct-I/O byte & op counters (zero hot-path overhead)
+        self._io_kv_read_bytes: int = 0
+        self._io_idx_read_bytes: int = 0
+        self._io_sbox_read_bytes: int = 0
+        self._io_write_bytes: int = 0
+        self._io_read_ops: int = 0
+        self._io_write_ops: int = 0
+
         # Packed block dtypes (aligned to QSAIndexer's 4-token block!)
         G, r, D, Di = self.n_kv_heads, self.r, self.head_dim, self.idx_dim
         self._kv_dtype = np.dtype(
@@ -488,6 +496,59 @@ class HorizonQwen4LayerCache:
     def is_disk(self) -> bool:
         return self.disk_path is not None
 
+    def _record_read(
+        self,
+        kind: int,
+        n_bytes: int,
+        n_ops: int,
+        _io_acc: Optional[list[int]] = None,
+    ) -> None:
+        if _io_acc is not None:
+            _io_acc[kind] += n_bytes
+            _io_acc[3] += n_ops
+            return
+        if kind == 0:
+            self._io_kv_read_bytes += n_bytes
+        elif kind == 1:
+            self._io_idx_read_bytes += n_bytes
+        else:
+            self._io_sbox_read_bytes += n_bytes
+        self._io_read_ops += n_ops
+
+    def _absorb_prefetch_io(self, pf_io: tuple[int, int, int, int]) -> None:
+        kv_b, idx_b, sbox_b, r_ops = pf_io
+        self._io_kv_read_bytes += int(kv_b)
+        self._io_idx_read_bytes += int(idx_b)
+        self._io_sbox_read_bytes += int(sbox_b)
+        self._io_read_ops += int(r_ops)
+
+    def l4_io_stats(self) -> dict[str, int | float]:
+        """Exact cumulative NVMe Direct-I/O byte & operation counters for this layer."""
+        kv_r = int(self._io_kv_read_bytes)
+        idx_r = int(self._io_idx_read_bytes)
+        sbox_r = int(self._io_sbox_read_bytes)
+        tot_r = kv_r + idx_r + sbox_r
+        return {
+            "l4_read_bytes": tot_r,
+            "l4_kv_read_bytes": kv_r,
+            "l4_idx_read_bytes": idx_r,
+            "l4_sbox_read_bytes": sbox_r,
+            "l4_write_bytes": int(self._io_write_bytes),
+            "l4_read_ops": int(self._io_read_ops),
+            "l4_write_ops": int(self._io_write_ops),
+            "l4_blocks_read": int(kv_r // max(1, self._disk_kv_bytes)),
+            "l4_read_ms": round(float(self._async_prefetch_wait_ms), 4),
+        }
+
+    def reset_io_stats(self) -> None:
+        """Reset cumulative NVMe Direct-I/O byte & operation counters for this layer."""
+        self._io_kv_read_bytes = 0
+        self._io_idx_read_bytes = 0
+        self._io_sbox_read_bytes = 0
+        self._io_write_bytes = 0
+        self._io_read_ops = 0
+        self._io_write_ops = 0
+
     def _drain_prefetch(self) -> None:
         """Cancel or wait on any pending background NVMe prefetch before FD close or state mutation."""
         fut = getattr(self, "_pending_prefetch", None)
@@ -496,7 +557,9 @@ class HorizonQwen4LayerCache:
         self._pending_prefetch = None
         if not fut.cancel():
             try:
-                fut.result()
+                res = fut.result()
+                if isinstance(res, tuple) and len(res) >= 6:
+                    self._absorb_prefetch_io(res[5])
             except Exception as exc:
                 if type(exc).__name__ in ("L4IntegrityError", "L4ShreddedError"):
                     raise
@@ -799,6 +862,12 @@ class HorizonQwen4LayerCache:
         ns._async_prefetch_hits = 0
         ns._async_prefetch_wait_ms = 0.0
         ns._linux_dirty_bytes = 0
+        ns._io_kv_read_bytes = 0
+        ns._io_idx_read_bytes = 0
+        ns._io_sbox_read_bytes = 0
+        ns._io_write_bytes = 0
+        ns._io_read_ops = 0
+        ns._io_write_ops = 0
         return ns
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "HorizonQwen4LayerCache":
@@ -895,13 +964,14 @@ class HorizonQwen4LayerCache:
                     SB = self.sbox_size
                     for sb0 in range(0, self.n_sboxes, sub_sb):
                         sb1 = min(sb0 + sub_sb, self.n_sboxes)
-                        idx_recs = self.read_idx_range(sb0 * SB, sb1 * SB)
+                        _discard_io = [0, 0, 0, 0]
+                        idx_recs = self.read_idx_range(sb0 * SB, sb1 * SB, _io_acc=_discard_io)
                         idx_dst = nc._layer_cipher.encrypt_records(
                             "idx_page", sb0, idx_recs.tobytes(), nc._idx_page_plain_bytes
                         )
                         _pwrite_all(nc._idx_fd, idx_dst, sb0 * nc._disk_idx_page_bytes)
                         _drop_page_cache(nc._idx_fd, sb0 * nc._disk_idx_page_bytes, len(idx_dst), sync=True)
-                        sb_recs = self.read_sbox_range(sb0, sb1)
+                        sb_recs = self.read_sbox_range(sb0, sb1, _io_acc=_discard_io)
                         sb_dst = nc._layer_cipher.encrypt_records("sbox", sb0, sb_recs.tobytes(), nc._sbox_bytes)
                         _pwrite_all(nc._sbox_fd, sb_dst, sb0 * nc._disk_sbox_bytes)
                         _drop_page_cache(nc._sbox_fd, sb0 * nc._disk_sbox_bytes, len(sb_dst), sync=True)
@@ -1150,6 +1220,8 @@ class HorizonQwen4LayerCache:
                 idx_b = self._delta_layer_cipher.encrypt_records("idx", delta_n, idx_b, self._idx_bytes)
             _pwrite_all(self._delta_kv_fd, kv_b, delta_n * self._delta_disk_kv_bytes)
             _pwrite_all(self._delta_idx_fd, idx_b, delta_n * self._delta_disk_idx_bytes)
+            self._io_write_bytes += len(kv_b) + len(idx_b)
+            self._io_write_ops += 2
             self._maybe_flush_linux_writes(len(kv_b) + len(idx_b))
         elif self._readonly_base:
             ov_n = self.n_blocks - self._base_n_blocks
@@ -1162,6 +1234,8 @@ class HorizonQwen4LayerCache:
                 kv_b = self._layer_cipher.encrypt_records("kv", self.n_blocks, kv_b, self._kv_bytes)
                 kv_off = self.n_blocks * self._disk_kv_bytes
                 _pwrite_all(self._kv_fd, kv_b, kv_off)
+                self._io_write_bytes += len(kv_b)
+                self._io_write_ops += 1
                 self._maybe_flush_linux_writes(len(kv_b))
             else:
                 idx_b = idx_rec.tobytes()
@@ -1169,6 +1243,8 @@ class HorizonQwen4LayerCache:
                 idx_off = self.n_blocks * self._disk_idx_bytes
                 _pwrite_all(self._kv_fd, kv_b, kv_off)
                 _pwrite_all(self._idx_fd, idx_b, idx_off)
+                self._io_write_bytes += len(kv_b) + len(idx_b)
+                self._io_write_ops += 2
                 self._maybe_flush_linux_writes(len(kv_b) + len(idx_b))
         else:
             self._ensure_ram_cap(self.n_blocks + nb)
@@ -1220,6 +1296,8 @@ class HorizonQwen4LayerCache:
                 if self._delta_layer_cipher is not None:
                     sb_b = self._delta_layer_cipher.encrypt_records("sbox", delta_sb, sb_b, self._sbox_bytes)
                 _pwrite_all(self._delta_sbox_fd, sb_b, delta_sb * self._delta_disk_sbox_bytes)
+                self._io_write_bytes += len(sb_b)
+                self._io_write_ops += 1
                 self._maybe_flush_linux_writes(len(sb_b))
             elif self._readonly_base:
                 ov_sb = self.n_sboxes - self._base_n_sboxes
@@ -1235,10 +1313,14 @@ class HorizonQwen4LayerCache:
                         "idx_page", self.n_sboxes, idx_page_plain, self._idx_page_plain_bytes
                     )
                     _pwrite_all(self._idx_fd, idx_page_enc, self.n_sboxes * self._disk_idx_page_bytes)
+                    self._io_write_bytes += len(idx_page_enc)
+                    self._io_write_ops += 1
                     written_b += len(idx_page_enc)
                     sb_b = self._layer_cipher.encrypt_records("sbox", self.n_sboxes, sb_b, self._sbox_bytes)
                 off = self.n_sboxes * self._disk_sbox_bytes
                 _pwrite_all(self._sbox_fd, sb_b, off)
+                self._io_write_bytes += len(sb_b)
+                self._io_write_ops += 1
                 self._maybe_flush_linux_writes(written_b + len(sb_b))
             else:
                 if self.n_sboxes + n_new > self._ram_sbox_cap or self._ram_sbox is None:
@@ -1258,7 +1340,13 @@ class HorizonQwen4LayerCache:
             self._sbox_tail[:rem] = comb
         self._sbox_tail_n = rem
 
-    def read_sbox_range(self, sb0: int, sb1: int) -> np.ndarray:
+    def read_sbox_range(
+        self,
+        sb0: int,
+        sb1: int,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
         cnt = sb1 - sb0
         if cnt <= 0:
             return np.empty((0,), dtype=self._sbox_dtype)
@@ -1272,8 +1360,10 @@ class HorizonQwen4LayerCache:
                 else:
                     off = sb0 * self._disk_sbox_bytes
                     b_cnt = b_hi - sb0
-                    raw = _pread_all(self._sbox_fd, b_cnt * self._disk_sbox_bytes, off)
-                    _drop_page_cache(self._sbox_fd, off, b_cnt * self._disk_sbox_bytes)
+                    n_rb = b_cnt * self._disk_sbox_bytes
+                    raw = _pread_all(self._sbox_fd, n_rb, off)
+                    self._record_read(2, n_rb, 1, _io_acc)
+                    _drop_page_cache(self._sbox_fd, off, n_rb)
                     if self._layer_cipher is not None:
                         raw = self._layer_cipher.decrypt_records("sbox", sb0, raw, self._sbox_bytes)
                     parts.append(np.frombuffer(raw, dtype=self._sbox_dtype, count=b_cnt))
@@ -1283,8 +1373,10 @@ class HorizonQwen4LayerCache:
                 if self.is_disk and self._delta_sbox_fd >= 0:
                     d_cnt = ov_hi - ov_lo
                     d_off = ov_lo * self._delta_disk_sbox_bytes
-                    raw = _pread_all(self._delta_sbox_fd, d_cnt * self._delta_disk_sbox_bytes, d_off)
-                    _drop_page_cache(self._delta_sbox_fd, d_off, d_cnt * self._delta_disk_sbox_bytes)
+                    n_rb = d_cnt * self._delta_disk_sbox_bytes
+                    raw = _pread_all(self._delta_sbox_fd, n_rb, d_off)
+                    self._record_read(2, n_rb, 1, _io_acc)
+                    _drop_page_cache(self._delta_sbox_fd, d_off, n_rb)
                     if self._delta_layer_cipher is not None:
                         raw = self._delta_layer_cipher.decrypt_records("sbox", ov_lo, raw, self._sbox_bytes)
                     parts.append(np.frombuffer(raw, dtype=self._sbox_dtype, count=d_cnt))
@@ -1294,8 +1386,10 @@ class HorizonQwen4LayerCache:
         if not self.is_disk:
             return self._ram_sbox[sb0:sb1]
         off = sb0 * self._disk_sbox_bytes
-        raw = _pread_all(self._sbox_fd, cnt * self._disk_sbox_bytes, off)
-        _drop_page_cache(self._sbox_fd, off, cnt * self._disk_sbox_bytes)
+        n_rb = cnt * self._disk_sbox_bytes
+        raw = _pread_all(self._sbox_fd, n_rb, off)
+        self._record_read(2, n_rb, 1, _io_acc)
+        _drop_page_cache(self._sbox_fd, off, n_rb)
         if self._layer_cipher is not None:
             raw = self._layer_cipher.decrypt_records("sbox", sb0, raw, self._sbox_bytes)
         return np.frombuffer(raw, dtype=self._sbox_dtype, count=cnt)
@@ -1306,6 +1400,8 @@ class HorizonQwen4LayerCache:
         lcipher: Optional[Any],
         disk_isz: int,
         blk_ids: np.ndarray,
+        *,
+        _io_acc: Optional[list[int]] = None,
     ) -> np.ndarray:
         """Read sorted unique block IDs from a single block-granular .idx FD (QD=16 coalesced)."""
         tot_blks = int(blk_ids.shape[0])
@@ -1322,35 +1418,53 @@ class HorizonQwen4LayerCache:
         plain_isz = self._idx_bytes
         recs = np.empty((tot_blks,), dtype=self._idx_dtype)
         if len(runs) <= 4:
+            rb_sum = 0
             for os0, os1, bl, bh in runs:
                 cnt = bh - bl
-                raw = _pread_all(fd, cnt * disk_isz, bl * disk_isz)
-                _drop_page_cache(fd, bl * disk_isz, cnt * disk_isz)
+                n_rb = cnt * disk_isz
+                raw = _pread_all(fd, n_rb, bl * disk_isz)
+                rb_sum += n_rb
+                _drop_page_cache(fd, bl * disk_isz, n_rb)
                 if lcipher is not None:
                     raw = lcipher.decrypt_records("idx", bl, raw, plain_isz)
                 recs[os0:os1] = np.frombuffer(raw, dtype=self._idx_dtype, count=cnt)
+            self._record_read(1, rb_sum, len(runs), _io_acc)
             return recs
 
         pool = _get_nvme_pool()
         n_w = min(16, len(runs))
         step = (len(runs) + n_w - 1) // n_w
 
-        def _w(sub: list[tuple[int, int, int, int]]) -> None:
+        def _w(sub: list[tuple[int, int, int, int]]) -> tuple[int, int]:
+            rb_local = 0
             for os0, os1, bl, bh in sub:
                 cnt = bh - bl
-                chunk = _pread_all(fd, cnt * disk_isz, bl * disk_isz)
-                _drop_page_cache(fd, bl * disk_isz, cnt * disk_isz)
+                n_rb = cnt * disk_isz
+                chunk = _pread_all(fd, n_rb, bl * disk_isz)
+                rb_local += n_rb
+                _drop_page_cache(fd, bl * disk_isz, n_rb)
                 if lcipher is not None:
                     chunk = lcipher.decrypt_records("idx", bl, chunk, plain_isz)
                 recs[os0:os1] = np.frombuffer(chunk, dtype=self._idx_dtype, count=cnt)
+            return rb_local, len(sub)
 
         futs = [pool.submit(_w, runs[w : w + step]) for w in range(0, len(runs), step)]
         concurrent.futures.wait(futs)
+        rb_tot = 0
+        ops_tot = 0
         for f in futs:
-            f.result()
+            rb_w, ops_w = f.result()
+            rb_tot += rb_w
+            ops_tot += ops_w
+        self._record_read(1, rb_tot, ops_tot, _io_acc)
         return recs
 
-    def _read_idx_blocks_base(self, blk_ids: np.ndarray) -> np.ndarray:
+    def _read_idx_blocks_base(
+        self,
+        blk_ids: np.ndarray,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
         """Read sorted unique block IDs strictly within the base store (RAM or coalesced/QD=16 disk)."""
         tot_blks = int(blk_ids.shape[0])
         if tot_blks == 0:
@@ -1361,9 +1475,14 @@ class HorizonQwen4LayerCache:
             raise RuntimeError(
                 "_read_idx_blocks_base cannot be called on encrypted caches (use 16 KiB _read_idx_pages_enc_base)."
             )
-        return self._read_idx_blocks_fd(self._idx_fd, None, self._disk_idx_bytes, blk_ids)
+        return self._read_idx_blocks_fd(self._idx_fd, None, self._disk_idx_bytes, blk_ids, _io_acc=_io_acc)
 
-    def _read_idx_pages_enc_base(self, sbox_ids: np.ndarray) -> np.ndarray:
+    def _read_idx_pages_enc_base(
+        self,
+        sbox_ids: np.ndarray,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
         """Coalesced QD=16 read + AES-256-GCM decrypt of 16 KiB .idx Super-Box pages (64x fewer GCM calls!)."""
         ns = int(sbox_ids.shape[0])
         SB = self.sbox_size
@@ -1384,33 +1503,52 @@ class HorizonQwen4LayerCache:
         fd = self._idx_fd
         recs = np.empty((ns * SB,), dtype=self._idx_dtype)
         if len(runs) <= 4:
+            rb_sum = 0
             for os0, os1, pl, ph in runs:
                 cnt_p = ph - pl
-                raw = _pread_all(fd, cnt_p * psz, pl * psz)
-                _drop_page_cache(fd, pl * psz, cnt_p * psz)
+                n_rb = cnt_p * psz
+                raw = _pread_all(fd, n_rb, pl * psz)
+                rb_sum += n_rb
+                _drop_page_cache(fd, pl * psz, n_rb)
                 pt = lcipher.decrypt_records("idx_page", pl, raw, plain_psz)
                 recs[os0 * SB : os1 * SB] = np.frombuffer(pt, dtype=self._idx_dtype, count=cnt_p * SB)
+            self._record_read(1, rb_sum, len(runs), _io_acc)
             return recs
 
         pool = _get_nvme_pool()
         n_w = min(16, len(runs))
         step = (len(runs) + n_w - 1) // n_w
 
-        def _w(sub: list[tuple[int, int, int, int]]) -> None:
+        def _w(sub: list[tuple[int, int, int, int]]) -> tuple[int, int]:
+            rb_local = 0
             for os0, os1, pl, ph in sub:
                 cnt_p = ph - pl
-                chunk = _pread_all(fd, cnt_p * psz, pl * psz)
-                _drop_page_cache(fd, pl * psz, cnt_p * psz)
+                n_rb = cnt_p * psz
+                chunk = _pread_all(fd, n_rb, pl * psz)
+                rb_local += n_rb
+                _drop_page_cache(fd, pl * psz, n_rb)
                 pt = lcipher.decrypt_records("idx_page", pl, chunk, plain_psz)
                 recs[os0 * SB : os1 * SB] = np.frombuffer(pt, dtype=self._idx_dtype, count=cnt_p * SB)
+            return rb_local, len(sub)
 
         futs = [pool.submit(_w, runs[w : w + step]) for w in range(0, len(runs), step)]
         concurrent.futures.wait(futs)
+        rb_tot = 0
+        ops_tot = 0
         for f in futs:
-            f.result()
+            rb_w, ops_w = f.result()
+            rb_tot += rb_w
+            ops_tot += ops_w
+        self._record_read(1, rb_tot, ops_tot, _io_acc)
         return recs
 
-    def _read_idx_enc_base_range(self, b0: int, b1: int) -> np.ndarray:
+    def _read_idx_enc_base_range(
+        self,
+        b0: int,
+        b1: int,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
         """Read contiguous [b0, b1) from encrypted base store (16 KiB disk pages + <64 RAM tail)."""
         cnt = b1 - b0
         if cnt <= 0:
@@ -1423,7 +1561,7 @@ class HorizonQwen4LayerCache:
         if b0 < d_hi:
             p0 = b0 // SB
             p1 = (d_hi + SB - 1) // SB
-            page_recs = self._read_idx_pages_enc_base(np.arange(p0, p1, dtype=np.int32))
+            page_recs = self._read_idx_pages_enc_base(np.arange(p0, p1, dtype=np.int32), _io_acc=_io_acc)
             parts.append(page_recs[b0 - p0 * SB : d_hi - p0 * SB])
         if b1 > disk_end:
             t_lo = max(b0, disk_end) - disk_end
@@ -1433,7 +1571,12 @@ class HorizonQwen4LayerCache:
             parts.append(np.ascontiguousarray(tail_arr[t_lo:t_hi]).view(self._idx_dtype).reshape(-1))
         return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
-    def read_idx_sboxes(self, sbox_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def read_idx_sboxes(
+        self,
+        sbox_ids: np.ndarray,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Coalesced QD=16 read of idx.blk blocks belonging to sorted unique super-box IDs (base + overlay aware)."""
         ns = int(sbox_ids.shape[0])
         SB = self.sbox_size
@@ -1444,24 +1587,24 @@ class HorizonQwen4LayerCache:
             disk_sbs = self._base_n_sboxes if self._readonly_base else self.n_sboxes
             in_disk = sbox_ids < disk_sbs
             if bool(np.all(in_disk)):
-                return self._read_idx_pages_enc_base(sbox_ids), blk_ids
+                return self._read_idx_pages_enc_base(sbox_ids, _io_acc=_io_acc), blk_ids
             recs = np.empty((blk_ids.shape[0],), dtype=self._idx_dtype)
             if bool(np.any(in_disk)):
                 disk_sb_ids = sbox_ids[in_disk]
-                disk_recs = self._read_idx_pages_enc_base(disk_sb_ids)
+                disk_recs = self._read_idx_pages_enc_base(disk_sb_ids, _io_acc=_io_acc)
                 disk_blk_mask = np.repeat(in_disk, SB)
                 recs[disk_blk_mask] = disk_recs
             # Overlay super-boxes straddling base_idx_tail + _ov_idx
             ov_sb_positions = np.flatnonzero(~in_disk)
             for pos_i in ov_sb_positions.tolist():
                 sb = int(sbox_ids[pos_i])
-                recs[pos_i * SB : (pos_i + 1) * SB] = self.read_idx_range(sb * SB, (sb + 1) * SB)
+                recs[pos_i * SB : (pos_i + 1) * SB] = self.read_idx_range(sb * SB, (sb + 1) * SB, _io_acc=_io_acc)
             return recs, blk_ids
         if self._readonly_base:
             base_n = self._base_n_blocks
             base_mask = blk_ids < base_n
             if bool(np.all(base_mask)):
-                return self._read_idx_blocks_base(blk_ids), blk_ids
+                return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc), blk_ids
             if not bool(np.any(base_mask)):
                 if self.is_disk and self._delta_idx_fd >= 0:
                     return (
@@ -1470,25 +1613,33 @@ class HorizonQwen4LayerCache:
                             self._delta_layer_cipher,
                             self._delta_disk_idx_bytes,
                             blk_ids - base_n,
+                            _io_acc=_io_acc,
                         ),
                         blk_ids,
                     )
                 return self._ov_idx[blk_ids - base_n], blk_ids
             recs = np.empty((blk_ids.shape[0],), dtype=self._idx_dtype)
-            recs[base_mask] = self._read_idx_blocks_base(blk_ids[base_mask])
+            recs[base_mask] = self._read_idx_blocks_base(blk_ids[base_mask], _io_acc=_io_acc)
             if self.is_disk and self._delta_idx_fd >= 0:
                 recs[~base_mask] = self._read_idx_blocks_fd(
                     self._delta_idx_fd,
                     self._delta_layer_cipher,
                     self._delta_disk_idx_bytes,
                     blk_ids[~base_mask] - base_n,
+                    _io_acc=_io_acc,
                 )
             else:
                 recs[~base_mask] = self._ov_idx[blk_ids[~base_mask] - base_n]
             return recs, blk_ids
-        return self._read_idx_blocks_base(blk_ids), blk_ids
+        return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc), blk_ids
 
-    def read_idx_range(self, b0: int, b1: int) -> np.ndarray:
+    def read_idx_range(
+        self,
+        b0: int,
+        b1: int,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
         cnt = b1 - b0
         if cnt <= 0:
             return np.empty((0,), dtype=self._idx_dtype)
@@ -1500,12 +1651,14 @@ class HorizonQwen4LayerCache:
                 if not self.is_disk:
                     parts.append(self._ram_idx[b0:b_hi])
                 elif self._layer_cipher is not None:
-                    parts.append(self._read_idx_enc_base_range(b0, b_hi))
+                    parts.append(self._read_idx_enc_base_range(b0, b_hi, _io_acc=_io_acc))
                 else:
                     off = b0 * self._disk_idx_bytes
                     b_cnt = b_hi - b0
-                    raw = _pread_all(self._idx_fd, b_cnt * self._disk_idx_bytes, off)
-                    _drop_page_cache(self._idx_fd, off, b_cnt * self._disk_idx_bytes)
+                    n_rb = b_cnt * self._disk_idx_bytes
+                    raw = _pread_all(self._idx_fd, n_rb, off)
+                    self._record_read(1, n_rb, 1, _io_acc)
+                    _drop_page_cache(self._idx_fd, off, n_rb)
                     parts.append(np.frombuffer(raw, dtype=self._idx_dtype, count=b_cnt))
             if b1 > base_n:
                 ov_lo = max(b0, base_n) - base_n
@@ -1513,8 +1666,10 @@ class HorizonQwen4LayerCache:
                 if self.is_disk and self._delta_idx_fd >= 0:
                     d_cnt = ov_hi - ov_lo
                     d_off = ov_lo * self._delta_disk_idx_bytes
-                    raw = _pread_all(self._delta_idx_fd, d_cnt * self._delta_disk_idx_bytes, d_off)
-                    _drop_page_cache(self._delta_idx_fd, d_off, d_cnt * self._delta_disk_idx_bytes)
+                    n_rb = d_cnt * self._delta_disk_idx_bytes
+                    raw = _pread_all(self._delta_idx_fd, n_rb, d_off)
+                    self._record_read(1, n_rb, 1, _io_acc)
+                    _drop_page_cache(self._delta_idx_fd, d_off, n_rb)
                     if self._delta_layer_cipher is not None:
                         raw = self._delta_layer_cipher.decrypt_records("idx", ov_lo, raw, self._idx_bytes)
                     parts.append(np.frombuffer(raw, dtype=self._idx_dtype, count=d_cnt))
@@ -1524,10 +1679,12 @@ class HorizonQwen4LayerCache:
         if not self.is_disk:
             return self._ram_idx[b0:b1]
         if self._layer_cipher is not None:
-            return self._read_idx_enc_base_range(b0, b1)
+            return self._read_idx_enc_base_range(b0, b1, _io_acc=_io_acc)
         off = b0 * self._disk_idx_bytes
-        raw = _pread_all(self._idx_fd, cnt * self._disk_idx_bytes, off)
-        _drop_page_cache(self._idx_fd, off, cnt * self._disk_idx_bytes)
+        n_rb = cnt * self._disk_idx_bytes
+        raw = _pread_all(self._idx_fd, n_rb, off)
+        self._record_read(1, n_rb, 1, _io_acc)
+        _drop_page_cache(self._idx_fd, off, n_rb)
         return np.frombuffer(raw, dtype=self._idx_dtype, count=cnt)
 
     def _read_kv_blocks_fd(
@@ -1538,6 +1695,8 @@ class HorizonQwen4LayerCache:
         blk_ids: np.ndarray,
         max_gap: int = 8,
         max_run_span: int = 256,
+        *,
+        _io_acc: Optional[list[int]] = None,
     ) -> np.ndarray:
         nb = int(blk_ids.shape[0])
         if nb == 0:
@@ -1560,10 +1719,13 @@ class HorizonQwen4LayerCache:
 
         recs = np.empty((nb,), dtype=self._kv_dtype)
         if len(runs) <= 4:
+            rb_sum = 0
             for os0, os1, b_lo, b_hi in runs:
                 span = b_hi - b_lo
-                raw = _pread_all(fd, span * bsz, b_lo * bsz)
-                _drop_page_cache(fd, b_lo * bsz, span * bsz)
+                n_rb = span * bsz
+                raw = _pread_all(fd, n_rb, b_lo * bsz)
+                rb_sum += n_rb
+                _drop_page_cache(fd, b_lo * bsz, n_rb)
                 if lcipher is not None:
                     if span == (os1 - os0):
                         plain = lcipher.decrypt_records("kv", b_lo, raw, plain_bsz)
@@ -1578,17 +1740,21 @@ class HorizonQwen4LayerCache:
                         recs[os0:os1] = arr
                     else:
                         recs[os0:os1] = arr[blk_ids[os0:os1] - b_lo]
+            self._record_read(0, rb_sum, len(runs), _io_acc)
             return recs
 
         pool = _get_nvme_pool()
         n_w = min(16, len(runs))
         step = (len(runs) + n_w - 1) // n_w
 
-        def _worker(sub_runs: list[tuple[int, int, int, int]]) -> None:
+        def _worker(sub_runs: list[tuple[int, int, int, int]]) -> tuple[int, int]:
+            rb_local = 0
             for os0, os1, bl, bh in sub_runs:
                 span = bh - bl
-                c_raw = _pread_all(fd, span * bsz, bl * bsz)
-                _drop_page_cache(fd, bl * bsz, span * bsz)
+                n_rb = span * bsz
+                c_raw = _pread_all(fd, n_rb, bl * bsz)
+                rb_local += n_rb
+                _drop_page_cache(fd, bl * bsz, n_rb)
                 if lcipher is not None:
                     if span == (os1 - os0):
                         plain = lcipher.decrypt_records("kv", bl, c_raw, plain_bsz)
@@ -1603,11 +1769,17 @@ class HorizonQwen4LayerCache:
                         recs[os0:os1] = arr
                     else:
                         recs[os0:os1] = arr[blk_ids[os0:os1] - bl]
+            return rb_local, len(sub_runs)
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
         concurrent.futures.wait(futs)
+        rb_tot = 0
+        ops_tot = 0
         for f in futs:
-            f.result()
+            rb_w, ops_w = f.result()
+            rb_tot += rb_w
+            ops_tot += ops_w
+        self._record_read(0, rb_tot, ops_tot, _io_acc)
         return recs
 
     def _read_kv_blocks_base(
@@ -1615,6 +1787,8 @@ class HorizonQwen4LayerCache:
         blk_ids: np.ndarray,
         max_gap: int = 8,
         max_run_span: int = 256,
+        *,
+        _io_acc: Optional[list[int]] = None,
     ) -> np.ndarray:
         nb = int(blk_ids.shape[0])
         if nb == 0:
@@ -1624,6 +1798,7 @@ class HorizonQwen4LayerCache:
         return self._read_kv_blocks_fd(
             self._kv_fd, self._layer_cipher, self._disk_kv_bytes, blk_ids,
             max_gap=max_gap, max_run_span=max_run_span,
+            _io_acc=_io_acc,
         )
 
     def read_kv_blocks_raw(
@@ -1631,6 +1806,8 @@ class HorizonQwen4LayerCache:
         blk_ids: np.ndarray,
         max_gap: int = 8,
         max_run_span: int = 256,
+        *,
+        _io_acc: Optional[list[int]] = None,
     ) -> np.ndarray:
         """Bounded-memory QD=16 gap-bridged NVMe Direct-I/O pread into a single preallocated buffer (base + delta aware)."""
         nb = int(blk_ids.shape[0])
@@ -1640,7 +1817,7 @@ class HorizonQwen4LayerCache:
             base_n = self._base_n_blocks
             base_mask = blk_ids < base_n
             if bool(np.all(base_mask)):
-                return self._read_kv_blocks_base(blk_ids, max_gap=max_gap, max_run_span=max_run_span)
+                return self._read_kv_blocks_base(blk_ids, max_gap=max_gap, max_run_span=max_run_span, _io_acc=_io_acc)
             if not bool(np.any(base_mask)):
                 if self.is_disk and self._delta_kv_fd >= 0:
                     return self._read_kv_blocks_fd(
@@ -1650,10 +1827,13 @@ class HorizonQwen4LayerCache:
                         blk_ids - base_n,
                         max_gap=max_gap,
                         max_run_span=max_run_span,
+                        _io_acc=_io_acc,
                     )
                 return self._ov_kv[blk_ids - base_n]
             recs = np.empty((nb,), dtype=self._kv_dtype)
-            recs[base_mask] = self._read_kv_blocks_base(blk_ids[base_mask], max_gap=max_gap, max_run_span=max_run_span)
+            recs[base_mask] = self._read_kv_blocks_base(
+                blk_ids[base_mask], max_gap=max_gap, max_run_span=max_run_span, _io_acc=_io_acc
+            )
             if self.is_disk and self._delta_kv_fd >= 0:
                 recs[~base_mask] = self._read_kv_blocks_fd(
                     self._delta_kv_fd,
@@ -1662,11 +1842,12 @@ class HorizonQwen4LayerCache:
                     blk_ids[~base_mask] - base_n,
                     max_gap=max_gap,
                     max_run_span=max_run_span,
+                    _io_acc=_io_acc,
                 )
             else:
                 recs[~base_mask] = self._ov_kv[blk_ids[~base_mask] - base_n]
             return recs
-        return self._read_kv_blocks_base(blk_ids, max_gap=max_gap, max_run_span=max_run_span)
+        return self._read_kv_blocks_base(blk_ids, max_gap=max_gap, max_run_span=max_run_span, _io_acc=_io_acc)
 
     def dequant_kv_recs(self, recs: np.ndarray) -> tuple[mx.array, mx.array]:
         """Single flat uint8 transfer + zero-copy Metal .view() GPU dequantization: (nb, G, r, D) -> (1, G, nb*r, D)."""
@@ -1700,11 +1881,19 @@ class HorizonQwen4LayerCache:
         r: int,
         k_top: int,
         inv_sq: float,
-    ) -> tuple[np.ndarray, int, int, float]:
+    ) -> tuple[np.ndarray, np.ndarray, int, int, float, tuple[int, int, int, int]]:
         """Pure-NumPy + os.pread background decode refresh (ZERO mx.* calls, ZERO mutations to self)."""
         t0 = time.perf_counter()
+        io_acc = [0, 0, 0, 0]  # thread-local [kv_bytes, idx_bytes, sbox_bytes, read_ops]
         if n_blocks <= 0:
-            return np.empty((0,), dtype=self._kv_dtype), 0, offset, (time.perf_counter() - t0) * 1000.0
+            return (
+                np.empty((0,), dtype=self._kv_dtype),
+                np.empty((0,), dtype=np.int32),
+                0,
+                offset,
+                (time.perf_counter() - t0) * 1000.0,
+                (0, 0, 0, 0),
+            )
 
         q_f = np.asarray(q_i_np, dtype=np.float32)  # (H_idx, Di)
         Di = int(q_f.shape[-1])
@@ -1717,7 +1906,7 @@ class HorizonQwen4LayerCache:
         if n_sboxes > 400:
             # Stage 1: Exact float32 + Higham Cauchy-Schwarz margin (Zig @Vector SIMD zero-unpack fast path!)
             top_sboxes = 256
-            srecs = self.read_sbox_range(0, n_sboxes)
+            srecs = self.read_sbox_range(0, n_sboxes, _io_acc=io_acc)
             zig_res = None
             try:
                 from horizonkv.native import native_sbox_score_qwen4
@@ -1761,7 +1950,7 @@ class HorizonQwen4LayerCache:
                 np.concatenate([sink_sbs, iu.astype(np.int32), im.astype(np.int32), loc_sbs])
             ).astype(np.int32)
 
-            idx_recs, blk_ids = self.read_idx_sboxes(cand_sbs)
+            idx_recs, blk_ids = self.read_idx_sboxes(cand_sbs, _io_acc=io_acc)
             kb_parts = [idx_recs["bk"].astype(np.float32)]
             col_parts = [blk_ids.astype(np.int32)]
             if sbox_tail_snap is not None and sbox_tail_snap.shape[0] > 0:
@@ -1801,12 +1990,12 @@ class HorizonQwen4LayerCache:
                             base_sbs = self._base_n_sboxes
                             in_base = pg_ids < base_sbs
                             if bool(np.all(in_base)):
-                                pg_recs = self._read_idx_pages_enc_base(pg_ids)
+                                pg_recs = self._read_idx_pages_enc_base(pg_ids, _io_acc=io_acc)
                                 kb_parts_c.append(pg_recs["bk"][b0 - p0 * SB : d_hi - p0 * SB])
                             else:
-                                kb_parts_c.append(self.read_idx_range(b0, d_hi)["bk"])
+                                kb_parts_c.append(self.read_idx_range(b0, d_hi, _io_acc=io_acc)["bk"])
                         else:
-                            pg_recs = self._read_idx_pages_enc_base(pg_ids)
+                            pg_recs = self._read_idx_pages_enc_base(pg_ids, _io_acc=io_acc)
                             kb_parts_c.append(pg_recs["bk"][b0 - p0 * SB : d_hi - p0 * SB])
                     if b1 > disk_end_snap:
                         t_lo = max(b0, disk_end_snap) - disk_end_snap
@@ -1815,7 +2004,7 @@ class HorizonQwen4LayerCache:
                     kb_raw = kb_parts_c[0] if len(kb_parts_c) == 1 else np.concatenate(kb_parts_c, axis=0)
                     kb = kb_raw.astype(np.float32)
                 else:
-                    recs_i = self.read_idx_range(b0, b1)
+                    recs_i = self.read_idx_range(b0, b1, _io_acc=io_acc)
                     kb = recs_i["bk"].astype(np.float32)
                 cols = np.arange(b0, b1, dtype=np.int32)
                 sc = np.maximum(q_f @ kb.T, zero_f32).sum(axis=0, dtype=np.float32) * inv_sq_f32
@@ -1846,9 +2035,9 @@ class HorizonQwen4LayerCache:
             u_blks = np.unique(np.concatenate([picked_blks, next_blks, loc_blks])).astype(np.int32)
         else:
             u_blks = np.unique(np.concatenate([picked_blks, loc_blks])).astype(np.int32)
-        recs = self.read_kv_blocks_raw(u_blks)
+        recs = self.read_kv_blocks_raw(u_blks, _io_acc=io_acc)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return recs, u_blks, n_blocks, offset, elapsed_ms
+        return recs, u_blks, n_blocks, offset, elapsed_ms, (io_acc[0], io_acc[1], io_acc[2], io_acc[3])
 
     def update_hot(self, k_new: mx.array, v_new: mx.array, new_offset: int) -> None:
         if self.hot_k is None:
@@ -2603,10 +2792,11 @@ class HorizonQwen4Attention(nn.Module):
                     fut = cache._pending_prefetch
                     t_w0 = time.perf_counter()
                     try:
-                        recs, pf_u_blks, pf_n_blocks, _pf_offset, _pf_ms = fut.result()
+                        recs, pf_u_blks, pf_n_blocks, _pf_offset, _pf_ms, pf_io = fut.result()
                     finally:
                         if cache._pending_prefetch is fut:
                             cache._pending_prefetch = None
+                    cache._absorb_prefetch_io(pf_io)
                     cache._async_prefetch_wait_ms += (time.perf_counter() - t_w0) * 1000.0
                     k_pg, v_pg = cache.dequant_kv_recs(recs)
                     pos_parts: list[np.ndarray] = []
@@ -3065,6 +3255,12 @@ def qwen4_cache_stats(caches: list[Any]) -> dict[str, Any]:
     refresh_count = 0
     async_prefetch_hits = 0
     async_prefetch_wait_ms = 0.0
+    l4_kv_read_bytes = 0
+    l4_idx_read_bytes = 0
+    l4_sbox_read_bytes = 0
+    l4_write_bytes = 0
+    l4_read_ops = 0
+    l4_write_ops = 0
     for c in caches:
         if isinstance(c, HorizonQwen4LayerCache):
             hot_gpu += c.hot_kv_bytes()
@@ -3074,6 +3270,12 @@ def qwen4_cache_stats(caches: list[Any]) -> dict[str, Any]:
             refresh_count += int(c._refresh_count)
             async_prefetch_hits += int(c._async_prefetch_hits)
             async_prefetch_wait_ms += float(c._async_prefetch_wait_ms)
+            l4_kv_read_bytes += int(c._io_kv_read_bytes)
+            l4_idx_read_bytes += int(c._io_idx_read_bytes)
+            l4_sbox_read_bytes += int(c._io_sbox_read_bytes)
+            l4_write_bytes += int(c._io_write_bytes)
+            l4_read_ops += int(c._io_read_ops)
+            l4_write_ops += int(c._io_write_ops)
         elif hasattr(c, "nbytes"):
             lin_gpu += int(c.nbytes)
         elif hasattr(c, "cache"):
@@ -3081,6 +3283,7 @@ def qwen4_cache_stats(caches: list[Any]) -> dict[str, Any]:
                 if hasattr(x, "nbytes"):
                     lin_gpu += int(x.nbytes)
     full_gpu = hot_gpu + ws_gpu
+    l4_read_bytes = l4_kv_read_bytes + l4_idx_read_bytes + l4_sbox_read_bytes
     return {
         "hot_attn_gpu_kv_mib": round(hot_gpu / (1024**2), 2),
         "decode_kv_mib": round(ws_gpu / (1024**2), 2),
@@ -3094,6 +3297,13 @@ def qwen4_cache_stats(caches: list[Any]) -> dict[str, Any]:
         "refresh_count": refresh_count,
         "async_prefetch_hits": async_prefetch_hits,
         "async_prefetch_wait_ms": round(async_prefetch_wait_ms, 3),
+        "l4_read_bytes": l4_read_bytes,
+        "l4_kv_read_bytes": l4_kv_read_bytes,
+        "l4_idx_read_bytes": l4_idx_read_bytes,
+        "l4_sbox_read_bytes": l4_sbox_read_bytes,
+        "l4_write_bytes": l4_write_bytes,
+        "l4_read_ops": l4_read_ops,
+        "l4_write_ops": l4_write_ops,
     }
 
 
@@ -3258,7 +3468,7 @@ def save_qwen4_session(
                         _enable_nocache(dfd_i)
                         for sb0 in range(0, c.n_sboxes, 32):
                             sb1 = min(sb0 + 32, c.n_sboxes)
-                            recs_i = c.read_idx_range(sb0 * SB, sb1 * SB)
+                            recs_i = c.read_idx_range(sb0 * SB, sb1 * SB, _io_acc=[0, 0, 0, 0])
                             enc_i = dst_lc.encrypt_records("idx_page", sb0, recs_i.tobytes(), c._idx_page_plain_bytes)
                             _pwrite_all(dfd_i, enc_i, sb0 * dst_page_sz)
                             _drop_page_cache(dfd_i, sb0 * dst_page_sz, len(enc_i), sync=True)
