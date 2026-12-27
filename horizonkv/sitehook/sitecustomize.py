@@ -17,6 +17,8 @@ Environment variables:
   HKV_L4_FRAC          Fraction of GQA KV groups enabled for L4 cold paging (default: 0.50).
   HKV_REFRESH_INTERVAL Decode working-set refresh cadence (default: 16).
   HKV_HEAD_PROFILES    Optional path to tomography head_profiles.json for GQA compilation.
+  HKV_ENCRYPT_L4       Set to `1` / `true` to enable AES-256-GCM AEAD encryption + crypto-shredding on NVMe L4.
+  HKV_L4_KEY_ENV       Name of env var containing a 256-bit hex/base64 L4 master key (implies HKV_ENCRYPT_L4=1).
   HKV_QUIET            Set to `1` to suppress stderr bolt-on banner.
 """
 
@@ -63,6 +65,16 @@ def _env_flag(name: str) -> bool:
 def _parse_attach_kwargs() -> dict[str, Any]:
     nvme_raw = os.environ.get("HKV_NVME_DIR", "").strip()
     hp_raw = os.environ.get("HKV_HEAD_PROFILES", "").strip()
+    enc_l4 = _env_flag("HKV_ENCRYPT_L4")
+    key_env_name = os.environ.get("HKV_L4_KEY_ENV", "").strip()
+    enc_key = None
+    if key_env_name:
+        from horizonkv.crypto import key_from_env
+
+        enc_key = key_from_env(key_env_name)
+        # Scrub raw key from process environment once loaded so child subprocesses never inherit it
+        os.environ.pop(key_env_name, None)
+        enc_l4 = True
     return {
         "nvme_dir": Path(nvme_raw) if nvme_raw else None,
         "hot_window": int(os.environ.get("HKV_HOT_WINDOW", "512")),
@@ -70,6 +82,8 @@ def _parse_attach_kwargs() -> dict[str, Any]:
         "l4_frac": float(os.environ.get("HKV_L4_FRAC", "0.50")),
         "refresh_interval": int(os.environ.get("HKV_REFRESH_INTERVAL", "16")),
         "head_profiles": Path(hp_raw) if hp_raw else None,
+        "encrypt_l4": enc_l4,
+        "encryption_key": enc_key,
     }
 
 
@@ -81,6 +95,7 @@ def _wrap_load_fn(orig_fn: Any) -> Any:
     def _hkv_load(*args: Any, **kwargs: Any) -> Any:
         result = orig_fn(*args, **kwargs)
         quiet = _env_flag("HKV_QUIET")
+        enc_requested = _env_flag("HKV_ENCRYPT_L4") or bool(os.environ.get("HKV_L4_KEY_ENV", "").strip())
         try:
             from horizonkv.attach import attach
 
@@ -102,6 +117,12 @@ def _wrap_load_fn(orig_fn: Any) -> Any:
                 if not hasattr(result, "_horizonkv_info"):
                     attach(result, **attach_kwargs)
         except Exception as exc:
+            if enc_requested:
+                print(
+                    f"[HorizonKV] FATAL: L4 encryption requested but auto-attach failed ({exc}); refusing fail-open.",
+                    file=sys.stderr,
+                )
+                raise
             if not quiet:
                 print(f"[HorizonKV] Warning: skipped auto-attach ({exc})", file=sys.stderr)
         return result

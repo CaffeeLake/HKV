@@ -34,6 +34,7 @@ from horizonkv.qbox import (
     qbox_score_dot_numpy,
     qbox_score_dot_torch,
     qbox_score_mla_numpy,
+    qbox_relu_sbox_ub_numpy,
     qbox_score_relu_numpy,
     qbox_score_relu_torch,
     qbox_ub_exact_corners,
@@ -570,3 +571,128 @@ def test_qbox_validation_midpoint_dtype_and_hub_collapse() -> None:
     assert set(p1.tolist()) == {3, 4, 5}
     p2 = _rank_interleaved_topk(row_scores, budget=2)
     assert set(p2.tolist()) == {4, 5}
+
+
+def test_qbox_relu_sbox_ub_soundness() -> None:
+    """Prove 0 / N violations for `qbox_relu_sbox_ub_numpy` across >22,000 random & adversarial canceling pairs."""
+    rng = np.random.default_rng(20261227)
+
+    # 1. Random multi-head RoPE keys & queries: 32 query boxes x 320 super-boxes = 10,240 pairs
+    h, s, q_blk, n_k, sb_sz, d = 4, 512, 16, 5_120, 16, 64
+    raw_k = rng.normal(0.0, 1.0, size=(n_k, d)).astype(np.float32)
+    k_scales = np.exp(rng.uniform(-1.5, 1.5, size=(n_k, 1))).astype(np.float32)
+    keys = _apply_rope_numpy(raw_k * k_scales, np.arange(n_k, dtype=np.int32))
+    keys[:sb_sz] = 0.0  # all-zero super-box edge case
+
+    sboxes = pack_key_sboxes(keys, sbox_size=sb_sz)
+    q_heads = _apply_rope_numpy(
+        rng.normal(0.0, 1.2, size=(h, s, d)).astype(np.float32),
+        np.arange(n_k, n_k + s, dtype=np.int32),
+    )
+    inv_sq = 1.0 / math.sqrt(d)
+
+    ub_rand, mid_rand = qbox_relu_sbox_ub_numpy(q_heads, sboxes, q_block_size=q_blk, inv_sq=inv_sq)
+    assert ub_rand.shape == (s // q_blk, n_k // sb_sz)
+    assert mid_rand.shape == ub_rand.shape
+    assert ub_rand.dtype == np.float32 and mid_rand.dtype == np.float32
+    assert np.all(np.isfinite(ub_rand)) and np.all(np.isfinite(mid_rand))
+
+    exact_rand = np.maximum(np.matmul(q_heads, keys.T), np.float32(0.0)).sum(axis=0, dtype=np.float32) * np.float32(inv_sq)
+    true_max_rand = exact_rand.reshape(s // q_blk, q_blk, n_k // sb_sz, sb_sz).max(axis=(1, 3))
+    viol_rand = int(np.sum(true_max_rand > ub_rand))
+    assert viol_rand == 0, f"Random multi-head ReLU UB had {viol_rand} / {ub_rand.size} violations!"
+
+    # 2. Adversarial near-canceling multi-head point-boxes (q_block_size=1, sbox_size=1):
+    #    64 queries x 192 keys = 12,288 pairs across H=8 heads, zero box slack!
+    h_adv, s_adv, nk_adv, d_adv = 8, 64, 192, 128
+    half = d_adv // 2
+    base_q = rng.uniform(50.0, 200.0, size=(h_adv, s_adv, half)).astype(np.float32)
+    q_adv = np.concatenate(
+        [base_q, -base_q + rng.uniform(0.0, 2e-2, size=(h_adv, s_adv, half)).astype(np.float32)],
+        axis=-1,
+    )
+    base_k = rng.uniform(50.0, 200.0, size=(nk_adv, half)).astype(np.float32)
+    k_adv = np.concatenate(
+        [base_k, base_k + rng.normal(0.0, 2e-2, size=(nk_adv, half)).astype(np.float32)],
+        axis=-1,
+    )
+    sb_adv = pack_key_sboxes(k_adv, sbox_size=1)
+
+    for scale_val in (1.0 / math.sqrt(d_adv), 1.0):
+        ub_adv, mid_adv = qbox_relu_sbox_ub_numpy(q_adv, sb_adv, q_block_size=1, inv_sq=scale_val)
+        assert ub_adv.shape == (s_adv, nk_adv)
+        assert mid_adv.shape == (s_adv, nk_adv)
+        exact_adv = (
+            np.maximum(np.matmul(q_adv, k_adv.T), np.float32(0.0)).sum(axis=0, dtype=np.float32)
+            * np.float32(scale_val)
+        )
+        viol_adv = int(np.sum(exact_adv > ub_adv))
+        assert viol_adv == 0, (
+            f"Adversarial canceling multi-head ReLU UB (scale={scale_val}) had {viol_adv} / {ub_adv.size} violations! "
+            f"max excess={float(np.max(exact_adv - ub_adv))}"
+        )
+
+    assert ub_rand.size + ub_adv.size >= 20_000
+
+    # 3. Non-divisible trailing query box, empty sboxes, and validation guards
+    ub_tail, _ = qbox_relu_sbox_ub_numpy(q_heads[:, :75, :], sboxes, q_block_size=32, inv_sq=inv_sq)
+    assert ub_tail.shape == (3, sboxes.n_sboxes)
+    exact_tail = np.maximum(np.matmul(q_heads[:, :75, :], keys.T), np.float32(0.0)).sum(axis=0, dtype=np.float32) * np.float32(inv_sq)
+    for qb_i in range(3):
+        q0, q1 = qb_i * 32, min((qb_i + 1) * 32, 75)
+        tm = exact_tail[q0:q1].reshape(q1 - q0, sboxes.n_sboxes, sb_sz).max(axis=(0, 2))
+        assert int(np.sum(tm > ub_tail[qb_i])) == 0
+
+    empty_sb = pack_key_sboxes(np.empty((0, d), dtype=np.float32), sbox_size=16)
+    ub_e, mid_e = qbox_relu_sbox_ub_numpy(q_heads, empty_sb, q_block_size=32, inv_sq=inv_sq)
+    assert ub_e.shape == (s // 32, 0) and mid_e.shape == (s // 32, 0)
+
+    with pytest.raises(ValueError):
+        qbox_relu_sbox_ub_numpy(q_heads, sboxes, q_block_size=32, inv_sq=-1.0)
+
+
+def test_qbox_higham_norm_underflow_overflow_and_validation() -> None:
+    """Regression for P0-1 & P1-5: normal float32 q~1e-23 (q^2 underflow) and q~1e20 (overflow) must have 0 violations."""
+    rng = np.random.default_rng(4242)
+    n_q, n_k, d = 64, 64, 128
+    # 1. Float32 underflow regime: |q_d| ~ 1e-23 -> q_d^2 underflows to 0.0 in naive float32 norm!
+    q_tiny = rng.uniform(-1e-23, 1e-23, size=(n_q, d)).astype(np.float32)
+    k_raw = rng.uniform(-10.0, 10.0, size=(n_k, d)).astype(np.float32)
+    sb = pack_key_sboxes(k_raw, sbox_size=1)
+    ub_tiny = qbox_ub_numpy(q_tiny, q_tiny, sb.bmin, sb.bmax, k_scale=sb.bscale)
+    exact_tiny = q_tiny @ k_raw.T
+    assert int(np.sum(exact_tiny > ub_tiny)) == 0, f"Underflow violation: {int(np.sum(exact_tiny > ub_tiny))}"
+
+    # 2. Multi-head ReLU SBox UB in float32 underflow regime
+    q_h_tiny = rng.uniform(-1e-23, 1e-23, size=(4, 16, d)).astype(np.float32)
+    ub_r, _ = qbox_relu_sbox_ub_numpy(q_h_tiny, sb, q_block_size=4, inv_sq=1.0 / math.sqrt(d))
+    exact_r = np.maximum(np.matmul(q_h_tiny, k_raw.T), np.float32(0.0)).sum(axis=0, dtype=np.float32) * np.float32(1.0 / math.sqrt(d))
+    true_max_r = exact_r.reshape(4, 4, n_k).max(axis=1)
+    assert int(np.sum(true_max_r > ub_r)) == 0
+
+    # 3. Overflow-safe large float32 inputs (q^2 would overflow float32!)
+    q_huge = rng.uniform(-1e16, 1e16, size=(8, d)).astype(np.float32)
+    k_zero = np.zeros((4, d), dtype=np.float32)
+    ub_huge_z = qbox_ub_numpy(q_huge, q_huge, k_zero, k_zero)
+    assert np.all(np.isfinite(ub_huge_z)) and np.all(ub_huge_z >= 0.0)
+
+    # 4. Validation guards: inverted bounds and negative k_scale must raise ValueError
+    with pytest.raises(ValueError):
+        qbox_ub_numpy(np.ones((2, 4), np.float32), np.zeros((2, 4), np.float32), k_zero[:2, :4], k_zero[:2, :4])
+    with pytest.raises(ValueError):
+        qbox_ub_numpy(k_zero[:2, :4], k_zero[:2, :4], k_zero[:2, :4], k_zero[:2, :4], k_scale=np.array([-1.0, 1.0], np.float32))
+
+    # 5. PyTorch parity on underflow regime
+    try:
+        import torch
+    except ImportError:
+        return
+    ub_th = qbox_ub_torch(
+        torch.from_numpy(q_tiny),
+        torch.from_numpy(q_tiny),
+        torch.from_numpy(sb.bmin),
+        torch.from_numpy(sb.bmax),
+        k_scale=torch.from_numpy(sb.bscale),
+    ).cpu().numpy()
+    exact_th = (torch.from_numpy(q_tiny) @ torch.from_numpy(k_raw).T).cpu().numpy()
+    assert int(np.sum(exact_th > ub_th)) == 0

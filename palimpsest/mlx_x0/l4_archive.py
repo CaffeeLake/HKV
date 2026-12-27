@@ -195,6 +195,8 @@ class L4Config:
     box_top_blocks: int = 48        # candidate boxes per query vector verified via exact NVMe pread
     l4_prefill_guide: bool = False  # if True, sample L4 cold tokens during streaming prefill to prevent long-context drift
     l4_guide_tokens: int = 256      # cold tokens paged per active group during L4-guided streaming prefill
+    encrypt_l4: bool = False        # optional hardware AES-256-GCM AEAD encryption + crypto-shredding for NVMe L4
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None
 
     def effective_top_tokens(self) -> int:
         if self.top_tokens > 0:
@@ -213,6 +215,11 @@ class GroupL4Archive:
         box_block_size: int = 16,
         box_top_blocks: int = 48,
         unlink_on_close: bool = True,
+        encrypt_l4: bool = False,
+        encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        _session_cipher: Optional[Any] = None,
+        _layer_cipher: Optional[Any] = None,
+        cipher_layer_id: int = 0,
     ):
         self.d_h = int(d_h)
         self.page_size = int(page_size)
@@ -280,6 +287,26 @@ class GroupL4Archive:
         self._blk_bytes: int = int(self._blk_dtype.itemsize)
         self._box_bytes: int = int(self._box_dtype.itemsize)
 
+        # Optional per-session hardware AES-256-GCM AEAD encryption + crypto-shredding
+        self._session_cipher: Optional[Any] = None
+        self._layer_cipher: Optional[Any] = None
+        if _layer_cipher is not None:
+            self._session_cipher = _session_cipher if _session_cipher is not None else _layer_cipher.session
+            self._session_cipher.retain()
+            self._layer_cipher = _layer_cipher
+        elif encrypt_l4 or encryption_key is not None:
+            from horizonkv.crypto import L4SessionCipher
+
+            self._session_cipher = L4SessionCipher(master_key=encryption_key)
+            self._layer_cipher = self._session_cipher.for_layer(int(cipher_layer_id))
+        self.encrypt_l4: bool = self._layer_cipher is not None
+        self._disk_blk_bytes: int = (
+            self._layer_cipher.disk_record_bytes(self._blk_bytes) if self._layer_cipher is not None else self._blk_bytes
+        )
+        self._disk_box_bytes: int = (
+            self._layer_cipher.disk_record_bytes(self._box_bytes) if self._layer_cipher is not None else self._box_bytes
+        )
+
         if self.disk_path is not None:
             _ensure_nofile_limit(4096)
             self.disk_path.parent.mkdir(parents=True, exist_ok=True)
@@ -331,12 +358,17 @@ class GroupL4Archive:
                         p.unlink(missing_ok=True)
                     except Exception:
                         pass
+        sc = getattr(self, "_session_cipher", None)
+        if sc is not None:
+            self._session_cipher = None
+            self._layer_cipher = None
+            sc.release()
 
     def __del__(self) -> None:
         self.close()
 
     def _ensure_cap(self, need: int) -> None:
-        if need <= self._cap:
+        if need <= self._cap and self._k is not None:
             return
         new_cap = max(512, self._cap * 2)
         while new_cap < need:
@@ -347,7 +379,7 @@ class GroupL4Archive:
         nks = np.empty((new_cap,), dtype=np.float16)
         nvs = np.empty((new_cap,), dtype=np.float16)
         npos = np.full((new_cap,), -1, dtype=np.int32)
-        if self.n_tok > 0:
+        if self.n_tok > 0 and self._k is not None:
             n = self.n_tok
             nk[:n] = self._k[:n]
             nv[:n] = self._v[:n]
@@ -391,12 +423,14 @@ class GroupL4Archive:
             self._uo_sorted_dirty = True
             return
         if self._n_blocks > 0:
-            bsz = self._blk_bytes
+            bsz = self._disk_blk_bytes
             chunk_blks = max(1, (16 * 1024 * 1024) // max(1, bsz))
             for b0 in range(0, self._n_blocks, chunk_blks):
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
                 raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
+                if self._layer_cipher is not None:
+                    raw = self._layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
                 blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
                 p_disk = blks["pos"].reshape(-1)
                 nd = int(p_disk.size)
@@ -449,10 +483,15 @@ class GroupL4Archive:
         boxes["bscale"] = bscale
         boxes["pad"] = 0
 
-        blk_off = self._n_blocks * self._blk_bytes
-        box_off = self._n_blocks * self._box_bytes
-        _pwrite_all(self._blk_fd, blks.tobytes(), blk_off)
-        _pwrite_all(self._box_fd, boxes.tobytes(), box_off)
+        blk_raw = blks.tobytes()
+        box_raw = boxes.tobytes()
+        if self._layer_cipher is not None:
+            blk_raw = self._layer_cipher.encrypt_records("blk", self._n_blocks, blk_raw, self._blk_bytes)
+            box_raw = self._layer_cipher.encrypt_records("box", self._n_blocks, box_raw, self._box_bytes)
+        blk_off = self._n_blocks * self._disk_blk_bytes
+        box_off = self._n_blocks * self._disk_box_bytes
+        _pwrite_all(self._blk_fd, blk_raw, blk_off)
+        _pwrite_all(self._box_fd, box_raw, box_off)
         self._n_blocks += nb
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
@@ -469,7 +508,9 @@ class GroupL4Archive:
                 s0 = i
         runs.append((s0, nb, int(blk_ids[s0]), int(blk_ids[nb - 1]) + 1))
 
-        bsz = self._blk_bytes
+        bsz = self._disk_blk_bytes
+        plain_bsz = self._blk_bytes
+        lcipher = self._layer_cipher
         fd = self._blk_fd
         out = np.empty((nb,), dtype=self._blk_dtype)
 
@@ -479,6 +520,8 @@ class GroupL4Archive:
                 cnt = bh - bl
                 raw = _pread_all(fd, cnt * bsz, bl * bsz)
                 read_bytes += len(raw)
+                if lcipher is not None:
+                    raw = lcipher.decrypt_records("blk", bl, raw, plain_bsz)
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
             return out, read_bytes
 
@@ -492,10 +535,13 @@ class GroupL4Archive:
                 cnt = bh - bl
                 raw = _pread_all(fd, cnt * bsz, bl * bsz)
                 rb += len(raw)
+                if lcipher is not None:
+                    raw = lcipher.decrypt_records("blk", bl, raw, plain_bsz)
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
             return rb
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
+        concurrent.futures.wait(futs)
         read_bytes = sum(f.result() for f in futs)
         return out, read_bytes
 
@@ -625,9 +671,19 @@ class GroupL4Archive:
             self._tail_ks[:new_rem] = blk["ks"][:new_rem]
             self._tail_vs[:new_rem] = blk["vs"][:new_rem]
             self._tail_pos[:new_rem] = blk["pos"][:new_rem]
+        old_nb = self._n_blocks
         self._n_blocks = new_nb
         self._tail_n = new_rem
         self.n_tok = n
+        if self._layer_cipher is not None and new_nb < old_nb:
+            self._layer_cipher.bump_epoch("blk", from_idx=new_nb)
+            self._layer_cipher.bump_epoch("box", from_idx=new_nb)
+        if getattr(self, "_owns_fds", True) and self._blk_fd >= 0 and self._box_fd >= 0 and new_nb < old_nb:
+            try:
+                os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
+                os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
+            except Exception:
+                pass
 
         if n == 0:
             self._sorted = True
@@ -725,7 +781,7 @@ class GroupL4Archive:
         top_ub_i: list[np.ndarray] = []
         top_md_v: list[np.ndarray] = []
         top_md_i: list[np.ndarray] = []
-        xsz = self._box_bytes
+        xsz = self._disk_box_bytes
         box_bytes_read = 0
 
         for b0 in range(0, nb, chunk_blocks):
@@ -733,6 +789,8 @@ class GroupL4Archive:
             cnt = b1 - b0
             raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
             box_bytes_read += len(raw)
+            if self._layer_cipher is not None:
+                raw = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes)
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
             bmin_np = boxes["bmin"].astype(np.float32)
             bmax_np = boxes["bmax"].astype(np.float32)
@@ -829,7 +887,7 @@ class GroupL4Archive:
         q_mx = mx.array(q_np, dtype=mx.float32)
         q_pos = mx.maximum(q_mx, 0.0)
         q_neg = mx.minimum(q_mx, 0.0)
-        xsz = self._box_bytes
+        xsz = self._disk_box_bytes
         ub_all = np.empty((nq, nb), dtype=np.float32)
         box_bytes_read = 0
         for b0 in range(0, nb, chunk_blocks):
@@ -837,6 +895,8 @@ class GroupL4Archive:
             cnt = b1 - b0
             raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
             box_bytes_read += len(raw)
+            if self._layer_cipher is not None:
+                raw = self._layer_cipher.decrypt_records("box", b0, raw, self._box_bytes)
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
             bmin_np = boxes["bmin"].astype(np.float32)
             bmax_np = boxes["bmax"].astype(np.float32)
@@ -1789,12 +1849,14 @@ class GroupL4Archive:
             return set(self._pos[: self.n_tok].tolist())
         out: set[int] = set()
         if self._n_blocks > 0:
-            bsz = self._blk_bytes
+            bsz = self._disk_blk_bytes
             chunk_blks = max(1, (16 * 1024 * 1024) // max(1, bsz))
             for b0 in range(0, self._n_blocks, chunk_blks):
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
                 raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
+                if self._layer_cipher is not None:
+                    raw = self._layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
                 blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
                 out.update(blks["pos"].reshape(-1).tolist())
         if self._tail_n > 0:
@@ -1838,7 +1900,7 @@ class GroupL4Archive:
         """Exact honest byte count stored on NVMe disk (0 in RAM mode)."""
         if not self.is_disk:
             return 0
-        return int(self._n_blocks * (self._blk_bytes + self._box_bytes))
+        return int(self._n_blocks * (self._disk_blk_bytes + self._disk_box_bytes))
 
     def n_tokens(self) -> int:
         return int(self.n_tok)

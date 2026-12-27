@@ -32,11 +32,38 @@ def verify_all(repo_root: Path) -> list[str]:
         if not cond:
             errors.append(msg)
 
+    def _verify_probes(receipt: dict, label: str, hits_key: str = "hits", total_key: str = "total_probes") -> None:
+        probes = receipt.get("probes")
+        if not isinstance(probes, list):
+            check(False, f"{label}: missing probes list")
+            return
+        declared_hits = int(receipt[hits_key])
+        declared_tot = int(receipt[total_key])
+        check(len(probes) == declared_tot, f"{label}: len(probes)={len(probes)} != {total_key}={declared_tot}")
+        recomputed = 0
+        for pi, p in enumerate(probes):
+            exp = str(p.get("expected", ""))
+            pred = str(p.get("pred", ""))
+            flag = bool(p.get("hit"))
+            actual_match = bool(exp) and (exp in pred)
+            check(
+                flag == actual_match,
+                f"{label} probe[{pi}]: hit={flag} disagrees with expected={exp!r} in pred={pred!r}",
+            )
+            if flag and actual_match:
+                recomputed += 1
+        check(
+            recomputed == declared_hits,
+            f"{label}: recomputed hits={recomputed} != declared {hits_key}={declared_hits}",
+        )
+
     # 1. Qwen4-35B 1M Stock vs HorizonKV paired alignment, provenance, arithmetic & README checks
     stock_1m = _load(reports, "phase8_qwen4_35b_stock_1m_receipt.json")
     hkv_1m = _load(reports, "phase8_qwen4_35b_1m_receipt.json")
     check(stock_1m["tokens"] == hkv_1m["tokens"] == 1048576, "1M token count mismatch between stock and HKV receipts")
     check(len(stock_1m["probes"]) == len(hkv_1m["probes"]) == 8, "1M probe count != 8")
+    _verify_probes(stock_1m, "phase8_qwen4_35b_stock_1m_receipt.json")
+    _verify_probes(hkv_1m, "phase8_qwen4_35b_1m_receipt.json")
     for sp, hp in zip(stock_1m["probes"], hkv_1m["probes"]):
         for k in ("pos", "depth", "key", "expected"):
             check(sp[k] == hp[k], f"1M probe mismatch on {k}: stock={sp[k]} vs hkv={hp[k]}")
@@ -129,9 +156,57 @@ def verify_all(repo_root: Path) -> list[str]:
         if s_llm:
             check(float(s_llm.get("peak_gpu_mib", 0.0)) < 45000.0, f"Coding receipt streamingllm peak_gpu_mib contaminated ({s_llm.get('peak_gpu_mib')} MiB)")
         hk_ca = ca.get("modes", {}).get("horizonkv", {})
-        if hk_ca and "phase9_coding_agent_qwen4_64k_receipt.json" in readme:
-            check(f"{hk_ca['exact_pass']}/{hk_ca['total_questions']}" in readme, "README missing coding receipt exact_pass")
-            check(f"{hk_ca['prefill_tok_s']:.1f}" in readme, "README missing coding receipt HKV prefill_tok_s")
+        if hk_ca:
+            if isinstance(hk_ca.get("questions"), list):
+                recomp_pass = sum(1 for q in hk_ca["questions"] if bool(q.get("passed")))
+                check(
+                    recomp_pass == int(hk_ca["exact_pass"]),
+                    f"Coding receipt HKV exact_pass={hk_ca['exact_pass']} != recomputed {recomp_pass}",
+                )
+            if "phase9_coding_agent_qwen4_64k_receipt.json" in readme:
+                check(f"{hk_ca['exact_pass']}/{hk_ca['total_questions']}" in readme, "README missing coding receipt exact_pass")
+                check(f"{hk_ca['prefill_tok_s']:.1f}" in readme, "README missing coding receipt HKV prefill_tok_s")
+
+    # 6b. v0.3.0 1M Breakthroughs receipt (Async Prefetch + Zero-Copy Packed-Int8 + Exact Causality)
+    v030_1m_path = reports / "phase10_v030_1m_receipt.json"
+    if v030_1m_path.exists():
+        v3 = json.loads(v030_1m_path.read_text())
+        check(int(v3["tokens"]) == 1048576, "v0.3.0 1M receipt token count != 1,048,576")
+        check(bool(v3.get("provenance")), "v0.3.0 1M receipt missing provenance block")
+        _verify_probes(v3, "phase10_v030_1m_receipt.json", hits_key="recall_hits", total_key="recall_total")
+        calc_v3_tps = round(float(v3["tokens"]) / float(v3["prefill_elapsed_s"]), 1)
+        check(
+            abs(calc_v3_tps - float(v3["prefill_tok_s"])) <= 0.5,
+            f"v0.3.0 1M prefill_tok_s ({v3['prefill_tok_s']}) disagrees with tokens/elapsed ({calc_v3_tps})",
+        )
+        cp = v3.get("causality_proof", {})
+        check(cp.get("strictly_causal") is True and float(cp.get("prefix_max_abs_logit_diff", 1.0)) == 0.0,
+              "v0.3.0 1M receipt causality_proof did not verify 0.0 diff")
+        if "phase10_v030_1m_receipt.json" in readme:
+            check(f"{v3['prefill_tok_s']:.1f}" in readme, f"README missing v0.3.0 1M prefill {v3['prefill_tok_s']:.1f}")
+            ab = v3.get("async_prefetch_decode_ab", {})
+            for key_ab in ("async_staggered_ri32", "sync_unstaggered_ri32"):
+                if key_ab in ab:
+                    check(
+                        f"{ab[key_ab]['sustained_decode_tok_s']:.1f}" in readme
+                        or f"{ab[key_ab]['sustained_decode_tok_s']:.2f}" in readme,
+                        f"README missing v0.3.0 1M {key_ab} decode tok/s",
+                    )
+
+    # 6c. v0.3.0 AES-256-GCM 131K 3-repeat interleaved crypto receipt
+    v030_c_path = reports / "phase10_v030_crypto_receipt.json"
+    if v030_c_path.exists():
+        vc = json.loads(v030_c_path.read_text())
+        check(int(vc["tokens"]) == 131072 and int(vc["n_sboxes"]) == 512, "v0.3.0 crypto receipt must be 131,072 tok / 512 sboxes")
+        summ = vc.get("summary", {})
+        check(summ.get("exact_decode_tokens_match_all_128") is True, "v0.3.0 crypto receipt decode mismatch")
+        check(summ.get("all_5_tamper_vectors_rejected") is True, "v0.3.0 crypto receipt tamper check failed")
+        check(summ.get("ephemeral_crypto_shred_verified_on_close") is True, "v0.3.0 crypto receipt shred check failed")
+        if "phase10_v030_crypto_receipt.json" in readme:
+            check(f"{summ['encrypted_decode_tok_s']['mean']:.2f}" in readme or f"{summ['encrypted_decode_tok_s']['mean']:.1f}" in readme,
+                  "README missing v0.3.0 encrypted decode tok/s")
+            check(f"{summ['plaintext_decode_tok_s']['mean']:.2f}" in readme or f"{summ['plaintext_decode_tok_s']['mean']:.1f}" in readme,
+                  "README missing v0.3.0 plaintext decode tok/s")
 
     # 7. Llama 1M receipt honesty (if referenced, must disclose 0/8 recall and 16.48 GiB Host RAM)
     if "phase7_1m_proof_receipt.json" in readme:

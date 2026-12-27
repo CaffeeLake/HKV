@@ -2741,18 +2741,46 @@ class HorizonKVConnector(KVConnectorBase_V1):
     ) -> int:
         """Stream `[num_computed_tokens, num_computed_tokens + num_external_tokens)` into vLLM paged KV caches."""
         restored = 0
+        expected_n = len(session.layers)
+        if expected_n != int(self.config.num_layers):
+            raise ValueError(
+                f"Session layer count mismatch for request_id={req_id!r}: "
+                f"session has {expected_n} layers, worker expects {self.config.num_layers}"
+            )
+        resolved_targets: list[tuple[str, int, Optional[torch.Tensor]]] = []
         if kv_caches:
-            layer_targets = list(kv_caches.items())
+            expected_indices = set(range(expected_n))
+            seen_indices: set[int] = set()
+            for layer_name, kv_cache in kv_caches.items():
+                layer_idx = self._resolve_layer_idx(layer_name, request_id=req_id)
+                if not (0 <= layer_idx < expected_n):
+                    raise ValueError(
+                        f"Resolved layer_idx={layer_idx} for {layer_name!r} out of range "
+                        f"[0, {expected_n}) for request_id={req_id!r}"
+                    )
+                if layer_idx in seen_indices:
+                    raise ValueError(
+                        f"Duplicate kv_cache target for layer_idx={layer_idx} ({layer_name!r}) "
+                        f"on request_id={req_id!r}"
+                    )
+                seen_indices.add(layer_idx)
+                resolved_targets.append((layer_name, layer_idx, kv_cache))
+            missing = sorted(expected_indices - seen_indices)
+            if missing:
+                raise ValueError(
+                    f"Incomplete kv_caches target map for full_restore on request_id={req_id!r}: "
+                    f"missing layer indices {missing} (supplied {sorted(seen_indices)}, "
+                    f"required {sorted(expected_indices)})"
+                )
         else:
             inv_map = {
                 idx: name for name, idx in self._loaded_layer_name_maps.get(req_id, {}).items()
             }
-            layer_targets = [
-                (inv_map.get(li, f"layer_{li}"), None) for li in range(len(session.layers))
+            resolved_targets = [
+                (inv_map.get(li, f"layer_{li}"), li, None) for li in range(expected_n)
             ]
 
-        for layer_name, kv_cache in layer_targets:
-            layer_idx = self._resolve_layer_idx(layer_name, request_id=req_id)
+        for layer_name, layer_idx, kv_cache in resolved_targets:
             layer_cache = session[layer_idx]
             result = self._full_restore_layer(
                 req_id=req_id,

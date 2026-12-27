@@ -86,6 +86,7 @@ __all__ = [
     "qbox_ub_numpy",
     "qbox_mid_numpy",
     "qbox_score_relu_numpy",
+    "qbox_relu_sbox_ub_numpy",
     "qbox_score_dot_numpy",
     "qbox_score_mla_numpy",
     "select_candidate_sboxes_chunk",
@@ -361,6 +362,17 @@ def qbox_ub_exact_corners(
     return ub
 
 
+def _safe_l2_norm_numpy(x: np.ndarray, *, out_dtype: np.dtype) -> np.ndarray:
+    """Underflow- and overflow-safe L2 norm along the last axis (scale-normalized float64)."""
+    xf = np.asarray(x, dtype=np.float64)
+    ax = np.abs(xf)
+    m = np.max(ax, axis=-1, keepdims=True)
+    safe_m = np.where((m > 0.0) & np.isfinite(m), m, 1.0)
+    scaled = ax / safe_m
+    nrm = m[..., 0] * np.sqrt(np.sum(scaled * scaled, axis=-1))
+    return nrm.astype(out_dtype, copy=False)
+
+
 def qbox_ub_numpy(
     q_lo: np.ndarray,
     q_hi: np.ndarray,
@@ -412,6 +424,10 @@ def qbox_ub_numpy(
         raise ValueError(f"Expected >= 2D arrays, got q={ql.shape}, k={kl.shape}")
     if ql.shape[-1] != kl.shape[-1]:
         raise ValueError(f"Feature dim mismatch: q={ql.shape[-1]} vs k={kl.shape[-1]}")
+    if np.any(ql > qh):
+        raise ValueError("qbox_ub_numpy requires q_lo <= q_hi elementwise")
+    if np.any(kl > kh):
+        raise ValueError("qbox_ub_numpy requires k_lo <= k_hi elementwise")
 
     zero = dt.type(0.0)
     q_hi_pos = np.maximum(qh, zero)
@@ -431,14 +447,18 @@ def qbox_ub_numpy(
         + np.matmul(q_hi_neg, k_lo_pos_t)
     )
     d = int(ql.shape[-1])
-    c_d = dt.type((d + 4) * (2.0 ** -51 if dt == np.float64 else 2.0 ** -22))
-    q_box_max_l2 = np.linalg.norm(np.maximum(np.abs(ql), np.abs(qh)), axis=-1)
-    k_box_max_l2 = np.linalg.norm(np.maximum(np.abs(kl), np.abs(kh)), axis=-1)
+    c_d = float((d + 4) * (2.0 ** -51 if dt == np.float64 else 2.0 ** -22))
+    q_box_max_l2 = _safe_l2_norm_numpy(np.maximum(np.abs(ql), np.abs(qh)), out_dtype=np.dtype(np.float64))
+    k_box_max_l2 = _safe_l2_norm_numpy(np.maximum(np.abs(kl), np.abs(kh)), out_dtype=np.dtype(np.float64))
     if k_scale is not None:
-        ks = np.asarray(k_scale, dtype=dt)
+        ks_f64 = np.asarray(k_scale, dtype=np.float64)
+        if np.any(ks_f64 < 0.0):
+            raise ValueError("qbox_ub_numpy requires nonnegative k_scale")
+        ks = ks_f64.astype(dt)
         ub = ub * ks[..., None, :]
-        k_box_max_l2 = k_box_max_l2 * ks
-    ub = ub + c_d * (q_box_max_l2[..., :, None] * k_box_max_l2[..., None, :])
+        k_box_max_l2 = k_box_max_l2 * ks_f64
+    margin = (c_d * (q_box_max_l2[..., :, None] * k_box_max_l2[..., None, :])).astype(dt)
+    ub = ub + margin
     return ub
 
 
@@ -517,9 +537,75 @@ def qbox_score_relu_numpy(
 
     zero = ub_h.dtype.type(0.0)
     scale_t = ub_h.dtype.type(scale)
-    ub_relu = np.maximum(ub_h, zero).sum(axis=0) * scale_t
+    h = int(q.shape[0])
+    eps = 2.0 ** -51 if ub_h.dtype == np.float64 else 2.0 ** -22
+    sum_guard = ub_h.dtype.type((h + 2) * eps)
+    ub_base = np.maximum(ub_h, zero).sum(axis=0) * scale_t
+    ub_relu = ub_base + sum_guard * np.abs(ub_base)
     mid_relu = np.maximum(mid_h, zero).sum(axis=0) * scale_t
     return ub_relu, mid_relu
+
+
+def qbox_relu_sbox_ub_numpy(
+    q_heads: np.ndarray,
+    k_sboxes: Union[PackedKeySBoxes, Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]],
+    q_block_size: int = 32,
+    inv_sq: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """IEEE-754 Higham-sound multi-head ReLU QBox upper bound + midpoint over Key Super-Boxes.
+
+    Computes per-head double-sided query-box x key-box upper bounds (including Higham's
+    float32 Cauchy-Schwarz dot-product margin ``c_D``), applies ``ReLU``, sums over all ``H``
+    heads, multiplies by ``inv_sq``, and adds the float32 head-sum / scale rounding guard
+    ``+(H + 2) * 2^-22 * ub_qb_sb`` so float32 accumulation + scaling can never round below
+    exact GPU ``matmul`` + ``ReLU`` + ``sum`` + ``* inv_sq``.
+
+    Parameters
+    ----------
+    q_heads:
+        Query chunk of shape ``(H, S, D)`` (or ``(S, D)`` treated as ``H=1``) in float32.
+    k_sboxes:
+        ``PackedKeySBoxes`` or ``(bmin, bmax, bscale)`` tuple covering ``N_sb`` super-boxes.
+    q_block_size:
+        Number of contiguous query tokens per query box (default ``32``).
+    inv_sq:
+        Nonnegative attention scale factor (e.g. ``1.0 / sqrt(D)``; default ``1.0``).
+
+    Returns
+    -------
+    (ub_qb_sb, mid_qb_sb):
+        Float32 arrays of shape ``(N_qb, N_sb)`` where ``N_qb = ceil(S / q_block_size)``.
+    """
+    q = np.asarray(q_heads, dtype=np.float32)
+    if q.ndim == 2:
+        q = q[None, :, :]
+    elif q.ndim != 3:
+        raise ValueError(f"q_heads must have shape (H, S, D) or (S, D), got {q.shape}")
+
+    scale = float(inv_sq)
+    if not math.isfinite(scale) or scale < 0.0:
+        raise ValueError(f"inv_sq must be finite and nonnegative, got {inv_sq}")
+
+    h = int(q.shape[0])
+    q_lo, q_hi = build_query_boxes(q, q_block_size=q_block_size)
+    bmin, bmax, bscale = _unpack_sboxes(k_sboxes)
+
+    n_qb = int(q_lo.shape[1])
+    n_sb = int(np.asarray(bmin).shape[0])
+    if n_qb == 0 or n_sb == 0:
+        empty = np.empty((n_qb, n_sb), dtype=np.float32)
+        return empty, empty.copy()
+
+    ub_h = qbox_ub_numpy(q_lo, q_hi, bmin, bmax, k_scale=bscale)   # (H, N_qb, N_sb) float32
+    mid_h = qbox_mid_numpy(q_lo, q_hi, bmin, bmax, k_scale=bscale)  # (H, N_qb, N_sb) float32
+
+    zero = np.float32(0.0)
+    scale_f32 = np.float32(scale)
+    ub_base = np.maximum(ub_h, zero).sum(axis=0, dtype=np.float32) * scale_f32
+    sum_guard = np.float32((h + 2) * (2.0 ** -22))
+    ub_qb_sb = (ub_base + sum_guard * ub_base).astype(np.float32, copy=False)
+    mid_qb_sb = (np.maximum(mid_h, zero).sum(axis=0, dtype=np.float32) * scale_f32).astype(np.float32, copy=False)
+    return ub_qb_sb, mid_qb_sb
 
 
 def qbox_score_dot_numpy(
@@ -551,7 +637,10 @@ def qbox_score_dot_numpy(
     mid_h = qbox_mid_numpy(q_lo, q_hi, bmin, bmax, k_scale=bscale)  # (H, N_qb, N_kb)
 
     scale_t = ub_h.dtype.type(scale)
-    ub_dot = ub_h.max(axis=0) * scale_t
+    eps = 2.0 ** -51 if ub_h.dtype == np.float64 else 2.0 ** -22
+    guard = ub_h.dtype.type(4.0 * eps)
+    ub_base = ub_h.max(axis=0) * scale_t
+    ub_dot = ub_base + guard * np.abs(ub_base)
     mid_dot = mid_h.max(axis=0) * scale_t
     return ub_dot, mid_dot
 
@@ -583,15 +672,19 @@ def qbox_score_mla_numpy(
     c_bmin, c_bmax, c_bs = _unpack_sboxes(c_sboxes)
     p_bmin, p_bmax, p_bs = _unpack_sboxes(pe_sboxes)
 
-    ub_h = qbox_ub_numpy(qc_lo, qc_hi, c_bmin, c_bmax, k_scale=c_bs) + qbox_ub_numpy(
-        qp_lo, qp_hi, p_bmin, p_bmax, k_scale=p_bs
-    )
+    ub_c = qbox_ub_numpy(qc_lo, qc_hi, c_bmin, c_bmax, k_scale=c_bs)
+    ub_p = qbox_ub_numpy(qp_lo, qp_hi, p_bmin, p_bmax, k_scale=p_bs)
+    ub_h = ub_c + ub_p
     mid_h = qbox_mid_numpy(qc_lo, qc_hi, c_bmin, c_bmax, k_scale=c_bs) + qbox_mid_numpy(
         qp_lo, qp_hi, p_bmin, p_bmax, k_scale=p_bs
     )
 
     scale_t = ub_h.dtype.type(scale)
-    return ub_h.max(axis=0) * scale_t, mid_h.max(axis=0) * scale_t
+    eps = 2.0 ** -51 if ub_h.dtype == np.float64 else 2.0 ** -22
+    guard = ub_h.dtype.type(6.0 * eps)
+    ub_mag = (np.abs(ub_c) + np.abs(ub_p)).max(axis=0) * np.abs(scale_t)
+    ub_out = ub_h.max(axis=0) * scale_t + guard * ub_mag
+    return ub_out, mid_h.max(axis=0) * scale_t
 
 
 def _rank_interleaved_topk(scores: np.ndarray, budget: int) -> np.ndarray:
@@ -828,6 +921,17 @@ def build_query_boxes_torch(
     return q_lo, q_hi
 
 
+def _safe_l2_norm_torch(x: Any) -> Any:
+    """Underflow- and overflow-safe L2 norm along the last axis in float64."""
+    t = _require_torch()
+    xf = x.to(dtype=t.float64)
+    ax = xf.abs()
+    m = ax.amax(dim=-1, keepdim=True)
+    safe_m = t.where((m > 0.0) & t.isfinite(m), m, t.ones_like(m))
+    scaled = ax / safe_m
+    return m.squeeze(-1) * t.sqrt((scaled * scaled).sum(dim=-1))
+
+
 def qbox_ub_torch(
     q_lo: Any,
     q_hi: Any,
@@ -859,6 +963,10 @@ def qbox_ub_torch(
         raise ValueError(f"Expected >= 2D tensors, got q={tuple(ql.shape)}, k={tuple(kl.shape)}")
     if ql.shape[-1] != kl.shape[-1]:
         raise ValueError(f"Feature dim mismatch: q={ql.shape[-1]} vs k={kl.shape[-1]}")
+    if bool((ql > qh).any().item()):
+        raise ValueError("qbox_ub_torch requires q_lo <= q_hi elementwise")
+    if bool((kl > kh).any().item()):
+        raise ValueError("qbox_ub_torch requires k_lo <= k_hi elementwise")
 
     q_hi_pos = t.clamp(qh, min=0.0)
     q_lo_neg = t.clamp(ql, max=0.0)
@@ -878,13 +986,17 @@ def qbox_ub_torch(
     )
     d = int(ql.shape[-1])
     c_d = float((d + 4) * (2.0 ** -51 if use_f64 else 2.0 ** -22))
-    q_box_max_l2 = t.linalg.vector_norm(t.maximum(ql.abs(), qh.abs()), dim=-1)
-    k_box_max_l2 = t.linalg.vector_norm(t.maximum(kl.abs(), kh.abs()), dim=-1)
+    q_box_max_l2 = _safe_l2_norm_torch(t.maximum(ql.abs(), qh.abs()))
+    k_box_max_l2 = _safe_l2_norm_torch(t.maximum(kl.abs(), kh.abs()))
     if k_scale is not None:
-        ks = k_scale.to(device=dev, dtype=dt)
+        ks_f64 = k_scale.to(device=dev, dtype=t.float64)
+        if bool((ks_f64 < 0.0).any().item()):
+            raise ValueError("qbox_ub_torch requires nonnegative k_scale")
+        ks = ks_f64.to(dtype=dt)
         ub = ub * ks.unsqueeze(-2)
-        k_box_max_l2 = k_box_max_l2 * ks
-    ub = ub + c_d * (q_box_max_l2.unsqueeze(-1) * k_box_max_l2.unsqueeze(-2))
+        k_box_max_l2 = k_box_max_l2 * ks_f64
+    margin = (c_d * (q_box_max_l2.unsqueeze(-1) * k_box_max_l2.unsqueeze(-2))).to(dtype=dt)
+    ub = ub + margin
     return ub
 
 
@@ -927,7 +1039,10 @@ def qbox_score_relu_torch(
     q_lo, q_hi = build_query_boxes_torch(q, q_block_size=q_block_size)
     ub_h = qbox_ub_torch(q_lo, q_hi, bmin, bmax, k_scale=bscale)
     mid_h = qbox_mid_torch(q_lo, q_hi, bmin, bmax, k_scale=bscale)
-    return t.clamp(ub_h, min=0.0).sum(dim=0) * scale, t.clamp(mid_h, min=0.0).sum(dim=0) * scale
+    ub_base = t.clamp(ub_h, min=0.0).sum(dim=0) * scale
+    eps = 2.0 ** -51 if ub_base.dtype == t.float64 else 2.0 ** -22
+    sum_guard = float((int(q.shape[0]) + 2) * eps)
+    return ub_base + sum_guard * ub_base.abs(), t.clamp(mid_h, min=0.0).sum(dim=0) * scale
 
 
 def qbox_score_dot_torch(
@@ -940,8 +1055,11 @@ def qbox_score_dot_torch(
     scale: float = 1.0,
 ) -> Tuple[Any, Any]:
     """PyTorch CPU/CUDA Dot-Product / GQA / MLA exact QBox Dual-Channel scores."""
+    t = _require_torch()
     q = queries.unsqueeze(0) if queries.ndim == 2 else queries
     q_lo, q_hi = build_query_boxes_torch(q, q_block_size=q_block_size)
     ub_h = qbox_ub_torch(q_lo, q_hi, bmin, bmax, k_scale=bscale)
     mid_h = qbox_mid_torch(q_lo, q_hi, bmin, bmax, k_scale=bscale)
-    return ub_h.amax(dim=0) * float(scale), mid_h.amax(dim=0) * float(scale)
+    ub_base = ub_h.amax(dim=0) * float(scale)
+    eps = 2.0 ** -51 if ub_base.dtype == t.float64 else 2.0 ** -22
+    return ub_base + float(4.0 * eps) * ub_base.abs(), mid_h.amax(dim=0) * float(scale)

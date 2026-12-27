@@ -153,6 +153,7 @@ def run_prefill_and_save(
         max_l4_tokens=args.max_l4_tokens,
         max_cand_blocks=args.max_cand_blocks,
         refresh_interval=args.refresh_interval,
+        async_prefetch=args.async_prefetch,
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
         evict_box_page_cache=not args.keep_box_page_cache,
@@ -246,6 +247,8 @@ def run_cold_resume_benchmark(
         session_dir,
         device=device,
         dtype=dtype,
+        refresh_interval=args.refresh_interval,
+        async_prefetch=args.async_prefetch,
         box_scan_device=args.box_scan_device,
         score_device=args.score_device,
         evict_box_page_cache=not args.keep_box_page_cache,
@@ -258,6 +261,10 @@ def run_cold_resume_benchmark(
         layer.max_l4_tokens = args.max_l4_tokens
         layer.max_cand_blocks = args.max_cand_blocks
         layer.refresh_interval = args.refresh_interval
+        # Disable 1-step-ahead background prefetch during isolated cold-probe TTFT timing so wasted
+        # speculative reads are never spawned and discarded between independent cold probes!
+        layer.async_prefetch = False
+    resumed.assign_refresh_phases(args.refresh_interval)
     _sync_device(device)
     resume_open_ms = (time.perf_counter() - t_open0) * 1000.0
 
@@ -294,6 +301,7 @@ def run_cold_resume_benchmark(
 
         # Force fresh cold NVMe scan on every needle probe
         for layer in resumed:
+            layer._drain_prefetch()
             layer._dec_c = None
             layer._dec_pe = None
             layer._dec_pos = None
@@ -443,6 +451,8 @@ def run_cold_resume_benchmark(
         "qk_rope_head_dim": d_pe,
         "num_heads": H,
         "box_block_size": args.box_block_size,
+        "refresh_interval": args.refresh_interval,
+        "async_prefetch": bool(args.async_prefetch),
         "evict_box_page_cache": not args.keep_box_page_cache,
         "dense_fp16_session_mib": round(dense_fp16_kv_bytes / (1024**2), 2),
         "hot_kv_bytes": hot_kv_bytes,
@@ -483,7 +493,224 @@ def run_cold_resume_benchmark(
     }
 
 
-def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> None:
+def run_sustained_decode_benchmark(
+    args: argparse.Namespace,
+    session_dir: Path,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict[str, Any]:
+    """Compare sustained multi-step L==1 decode latency (p50/p95/p99/max) for:
+      1. `sync_unstaggered`: all layers refresh synchronously on the same step (phase=0, async_prefetch=False)
+      2. `staggered_async`: staggered per-layer refresh phases + double-buffered async NVMe prefetch
+    """
+    n_steps = int(args.sustained_decode_steps)
+    needles_blob = torch.load(session_dir / "bench_needles.pt", map_location="cpu", weights_only=True)
+    needle_positions: list[int] = [int(p) for p in needles_blob["needle_positions"]]
+    needle_c: torch.Tensor = needles_blob["needle_c"]    # (L, N, d_c)
+    needle_pe: torch.Tensor = needles_blob["needle_pe"]  # (L, N, d_pe)
+
+    num_layers = int(needle_c.shape[0])
+    d_c = int(needle_c.shape[2])
+    d_pe = int(needle_pe.shape[2])
+    H = args.num_heads
+    attn_scale = 1.0 / math.sqrt(float(d_c + d_pe)) * 4.0
+
+    # Prebuild deterministic multi-head query pool (1 set per planted needle) for O(1) benchmark RAM
+    q_gen = torch.Generator(device="cpu")
+    q_gen.manual_seed(args.seed + 4242)
+    query_pool_abs: list[list[torch.Tensor]] = []
+    query_pool_pe: list[list[torch.Tensor]] = []
+    for ni in range(len(needle_positions)):
+        per_l_abs: list[torch.Tensor] = []
+        per_l_pe: list[torch.Tensor] = []
+        for li in range(num_layers):
+            qa = torch.randn((H, 1, d_c), generator=q_gen, dtype=torch.float32)
+            qp = torch.randn((H, 1, d_pe), generator=q_gen, dtype=torch.float32)
+            qa = F.normalize(qa, dim=-1) * math.sqrt(float(d_c))
+            qp = F.normalize(qp, dim=-1) * math.sqrt(float(d_pe))
+            qa[0, 0] = needle_c[li, ni]
+            qp[0, 0] = needle_pe[li, ni]
+            per_l_abs.append(qa.to(device=device, dtype=dtype))
+            per_l_pe.append(qp.to(device=device, dtype=dtype))
+        query_pool_abs.append(per_l_abs)
+        query_pool_pe.append(per_l_pe)
+
+    # Prebuild tiny deterministic 1-token incoming KV stream (reused cyclically across steps)
+    tok_gen = torch.Generator(device="cpu")
+    tok_gen.manual_seed(args.seed + 7777)
+    ring_k = 32
+    new_c_pool = [
+        torch.randn((1, d_c), generator=tok_gen, dtype=torch.float32).to(device=device, dtype=dtype)
+        for _ in range(ring_k)
+    ]
+    new_pe_pool = [
+        torch.randn((1, d_pe), generator=tok_gen, dtype=torch.float32).to(device=device, dtype=dtype)
+        for _ in range(ring_k)
+    ]
+
+    def _run_mode(*, staggered: bool, async_prefetch: bool) -> dict[str, Any]:
+        sess = TorchHorizonMLASession.load_session(
+            session_dir,
+            device=device,
+            dtype=dtype,
+            refresh_interval=args.refresh_interval,
+            async_prefetch=async_prefetch,
+            box_scan_device=args.box_scan_device,
+            score_device=args.score_device,
+            evict_box_page_cache=not args.keep_box_page_cache,
+            unlink_on_close=False,
+        )
+        try:
+            for layer in sess.layers:
+                layer.box_top_blocks = args.box_top_blocks
+                layer.top_tokens = args.top_tokens
+                layer.k_per_query = args.k_per_query
+                layer.max_l4_tokens = args.max_l4_tokens
+                layer.max_cand_blocks = args.max_cand_blocks
+                layer.refresh_interval = args.refresh_interval
+                layer.async_prefetch = async_prefetch
+                layer._drain_prefetch()
+                layer._dec_c = None
+                layer._dec_pe = None
+                layer._dec_pos = None
+                layer._dec_age = 0
+                if not staggered:
+                    layer.refresh_phase = 0
+            if staggered:
+                sess.assign_refresh_phases(args.refresh_interval)
+
+            # Warm-up step (t = 0): initial cold working-set fill across all layers
+            _sync_device(device)
+            t_w0 = time.perf_counter()
+            for li in range(num_layers):
+                layer = sess[li]
+                K_c, K_pe = layer.fetch_active_latents(
+                    query_pool_abs[0][li],
+                    query_pool_pe[0][li],
+                    new_c_pool[0],
+                    new_pe_pool[0],
+                    query_l4=True,
+                )
+                _ = torch_mla_absorbed_attention(
+                    query_pool_abs[0][li],
+                    query_pool_pe[0][li],
+                    K_c,
+                    K_pe,
+                    scale=attn_scale,
+                    mask=None,
+                )
+                layer.update(new_c_pool[0], new_pe_pool[0])
+            _sync_device(device)
+            warmup_ms = (time.perf_counter() - t_w0) * 1000.0
+
+            # Measure N sustained steady-state L == 1 decode steps
+            step_ms: list[float] = []
+            max_layers_refreshed_per_step = 0
+            needle_hits = 0
+            needle_checks = 0
+            hold_len = max(2 * args.refresh_interval, 1)
+
+            for step in range(1, n_steps + 1):
+                ni = (step // hold_len) % len(needle_positions)
+                target_pos = needle_positions[ni]
+                in_steady_window = (step % hold_len) >= (args.refresh_interval + 1)
+                c_in = new_c_pool[step % ring_k]
+                pe_in = new_pe_pool[step % ring_k]
+                before_ref = [layer._refresh_count for layer in sess.layers]
+
+                _sync_device(device)
+                t_s0 = time.perf_counter()
+                step_pos_checks: list[torch.Tensor] = []
+                for li in range(num_layers):
+                    layer = sess[li]
+                    if in_steady_window:
+                        K_c, K_pe, K_pos = layer.fetch_active_latents(
+                            query_pool_abs[ni][li],
+                            query_pool_pe[ni][li],
+                            c_in,
+                            pe_in,
+                            query_l4=True,
+                            return_positions=True,
+                        )
+                        step_pos_checks.append(K_pos)
+                    else:
+                        K_c, K_pe = layer.fetch_active_latents(
+                            query_pool_abs[ni][li],
+                            query_pool_pe[ni][li],
+                            c_in,
+                            pe_in,
+                            query_l4=True,
+                        )
+                    _ = torch_mla_absorbed_attention(
+                        query_pool_abs[ni][li],
+                        query_pool_pe[ni][li],
+                        K_c,
+                        K_pe,
+                        scale=attn_scale,
+                        mask=None,
+                    )
+                    layer.update(c_in, pe_in)
+                _sync_device(device)
+                step_ms.append((time.perf_counter() - t_s0) * 1000.0)
+                # Verify needle recall strictly OUTSIDE the timed decode loop (zero D2H sync contamination!)
+                for K_pos in step_pos_checks:
+                    needle_checks += 1
+                    if target_pos in set(K_pos.cpu().tolist()):
+                        needle_hits += 1
+                refreshed_this_step = sum(
+                    1 for li, layer in enumerate(sess.layers) if layer._refresh_count > before_ref[li]
+                )
+                if refreshed_this_step > max_layers_refreshed_per_step:
+                    max_layers_refreshed_per_step = refreshed_this_step
+
+            arr = np.array(step_ms, dtype=np.float64)
+            st = sess.stats()
+            return {
+                "staggered": staggered,
+                "async_prefetch": async_prefetch,
+                "steps": n_steps,
+                "warmup_step_ms": round(warmup_ms, 3),
+                "p50_ms": round(float(np.percentile(arr, 50)), 3),
+                "p95_ms": round(float(np.percentile(arr, 95)), 3),
+                "p99_ms": round(float(np.percentile(arr, 99)), 3),
+                "max_ms": round(float(arr.max()), 3),
+                "mean_ms": round(float(arr.mean()), 3),
+                "max_layers_refreshed_per_step": max_layers_refreshed_per_step,
+                "refresh_count": int(st["refresh_count"]),
+                "sync_refresh_count": int(st["sync_refresh_count"]),
+                "async_prefetch_hits": int(st["async_prefetch_hits"]),
+                "async_prefetch_wait_ms": float(st["async_prefetch_wait_ms"]),
+                "needle_checks": needle_checks,
+                "steady_needle_recall_pct": (
+                    round(100.0 * needle_hits / needle_checks, 2) if needle_checks > 0 else None
+                ),
+            }
+        finally:
+            sess.close()
+
+    sync_res = _run_mode(staggered=False, async_prefetch=False)
+    stag_sync_res = _run_mode(staggered=True, async_prefetch=False)
+    async_res = _run_mode(staggered=True, async_prefetch=bool(args.async_prefetch))
+    sync_rep = _run_mode(staggered=False, async_prefetch=False)
+    return {
+        "steps": n_steps,
+        "refresh_interval": args.refresh_interval,
+        "sync_unstaggered": sync_res,
+        "staggered_sync": stag_sync_res,
+        "staggered_async": async_res,
+        "sync_unstaggered_repeat": sync_rep,
+        "p50_speedup_x": round(sync_res["p50_ms"] / max(async_res["p50_ms"], 1e-6), 2),
+        "p95_speedup_x": round(sync_res["p95_ms"] / max(async_res["p95_ms"], 1e-6), 2),
+        "p99_speedup_x": round(sync_res["p99_ms"] / max(async_res["p99_ms"], 1e-6), 2),
+        "max_speedup_x": round(sync_res["max_ms"] / max(async_res["max_ms"], 1e-6), 2),
+    }
+
+
+def _print_summary(
+    prefill: dict[str, Any] | None,
+    resume: dict[str, Any],
+    sustained: dict[str, Any] | None = None,
+) -> None:
     is_cuda = str(resume["device"]).startswith("cuda")
     kv_label = "HorizonKV GPU KV VRAM " if is_cuda else "HorizonKV Active KV   "
     print("=" * 84)
@@ -534,6 +761,29 @@ def _print_summary(prefill: dict[str, Any] | None, resume: dict[str, Any]) -> No
         f"| Cross-Block [-1..+4] Span: {resume['cross_block_span_hits']} ({resume['cross_block_span_accuracy_pct']:.2f}%)"
     )
     print(f"  Head-0 Output Cosine  : {resume['mean_head0_cosine']:.5f}")
+    if sustained is not None:
+        s0 = sustained["sync_unstaggered"]
+        s1 = sustained["staggered_async"]
+        mode_lbl = "Staggered Async" if s1["async_prefetch"] else "Staggered Sync "
+        print("-" * 84)
+        print(
+            f"  Sustained Decode ({sustained['steps']} steps, refresh_interval={sustained['refresh_interval']}):"
+        )
+        print(
+            f"    Sync Unstaggered    : p50={s0['p50_ms']:.2f} ms | p95={s0['p95_ms']:.2f} ms | "
+            f"p99={s0['p99_ms']:.2f} ms | max={s0['max_ms']:.2f} ms "
+            f"(max_layers/step={s0['max_layers_refreshed_per_step']})"
+        )
+        print(
+            f"    {mode_lbl}     : p50={s1['p50_ms']:.2f} ms | p95={s1['p95_ms']:.2f} ms | "
+            f"p99={s1['p99_ms']:.2f} ms | max={s1['max_ms']:.2f} ms "
+            f"(max_layers/step={s1['max_layers_refreshed_per_step']}, "
+            f"prefetch_hits={s1['async_prefetch_hits']}, wait={s1['async_prefetch_wait_ms']:.2f} ms)"
+        )
+        print(
+            f"    Tail Latency Gain   : p99={sustained['p99_speedup_x']:.2f}x | "
+            f"max={sustained['max_speedup_x']:.2f}x | steady needle recall={s1['steady_needle_recall_pct']:.2f}%"
+        )
     print("=" * 84)
 
 
@@ -556,6 +806,18 @@ def main() -> None:
     parser.add_argument("--max-l4-tokens", type=int, default=256, help="Hard cap on retrieved cold tokens/layer (default: 256)")
     parser.add_argument("--max-cand-blocks", type=int, default=64, help="Cap on candidate blocks verified/layer (default: 64)")
     parser.add_argument("--refresh-interval", type=int, default=16, help="Decode L4 refresh cadence (default: 16; use 1 for every-step scan)")
+    parser.add_argument(
+        "--async-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable staggered double-buffered async NVMe prefetch during decode (default: enabled; use --no-async-prefetch to disable)",
+    )
+    parser.add_argument(
+        "--sustained-decode-steps",
+        type=int,
+        default=0,
+        help="Optional sustained multi-step L==1 decode steps to compare sync vs staggered async p50/p95/p99/max latency (default: 0 = skip)",
+    )
     parser.add_argument("--num-needles", type=int, default=8, help="Number of planted needles across depth (default: 8)")
     parser.add_argument(
         "--session-dir",
@@ -625,7 +887,10 @@ def main() -> None:
             prefill_stats = run_prefill_and_save(args, session_dir, device, dtype)
 
         resume_stats = run_cold_resume_benchmark(args, session_dir, device, dtype)
-        _print_summary(prefill_stats, resume_stats)
+        sustained_stats = None
+        if args.sustained_decode_steps > 0:
+            sustained_stats = run_sustained_decode_benchmark(args, session_dir, device, dtype)
+        _print_summary(prefill_stats, resume_stats, sustained_stats)
 
         if args.out is not None:
             import datetime as _dt
@@ -651,6 +916,8 @@ def main() -> None:
                 "prefill": prefill_stats,
                 "cold_resume": resume_stats,
             }
+            if sustained_stats is not None:
+                receipt["sustained_decode"] = sustained_stats
             args.out.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
             print(f"Saved receipt to {args.out}")
     finally:

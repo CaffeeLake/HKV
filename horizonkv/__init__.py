@@ -1,8 +1,31 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
-__all__: list[str] = ["__version__"]
+from horizonkv.crypto import (
+    L4_ENCRYPTION_SCHEME,
+    L4CryptoUnavailableError,
+    L4IntegrityError,
+    L4LayerCipher,
+    L4SessionCipher,
+    L4ShreddedError,
+    generate_l4_key,
+    key_from_env,
+    normalize_l4_key,
+)
+
+__all__: list[str] = [
+    "__version__",
+    "L4_ENCRYPTION_SCHEME",
+    "L4SessionCipher",
+    "L4LayerCipher",
+    "L4IntegrityError",
+    "L4ShreddedError",
+    "L4CryptoUnavailableError",
+    "generate_l4_key",
+    "normalize_l4_key",
+    "key_from_env",
+]
 
 try:
     from horizonkv.attach import (
@@ -23,12 +46,20 @@ try:
         prefill_mla_layerwise_l4,
         save_mla_session,
     )
+    from palimpsest.mlx_x0.qwen4_hkv import register_qwen4_mlx as register_qwen4
+    # Auto-register Qwen4 model aliases (qwen4_moe / qwen4_moe_text -> qwen4_exp) when mlx_lm is present
+    # so the documented Python quickstart (`import horizonkv; from mlx_lm import load; load(...)`) works directly.
+    try:
+        register_qwen4()
+    except Exception:
+        pass
     _HAS_MLX = True
     __all__.extend([
         "attach",
         "cache_stats",
         "close_cache",
         "detect_architecture",
+        "register_qwen4",
         "save_session",
         "load_session",
         "save_mla_session",

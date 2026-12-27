@@ -46,63 +46,99 @@ from palimpsest.mlx_x0.l4_archive import (
 
 
 def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive]:
-    """Deep-clone a GroupL4Archive safely so forked caches never share/double-close NVMe fds."""
+    """Deep-clone a GroupL4Archive safely so forked caches never share/double-close NVMe fds or reuse GCM nonces."""
     if arch is None:
         return None
     new_dp: Optional[Path] = None
     if arch.disk_path is not None:
         new_dp = arch.disk_path.parent / f"{arch.disk_path.name}_fork_{uuid.uuid4().hex[:8]}"
-    clone = GroupL4Archive(
-        d_h=arch.d_h,
-        page_size=arch.page_size,
-        disk_path=new_dp,
-        box_block_size=arch.box_block_size,
-        box_top_blocks=arch.box_top_blocks,
-        unlink_on_close=arch._unlink_on_close,
-    )
-    clone.n_tok = arch.n_tok
-    clone._sorted = arch._sorted
-    clone._last_pos = arch._last_pos
-    if arch.is_disk:
-        clone._n_blocks = arch._n_blocks
-        clone._tail_n = arch._tail_n
-        if arch._n_blocks > 0:
-            chunk_sz = 4 * 1024 * 1024
-            for src_fd, dst_fd, total_bytes in (
-                (arch._blk_fd, clone._blk_fd, arch._n_blocks * arch._blk_bytes),
-                (arch._box_fd, clone._box_fd, arch._n_blocks * arch._box_bytes),
-            ):
-                off = 0
-                while off < total_bytes:
-                    take = min(chunk_sz, total_bytes - off)
-                    buf = _pread_all(src_fd, take, off)
-                    _pwrite_all(dst_fd, buf, off)
-                    off += len(buf)
-        if arch._tail_n > 0:
-            tn = arch._tail_n
-            clone._tail_k[:tn] = arch._tail_k[:tn]
-            clone._tail_v[:tn] = arch._tail_v[:tn]
-            clone._tail_ks[:tn] = arch._tail_ks[:tn]
-            clone._tail_vs[:tn] = arch._tail_vs[:tn]
-            clone._tail_pos[:tn] = arch._tail_pos[:tn]
-        if arch._uo_pos is not None and arch._uo_row is not None:
-            clone._uo_cap = int(arch._uo_cap)
-            clone._uo_n = int(arch._uo_n)
-            clone._uo_sorted_dirty = bool(arch._uo_sorted_dirty)
-            clone._uo_pos = np.empty((clone._uo_cap,), dtype=np.int32)
-            clone._uo_row = np.empty((clone._uo_cap,), dtype=np.int32)
-            if clone._uo_n > 0:
-                clone._uo_pos[: clone._uo_n] = arch._uo_pos[: clone._uo_n]
-                clone._uo_row[: clone._uo_n] = arch._uo_row[: clone._uo_n]
-    elif arch.n_tok > 0:
-        clone._ensure_cap(arch.n_tok)
-        n = arch.n_tok
-        clone._k[:n] = arch._k[:n]
-        clone._v[:n] = arch._v[:n]
-        clone._ks[:n] = arch._ks[:n]
-        clone._vs[:n] = arch._vs[:n]
-        clone._pos[:n] = arch._pos[:n]
-    return clone
+    cid = arch._layer_cipher.layer_idx if arch._layer_cipher is not None else 0
+    fork_sc: Optional[Any] = None
+    fork_lc: Optional[Any] = None
+    if arch.encrypt_l4:
+        if arch._session_cipher is None:
+            raise RuntimeError("Encrypted GroupL4Archive has already been closed / crypto-shredded.")
+        fork_sc = arch._session_cipher.spawn_fork()
+        fork_lc = fork_sc.for_layer(cid)
+    try:
+        clone = GroupL4Archive(
+            d_h=arch.d_h,
+            page_size=arch.page_size,
+            disk_path=new_dp,
+            box_block_size=arch.box_block_size,
+            box_top_blocks=arch.box_top_blocks,
+            unlink_on_close=True,
+            encrypt_l4=arch.encrypt_l4,
+            _session_cipher=fork_sc,
+            _layer_cipher=fork_lc,
+            cipher_layer_id=cid,
+        )
+    finally:
+        if fork_sc is not None:
+            fork_sc.release()
+    try:
+        clone._sorted = arch._sorted
+        clone._last_pos = arch._last_pos
+        if arch.is_disk:
+            clone._n_blocks = arch._n_blocks
+            clone._tail_n = arch._tail_n
+            if arch._n_blocks > 0:
+                if arch.encrypt_l4 and arch._layer_cipher is not None and clone._layer_cipher is not None:
+                    # Re-encrypt into clone's fresh-salted cipher so forked caches NEVER reuse GCM nonces!
+                    sub = 2048
+                    for b0 in range(0, arch._n_blocks, sub):
+                        b1 = min(b0 + sub, arch._n_blocks)
+                        cnt = b1 - b0
+                        blk_enc_src = _pread_all(arch._blk_fd, cnt * arch._disk_blk_bytes, b0 * arch._disk_blk_bytes)
+                        box_enc_src = _pread_all(arch._box_fd, cnt * arch._disk_box_bytes, b0 * arch._disk_box_bytes)
+                        blk_plain = arch._layer_cipher.decrypt_records("blk", b0, blk_enc_src, arch._blk_bytes)
+                        box_plain = arch._layer_cipher.decrypt_records("box", b0, box_enc_src, arch._box_bytes)
+                        blk_enc_dst = clone._layer_cipher.encrypt_records("blk", b0, blk_plain, clone._blk_bytes)
+                        box_enc_dst = clone._layer_cipher.encrypt_records("box", b0, box_plain, clone._box_bytes)
+                        _pwrite_all(clone._blk_fd, blk_enc_dst, b0 * clone._disk_blk_bytes)
+                        _pwrite_all(clone._box_fd, box_enc_dst, b0 * clone._disk_box_bytes)
+                else:
+                    chunk_sz = 4 * 1024 * 1024
+                    for src_fd, dst_fd, total_bytes in (
+                        (arch._blk_fd, clone._blk_fd, arch._n_blocks * arch._blk_bytes),
+                        (arch._box_fd, clone._box_fd, arch._n_blocks * arch._box_bytes),
+                    ):
+                        off = 0
+                        while off < total_bytes:
+                            take = min(chunk_sz, total_bytes - off)
+                            buf = _pread_all(src_fd, take, off)
+                            _pwrite_all(dst_fd, buf, off)
+                            off += len(buf)
+            if arch._tail_n > 0:
+                tn = arch._tail_n
+                clone._tail_k[:tn] = arch._tail_k[:tn]
+                clone._tail_v[:tn] = arch._tail_v[:tn]
+                clone._tail_ks[:tn] = arch._tail_ks[:tn]
+                clone._tail_vs[:tn] = arch._tail_vs[:tn]
+                clone._tail_pos[:tn] = arch._tail_pos[:tn]
+            if arch._uo_pos is not None and arch._uo_row is not None:
+                clone._uo_cap = int(arch._uo_cap)
+                clone._uo_n = int(arch._uo_n)
+                clone._uo_sorted_dirty = bool(arch._uo_sorted_dirty)
+                clone._uo_pos = np.empty((clone._uo_cap,), dtype=np.int32)
+                clone._uo_row = np.empty((clone._uo_cap,), dtype=np.int32)
+                if clone._uo_n > 0:
+                    clone._uo_pos[: clone._uo_n] = arch._uo_pos[: clone._uo_n]
+                    clone._uo_row[: clone._uo_n] = arch._uo_row[: clone._uo_n]
+        elif arch.n_tok > 0:
+            # Allocate with clone.n_tok == 0 FIRST so _ensure_cap never reads unallocated None buffers!
+            clone._ensure_cap(arch.n_tok)
+            n = arch.n_tok
+            clone._k[:n] = arch._k[:n]
+            clone._v[:n] = arch._v[:n]
+            clone._ks[:n] = arch._ks[:n]
+            clone._vs[:n] = arch._vs[:n]
+            clone._pos[:n] = arch._pos[:n]
+        clone.n_tok = arch.n_tok
+        return clone
+    except Exception:
+        clone.close()
+        raise
 
 
 class HorizonGQACache:
@@ -131,6 +167,9 @@ class HorizonGQACache:
         inv_freq: Optional[mx.array] = None,
         params: Optional[X0LayerParams] = None,
         state_dtype: mx.Dtype = mx.bfloat16,
+        encrypt_l4: bool = False,
+        encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        _session_cipher: Optional[Any] = None,
     ):
         self.n_q = int(n_q)
         self.n_kv = int(n_kv)
@@ -157,7 +196,11 @@ class HorizonGQACache:
             disk_dir=Path(disk_dir) if (disk_dir is not None and l4_any) else None,
             box_block_size=int(box_block_size),
             box_top_blocks=int(box_top_blocks),
+            encrypt_l4=bool(encrypt_l4),
+            encryption_key=encryption_key,
         )
+        if _session_cipher is not None:
+            l4_cfg._shared_session_cipher = _session_cipher  # type: ignore[attr-defined]
 
         # Single-dispatch Metal int8 FlashDecoding supports DK % 32 == 0 and DK <= 256
         can_metal_flash = (
@@ -341,28 +384,78 @@ class HorizonGQACache:
         return clone
 
 
+def _normalize_gqa_custom_mask(
+    mask: Optional[Any],
+    n_heads: int,
+    L: int,
+    kv_len: int,
+) -> tuple[Optional[mx.array], bool]:
+    """Validate & normalize caller mask into (1, Hm, Sm, kv_len), returning (None, False) for None/'causal'."""
+    if mask is None or (isinstance(mask, str) and mask == "causal"):
+        return None, False
+    if isinstance(mask, str):
+        raise ValueError(
+            f"Unsupported attention mask string {mask!r} for HorizonGQAAttention "
+            "(expected None, 'causal', or an mx.array mask)."
+        )
+    if not isinstance(mask, mx.array):
+        raise TypeError(
+            f"Unsupported attention mask type {type(mask).__name__!r} for HorizonGQAAttention."
+        )
+    ndim = mask.ndim
+    shp = mask.shape
+    if ndim == 1:
+        if shp[0] != kv_len:
+            raise ValueError(f"1D mask length {shp[0]} does not match kv_len {kv_len}.")
+        m4 = mask.reshape(1, 1, 1, kv_len)
+    elif ndim == 2:
+        if shp[0] not in (1, L) or shp[1] != kv_len:
+            raise ValueError(f"2D mask shape {shp} incompatible with (L={L}, kv_len={kv_len}).")
+        m4 = mask.reshape(1, 1, shp[0], kv_len)
+    elif ndim == 3:
+        if shp[0] == 1 and shp[1] in (1, L) and shp[2] == kv_len:
+            m4 = mask.reshape(1, 1, shp[1], kv_len)
+        elif shp[0] == n_heads and shp[1] in (1, L) and shp[2] == kv_len:
+            m4 = mask.reshape(1, n_heads, shp[1], kv_len)
+        else:
+            raise ValueError(f"3D mask shape {shp} incompatible with (H={n_heads}, L={L}, kv_len={kv_len}).")
+    elif ndim == 4:
+        if shp[0] != 1 or shp[1] not in (1, n_heads) or shp[2] not in (1, L) or shp[3] != kv_len:
+            raise ValueError(f"4D mask shape {shp} incompatible with (1, H={n_heads}, L={L}, kv_len={kv_len}).")
+        m4 = mask
+    else:
+        raise ValueError(f"Unsupported mask rank {ndim} (shape {shp}).")
+
+    if m4.dtype == mx.bool_:
+        return m4, False
+    if mx.issubdtype(m4.dtype, mx.floating):
+        return m4, True
+    if mx.issubdtype(m4.dtype, mx.integer):
+        return (m4 != 0), False
+    raise TypeError(f"Unsupported mask dtype {m4.dtype} for HorizonGQAAttention.")
+
+
 def infer_gqa_dims(attn: nn.Module) -> tuple[int, int, int]:
     """Infer `(n_heads, n_kv_heads, head_dim)` from any standard mlx_lm GQA Attention module."""
     orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
-    n_q = int(getattr(orig, "n_heads", getattr(orig, "num_heads", getattr(orig, "num_attention_heads", 0))))
-    n_kv = int(getattr(orig, "n_kv_heads", getattr(orig, "num_key_value_heads", n_q)))
+    n_q = int(getattr(orig, "n_heads", getattr(orig, "num_heads", getattr(orig, "num_attention_heads", 0))) or 0)
+    n_kv = int(getattr(orig, "n_kv_heads", getattr(orig, "num_key_value_heads", n_q)) or 0)
     head_dim = int(getattr(orig, "head_dim", 0) or 0)
     if head_dim <= 0:
-        if hasattr(orig, "q_proj") and hasattr(orig.q_proj, "weight"):
-            out_dim = int(orig.q_proj.weight.shape[0])
-            head_dim = out_dim // n_q
-        elif hasattr(orig, "o_proj") and hasattr(orig.o_proj, "weight"):
-            # For QuantizedLinear, weight.shape[1] is packed, so prefer scale or q_norm
-            if getattr(orig, "q_norm", None) is not None and hasattr(orig.q_norm, "weight"):
-                head_dim = int(orig.q_norm.weight.shape[-1])
-            elif hasattr(orig, "scale") and float(orig.scale) > 0:
-                head_dim = int(round(1.0 / (float(orig.scale) ** 2)))
-            else:
-                head_dim = int(orig.o_proj.weight.shape[1]) // n_q
-        elif getattr(orig, "q_norm", None) is not None and hasattr(orig.q_norm, "weight"):
+        if getattr(orig, "q_norm", None) is not None and hasattr(orig.q_norm, "weight"):
             head_dim = int(orig.q_norm.weight.shape[-1])
+        elif getattr(orig, "k_norm", None) is not None and hasattr(orig.k_norm, "weight"):
+            head_dim = int(orig.k_norm.weight.shape[-1])
+        elif hasattr(orig, "k_proj") and hasattr(orig.k_proj, "weight") and n_kv > 0:
+            head_dim = int(orig.k_proj.weight.shape[0]) // n_kv
+        elif hasattr(orig, "v_proj") and hasattr(orig.v_proj, "weight") and n_kv > 0:
+            head_dim = int(orig.v_proj.weight.shape[0]) // n_kv
+        elif hasattr(orig, "q_proj") and hasattr(orig.q_proj, "weight") and n_q > 0:
+            head_dim = int(orig.q_proj.weight.shape[0]) // n_q
         elif hasattr(orig, "scale") and float(orig.scale) > 0:
             head_dim = int(round(1.0 / (float(orig.scale) ** 2)))
+        elif hasattr(orig, "o_proj") and hasattr(orig.o_proj, "weight") and not hasattr(orig.o_proj, "bits") and n_q > 0:
+            head_dim = int(orig.o_proj.weight.shape[1]) // n_q
     assert n_q > 0 and n_kv > 0 and head_dim > 0, (
         f"Could not infer GQA dims from {type(orig).__name__} (n_q={n_q}, n_kv={n_kv}, head_dim={head_dim})"
     )
@@ -397,6 +490,8 @@ class HorizonGQAAttention(nn.Module):
         n_kv = self.n_kv_heads
         d_h = self.head_dim
         offset = cache.offset
+        kv_len = offset + L
+        custom_mask_4d, custom_mask_is_add = _normalize_gqa_custom_mask(mask, n_q, L, kv_len)
 
         # 1. Q/K/V projections (supports both separate q/k/v_proj and fused qkv_proj like Phi3)
         if hasattr(attn, "qkv_proj"):
@@ -447,6 +542,12 @@ class HorizonGQAAttention(nn.Module):
             o_parts: list[mx.array] = []
             for s0 in range(0, L, tile_sz):
                 s1 = min(s0 + tile_sz, L)
+                cm_tile: Optional[mx.array] = None
+                if custom_mask_4d is not None:
+                    if int(custom_mask_4d.shape[2]) == L:
+                        cm_tile = custom_mask_4d[:, :, s0:s1, : offset + s1]
+                    else:
+                        cm_tile = custom_mask_4d[:, :, :, : offset + s1]
                 o_parts.append(
                     cache.layer_state.forward_chunk(
                         q_raw[0, :, s0:s1, :],
@@ -455,6 +556,8 @@ class HorizonGQAAttention(nn.Module):
                         k_rot[0, :, s0:s1, :],
                         v_t[0, :, s0:s1, :],
                         query_l4=True,
+                        custom_mask=cm_tile,
+                        custom_mask_is_additive=custom_mask_is_add,
                     )
                 )
             o = mx.concatenate(o_parts, axis=1)  # (H, L, D)
@@ -466,6 +569,8 @@ class HorizonGQAAttention(nn.Module):
                 k_rot[0],
                 v_t[0],
                 query_l4=(L == 1 or has_cold_l4),
+                custom_mask=custom_mask_4d,
+                custom_mask_is_additive=custom_mask_is_add,
             )  # (H, L, D)
 
         out = o.transpose(1, 0, 2).reshape(1, L, n_q * d_h).astype(x.dtype)
@@ -475,10 +580,48 @@ class HorizonGQAAttention(nn.Module):
 def is_standard_gqa_attention(attn: Any) -> bool:
     if isinstance(attn, HorizonGQAAttention):
         return True
-    has_proj = hasattr(attn, "qkv_proj") or (
-        hasattr(attn, "q_proj") and hasattr(attn, "k_proj") and hasattr(attn, "v_proj")
-    )
-    return bool(has_proj and hasattr(attn, "o_proj") and not hasattr(attn, "indexer"))
+    if hasattr(attn, "indexer") or hasattr(attn, "kv_a_proj_with_mqa"):
+        return False
+    # Reject attention layers with gated query/output projections (e.g., Qwen3.5 q_proj -> 2*n_heads*head_dim)
+    if (
+        getattr(attn, "attn_output_gate", False)
+        or getattr(attn, "use_q_gate", False)
+        or getattr(attn, "gated_attention", False)
+        or hasattr(attn, "q_gate")
+        or hasattr(attn, "g_proj")
+        or hasattr(attn, "gate_proj")
+    ):
+        return False
+    has_qkv = hasattr(attn, "qkv_proj")
+    has_sep = hasattr(attn, "q_proj") and hasattr(attn, "k_proj") and hasattr(attn, "v_proj")
+    if not ((has_qkv or has_sep) and hasattr(attn, "o_proj")):
+        return False
+    try:
+        n_q, n_kv, d_h = infer_gqa_dims(attn)
+    except Exception:
+        return False
+    if n_q <= 0 or n_kv <= 0 or d_h <= 0 or (n_q % n_kv != 0):
+        return False
+    # Verify exact projection output dimensions so gated projections (e.g. 2 * n_q * d_h) are cleanly rejected
+    if has_qkv:
+        w_qkv = getattr(attn.qkv_proj, "weight", None)
+        if w_qkv is not None and int(w_qkv.shape[0]) != (n_q + 2 * n_kv) * d_h:
+            return False
+    else:
+        w_q = getattr(attn.q_proj, "weight", None)
+        w_k = getattr(attn.k_proj, "weight", None)
+        w_v = getattr(attn.v_proj, "weight", None)
+        if w_q is not None and int(w_q.shape[0]) != n_q * d_h:
+            return False
+        if w_k is not None and int(w_k.shape[0]) != n_kv * d_h:
+            return False
+        if w_v is not None and int(w_v.shape[0]) != n_kv * d_h:
+            return False
+    w_o = getattr(attn.o_proj, "weight", None)
+    if w_o is not None and not hasattr(attn.o_proj, "bits"):
+        if int(w_o.shape[1]) != n_q * d_h:
+            return False
+    return True
 
 
 def extract_layer_inv_freq(attn: nn.Module, head_dim: int) -> Optional[mx.array]:

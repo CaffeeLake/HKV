@@ -175,6 +175,8 @@ def attach(
     l4_frac: float = 0.50,
     refresh_interval: int = 16,
     head_profiles: Optional[Union[str, Path]] = None,
+    encrypt_l4: bool = False,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> nn.Module:
     """1-line universal HorizonKV bolt-on for any loaded MLX model.
 
@@ -188,6 +190,19 @@ def attach(
     family = detect_architecture(model)
     base_nvme = Path(nvme_dir) if nvme_dir is not None else None
     model_ref = weakref.ref(model)
+    eff_encrypt = bool(encrypt_l4 or encryption_key is not None)
+    if eff_encrypt and base_nvme is None:
+        raise ValueError(
+            "encrypt_l4=True requires `nvme_dir=...` (NVMe L4 mode); "
+            "Host RAM mode (`nvme_dir=None`) does not write or encrypt NVMe L4 files."
+        )
+    norm_key: Optional[bytearray] = None
+    if eff_encrypt:
+        from horizonkv.crypto import _import_aesgcm, normalize_l4_key
+
+        _import_aesgcm()  # fail fast if cryptography is missing
+        if encryption_key is not None:
+            norm_key = normalize_l4_key(encryption_key)
 
     # Store original make_cache WITHOUT capturing a strong bound-method reference to `model`
     if hasattr(model, "_horizonkv_orig_make_cache_spec"):
@@ -218,6 +233,8 @@ def attach(
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
                 refresh_interval=refresh_interval,
+                encrypt_l4=eff_encrypt,
+                encryption_key=norm_key,
             )
 
         model.make_cache = _make_qwen4_cache
@@ -227,6 +244,7 @@ def attach(
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
+            "encrypt_l4": eff_encrypt,
         }
         return model
 
@@ -242,6 +260,8 @@ def attach(
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
                 refresh_interval=refresh_interval,
+                encrypt_l4=eff_encrypt,
+                encryption_key=norm_key,
             )
 
         model.make_cache = _make_mla_cache
@@ -251,6 +271,7 @@ def attach(
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
+            "encrypt_l4": eff_encrypt,
         }
         return model
 
@@ -324,34 +345,48 @@ def attach(
                     fallback_caches = orig_make_cache_fn(m)
                 else:
                     fallback_caches = orig_make_cache_fn()
-            caches: list[Any] = []
-            for li, spec in enumerate(layer_specs):
-                if spec is None:
-                    if fallback_caches is not None and li < len(fallback_caches):
-                        caches.append(fallback_caches[li])
-                    else:
-                        from mlx_lm.models.cache import KVCache
+            gqa_sc = None
+            if eff_encrypt:
+                from horizonkv.crypto import L4SessionCipher
 
-                        caches.append(KVCache())
-                    continue
-                n_q, n_kv, d_h, inv_freq = spec
-                fidx = full_pos_map[li]
-                row_ep = k_ep_grid[fidx] if len(k_ep_grid[fidx]) == n_kv else [int(l2_slots)] * n_kv
-                row_l4 = l4_grid[fidx] if len(l4_grid[fidx]) == n_kv else [l4_frac > 0.0] * n_kv
-                caches.append(
-                    HorizonGQACache(
-                        n_q=n_q,
-                        n_kv=n_kv,
-                        head_dim=d_h,
-                        layer_idx=li,
-                        hot_window=hot_window,
-                        k_ep=row_ep,
-                        l4_mask=row_l4,
-                        disk_dir=sess_dir,
-                        refresh_interval=refresh_interval,
-                        inv_freq=inv_freq,
+                gqa_sc = L4SessionCipher(master_key=norm_key)
+            caches: list[Any] = []
+            try:
+                for li, spec in enumerate(layer_specs):
+                    if spec is None:
+                        if fallback_caches is not None and li < len(fallback_caches):
+                            caches.append(fallback_caches[li])
+                        else:
+                            from mlx_lm.models.cache import KVCache
+
+                            caches.append(KVCache())
+                        continue
+                    n_q, n_kv, d_h, inv_freq = spec
+                    fidx = full_pos_map[li]
+                    row_ep = k_ep_grid[fidx] if len(k_ep_grid[fidx]) == n_kv else [int(l2_slots)] * n_kv
+                    row_l4 = l4_grid[fidx] if len(l4_grid[fidx]) == n_kv else [l4_frac > 0.0] * n_kv
+                    caches.append(
+                        HorizonGQACache(
+                            n_q=n_q,
+                            n_kv=n_kv,
+                            head_dim=d_h,
+                            layer_idx=li,
+                            hot_window=hot_window,
+                            k_ep=row_ep,
+                            l4_mask=row_l4,
+                            disk_dir=sess_dir,
+                            refresh_interval=refresh_interval,
+                            inv_freq=inv_freq,
+                            encrypt_l4=eff_encrypt,
+                            _session_cipher=gqa_sc,
+                        )
                     )
-                )
+            except Exception:
+                close_cache(caches)
+                raise
+            finally:
+                if gqa_sc is not None:
+                    gqa_sc.release()
             return caches
 
         model.make_cache = _make_gqa_cache
@@ -363,6 +398,7 @@ def attach(
             "l2_slots": int(l2_slots),
             "l4_frac": float(l4_frac),
             "refresh_interval": int(refresh_interval),
+            "encrypt_l4": eff_encrypt,
         }
         return model
 
@@ -380,6 +416,7 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
     l4_host = 0
     l4_disk = 0
     max_offset = 0
+    horizon_offsets: set[int] = set()
     n_horizon = 0
 
     for c in caches:
@@ -391,6 +428,8 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
 
         if hasattr(c, "gpu_kv_bytes") and hasattr(c, "host_bytes") and hasattr(c, "disk_bytes"):
             n_horizon += 1
+            if isinstance(off, int):
+                horizon_offsets.add(off)
             tot_c = int(c.gpu_kv_bytes())
             gpu_kv += tot_c
             if hasattr(c, "hot_kv_bytes") and hasattr(c, "working_set_bytes"):
@@ -430,6 +469,7 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
         "l4_host_bytes": l4_host,
         "l4_nvme_bytes": l4_disk,
         "offset": max_offset,
+        "offset_consistent": len(horizon_offsets) <= 1,
         "n_layers": len(caches),
         "n_horizon_layers": n_horizon,
     }
@@ -463,26 +503,59 @@ def close_cache(caches: list[Any]) -> None:
                 pass
 
 
-def save_session(caches: list[Any], session_dir: Union[str, Path]) -> Path:
+def save_session(
+    caches: list[Any],
+    session_dir: Union[str, Path],
+    *,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+) -> Path:
     """Persist a disk-backed HorizonKV session (Qwen4 or DeepSeek MLA) for zero-prefill cold resume."""
     sdir = Path(session_dir)
-    if any(isinstance(c, HorizonMLACache) for c in caches):
-        return save_mla_session(caches, sdir)
+    mla_layers = [c for c in caches if isinstance(c, HorizonMLACache)]
+    if mla_layers:
+        offsets = {int(c.offset) for c in mla_layers}
+        if len(offsets) > 1:
+            raise ValueError(
+                f"Refusing to save session with skewed MLA layer offsets: {sorted(offsets)}"
+            )
+        return save_mla_session(caches, sdir, encryption_key=encryption_key)
     from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache, save_qwen4_session
 
-    if any(isinstance(c, HorizonQwen4LayerCache) for c in caches):
-        return save_qwen4_session(caches, sdir)
+    qwen4_layers = [c for c in caches if isinstance(c, HorizonQwen4LayerCache)]
+    if qwen4_layers:
+        offsets = {int(c.offset) for c in qwen4_layers}
+        if len(offsets) > 1:
+            raise ValueError(
+                f"Refusing to save session with skewed Qwen4 layer offsets: {sorted(offsets)}"
+            )
+        return save_qwen4_session(caches, sdir, encryption_key=encryption_key)
     raise ValueError("save_session currently supports disk-backed Qwen4 and DeepSeek MLA caches (plus horizonkv.torch_mla.TorchHorizonMLACache.save_session).")
 
 
-def load_session(session_dir: Union[str, Path], refresh_interval: Optional[int] = None) -> list[Any]:
+def load_session(
+    session_dir: Union[str, Path],
+    refresh_interval: Optional[int] = None,
+    *,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    require_encryption: bool = False,
+) -> list[Any]:
     """Re-open a persisted HorizonKV NVMe L4 session (auto-detects Qwen4 vs DeepSeek MLA)."""
     import json
 
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text())
     if meta.get("family") == "mla" or any(lm.get("type") == "hkv_mla" for lm in meta.get("layers", [])):
-        return load_mla_session(sdir, refresh_interval=refresh_interval)
+        return load_mla_session(
+            sdir,
+            refresh_interval=refresh_interval,
+            encryption_key=encryption_key,
+            require_encryption=require_encryption,
+        )
     from palimpsest.mlx_x0.qwen4_hkv import load_qwen4_session
 
-    return load_qwen4_session(sdir, refresh_interval=refresh_interval)
+    return load_qwen4_session(
+        sdir,
+        refresh_interval=refresh_interval,
+        encryption_key=encryption_key,
+        require_encryption=require_encryption,
+    )

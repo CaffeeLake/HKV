@@ -16,10 +16,12 @@ Covers:
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -1227,3 +1229,530 @@ def test_p0_9_p1_9_p1_10_cli_chat_ids_dynamic_star_export_and_lazy_sitehook(tmp_
         check=True,
     )
     assert "INFO_MLX_LM_GATE_OK" in proc_info.stdout
+
+
+# ---------------------------------------------------------------------------
+# Test 5: HorizonKV v0.3.0 Breakthrough A (Staggered Async NVMe Prefetch) &
+#         Breakthrough B (Higham-Certified Double-Sided QBox Branch-and-Bound)
+# ---------------------------------------------------------------------------
+
+
+def test_qwen4_certified_qbox_bit_exact_and_causal(tmp_path: Path):
+    """Prove Certified-QBox returns 100.000% bit-exact top-k parity, prunes super-boxes, and has 0.0 causality delta."""
+    from types import SimpleNamespace
+
+    qwen4_layers = pytest.importorskip("mlx_lm.models.qwen4_exp.layers")
+    from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4Attention, HorizonQwen4LayerCache
+
+    mx.random.seed(20260301)
+    rng = np.random.default_rng(20260301)
+    args = SimpleNamespace(
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        hidden_size=64,
+        partial_rotary_factor=0.5,
+        rope_theta=1e6,
+        indexer_n_heads=4,
+        indexer_head_dim=32,
+        indexer_kv_heads=1,
+        indexer_budget=2048,  # block_topk = 512
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+        sparse_attention=True,
+        sparse_prefill_min_context=32768,
+        sparse_prefill_fused=True,
+    )
+    attn = HorizonQwen4Attention(qwen4_layers.Attention(args), use_certified_qbox=True)
+    attn.set_dtype(mx.bfloat16)
+    attn.eval()
+    mx.eval(attn.parameters())
+
+    n_sboxes = 300
+    sb_sz = 64
+    tail_blks = 7  # exercise non-zero _sbox_tail alongside 300 complete super-boxes!
+    n_blks = n_sboxes * sb_sz + tail_blks  # 19,207 blocks = 76,828 tokens
+    Di = args.indexer_head_dim
+    r = args.indexer_compress_ratio
+    D = args.head_dim
+
+    cache = HorizonQwen4LayerCache(
+        n_kv_heads=args.num_key_value_heads,
+        head_dim=D,
+        idx_dim=Di,
+        compress_ratio=r,
+        disk_path=tmp_path / "cert_qbox_L00",
+        hot_window=64,
+    )
+    try:
+        # Build topic-clustered super-box keys (realistic local coherence) + 20 hot topic super-boxes
+        centers = rng.standard_normal((n_sboxes + 1, Di)).astype(np.float32)
+        centers /= np.linalg.norm(centers, axis=-1, keepdims=True) + 1e-8
+        centers *= 2.0
+
+        # Plant 4 distinct query-box target directions across 10 super-boxes each (640 > 512 top-k blocks!)
+        q_dirs = rng.standard_normal((4, Di)).astype(np.float32)
+        q_dirs /= np.linalg.norm(q_dirs, axis=-1, keepdims=True) + 1e-8
+        q_dirs *= 2.5
+        for qb_i in range(4):
+            for m in range(10):
+                sb_target = 10 + qb_i * 65 + m * 6
+                centers[sb_target] = q_dirs[qb_i]
+
+        # Populate all 19,207 blocks in 3 fast chunks (<0.5s total!)
+        blk_chunk = 6400
+        for b0 in range(0, n_blks, blk_chunk):
+            b1 = min(b0 + blk_chunk, n_blks)
+            cnt = b1 - b0
+            sb_ids = np.arange(b0, b1) // sb_sz
+            idx_np = centers[sb_ids] + (rng.standard_normal((cnt, Di)).astype(np.float32) * 0.08)
+            k_np = (rng.standard_normal((1, 1, cnt * r, D)) * 0.25).astype(np.float32)
+            v_np = (rng.standard_normal((1, 1, cnt * r, D)) * 0.25).astype(np.float32)
+            cache.append_blocks(
+                mx.array(k_np, dtype=mx.bfloat16),
+                mx.array(v_np, dtype=mx.bfloat16),
+                mx.array(idx_np[None], dtype=mx.bfloat16),
+            )
+        assert cache.n_sboxes == n_sboxes
+        assert cache._sbox_tail_n == tail_blks
+        assert cache.n_blocks == n_blks
+        cache.offset = n_blks * r
+        cache.update_hot(
+            mx.zeros((1, 1, 64, D), dtype=mx.bfloat16),
+            mx.zeros((1, 1, 64, D), dtype=mx.bfloat16),
+            cache.offset,
+        )
+
+        # 1. Direct _score_indexer_streaming bit-exact parity (pruned Certified-QBox vs brute-force)
+        S = 128
+        q_coherent = np.zeros((1, args.indexer_n_heads, S, Di), dtype=np.float32)
+        for qb_i in range(4):
+            q_coherent[0, :, qb_i * 32 : (qb_i + 1) * 32, :] = (
+                q_dirs[qb_i][None, None, :] + rng.standard_normal((args.indexer_n_heads, 32, Di)).astype(np.float32) * 0.1
+            )
+        q_mx = mx.array(q_coherent, dtype=mx.float32)
+
+        attn.use_certified_qbox = False
+        ids_ref, best_ref = attn._score_indexer_streaming(attn._orig.indexer, q_mx, cache, cache.offset, S=S)
+
+        attn.use_certified_qbox = True
+        ids_qbox, best_qbox = attn._score_indexer_streaming(attn._orig.indexer, q_mx, cache, cache.offset, S=S)
+
+        assert attn._qbox_calls == 1
+        assert attn._qbox_sboxes_total == n_sboxes
+        assert attn._qbox_sboxes_pruned > 50, (
+            f"Expected substantial Certified-QBox pruning, got {attn._qbox_sboxes_pruned}/{n_sboxes}"
+        )
+
+        ids_ref_np = np.array(ids_ref[0], dtype=np.int32)
+        ids_qb_np = np.array(ids_qbox[0], dtype=np.int32)
+        best_ref_np = np.array(best_ref[0], dtype=np.float32)
+        best_qb_np = np.array(best_qbox[0], dtype=np.float32)
+        np.testing.assert_array_equal(ids_qb_np, ids_ref_np)
+        np.testing.assert_allclose(best_qb_np, best_ref_np, atol=1e-5, rtol=1e-6)
+
+        # 2. Also verify >65% surviving streaming fallback branch gives 100.000% bit-exact parity!
+        q_wide = mx.array(rng.standard_normal((1, args.indexer_n_heads, S, Di)).astype(np.float32) * 3.0)
+        attn.use_certified_qbox = False
+        ids_w_ref, best_w_ref = attn._score_indexer_streaming(attn._orig.indexer, q_wide, cache, cache.offset, S=S)
+        attn.use_certified_qbox = True
+        ids_w_qb, best_w_qb = attn._score_indexer_streaming(attn._orig.indexer, q_wide, cache, cache.offset, S=S)
+        assert attn._qbox_calls == 2
+        np.testing.assert_array_equal(np.array(ids_w_qb[0], dtype=np.int32), np.array(ids_w_ref[0], dtype=np.int32))
+        np.testing.assert_allclose(
+            np.array(best_w_qb[0], dtype=np.float32), np.array(best_w_ref[0], dtype=np.float32), atol=1e-5, rtol=1e-6
+        )
+
+        # 3. End-to-end strict suffix-invariance causality (prefix_delta == 0.0 when mutating tokens 32..127!)
+        #    AND bit-exact end-to-end attention output parity vs brute-force!
+        start = mx.random.normal((1, 32, args.hidden_size)).astype(mx.bfloat16)
+        suf_a = mx.random.normal((1, 96, args.hidden_size)).astype(mx.bfloat16)
+        suf_b = mx.random.normal((1, 96, args.hidden_size)).astype(mx.bfloat16)
+        x_a = mx.concatenate([start, suf_a], axis=1)
+        x_b = mx.concatenate([start, suf_b], axis=1)
+
+        snap_a = cache.snapshot()
+        snap_b = cache.snapshot()
+        snap_ref = cache.snapshot()
+        try:
+            attn.use_certified_qbox = True
+            ya = np.array(attn(x_a, cache=snap_a)[0].astype(mx.float32))
+            yb = np.array(attn(x_b, cache=snap_b)[0].astype(mx.float32))
+            attn.use_certified_qbox = False
+            y_ref = np.array(attn(x_a, cache=snap_ref)[0].astype(mx.float32))
+
+            prefix_delta = float(np.max(np.abs(ya[:32] - yb[:32])))
+            assert prefix_delta == 0.0, f"Certified-QBox causality violation: prefix_delta={prefix_delta}"
+            full_delta = float(np.max(np.abs(ya - y_ref)))
+            assert full_delta == 0.0, f"Certified-QBox vs brute-force output delta={full_delta}"
+        finally:
+            snap_a.close()
+            snap_b.close()
+            snap_ref.close()
+    finally:
+        cache.close()
+
+
+def test_qwen4_staggered_async_prefetch_correctness_and_safety(tmp_path: Path):
+    """Prove staggered phases (<=1 refresh/step), async prefetch hits, zero dropped tokens, and clean _drain_prefetch."""
+    from types import SimpleNamespace
+
+    qwen4_layers = pytest.importorskip("mlx_lm.models.qwen4_exp.layers")
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        load_qwen4_session,
+        make_qwen4_horizonkv_cache,
+        patch_qwen4_with_horizonkv,
+        qwen4_cache_stats,
+        save_qwen4_session,
+    )
+
+    mx.random.seed(20260302)
+    text_args = SimpleNamespace(
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        hidden_size=32,
+        partial_rotary_factor=0.5,
+        rope_theta=1e6,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        indexer_kv_heads=1,
+        indexer_budget=64,  # block_topk = 16 -> Case B activates right after 64 tokens!
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+        sparse_attention=True,
+        sparse_prefill_min_context=32768,
+        sparse_prefill_fused=False,
+    )
+
+    class _TinyQwen4Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_type = "full_attention"
+            self.ple = None
+            self.self_attn = qwen4_layers.Attention(text_args)
+
+        def __call__(self, x: mx.array, cache: Any) -> mx.array:
+            return x + self.self_attn(x, cache=cache)
+
+    class _TinyQwen4Model(nn.Module):
+        def __init__(self, n_layers: int = 10):
+            super().__init__()
+            self.args = SimpleNamespace(text=text_args)
+            self.layers = [_TinyQwen4Layer() for _ in range(n_layers)]
+
+        def __call__(self, x: mx.array, caches: list[Any]) -> mx.array:
+            h = x
+            for layer, c in zip(self.layers, caches):
+                h = layer(h, cache=c)
+            return h
+
+    model = _TinyQwen4Model(n_layers=10)
+    model.set_dtype(mx.bfloat16)
+    model.eval()
+    mx.eval(model.parameters())
+    assert patch_qwen4_with_horizonkv(model) == 10
+
+    caches = make_qwen4_horizonkv_cache(
+        model,
+        disk_dir=tmp_path / "stagger_nvme",
+        hot_window=64,
+        refresh_interval=10,
+        async_prefetch=True,
+    )
+    try:
+        # 1. Verify exact staggered initial phases 0..9 across 10 full-attention layers
+        assert [c.refresh_phase for c in caches] == list(range(10))
+
+        # Prefill S=128 (<=256 -> Case C primes _dec_k/_dec_v with forward-staggered _dec_age = -(phase % 10)!)
+        # Forward staggering guarantees zero premature eviction of prompt-primed blocks during steps 0..ri-1,
+        # then staggers <=1 layer/step cleanly from step ri onward!
+        x_pre = mx.random.normal((1, 128, text_args.hidden_size)).astype(mx.bfloat16)
+        y_pre = model(x_pre, caches)
+        mx.eval(y_pre)
+        assert [c._dec_age for c in caches] == [-i for i in range(10)]
+
+        # 2. Decode 45 single-token steps: assert ZERO premature refreshes during steps 0..9,
+        #    AT MOST 1 refresh on ANY step across all 45 steps, and 100% async_prefetch_hits!
+        max_refreshes_on_any_step = 0
+        for step in range(45):
+            before = [c._refresh_count for c in caches]
+            x_tok = mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16)
+            y_tok = model(x_tok, caches)
+            mx.eval(y_tok)
+            after = [c._refresh_count for c in caches]
+            step_refreshes = sum(a - b for a, b in zip(after, before))
+            if step < 10:
+                assert step_refreshes == 0, f"Premature refresh on step {step} before ri=10!"
+            max_refreshes_on_any_step = max(max_refreshes_on_any_step, step_refreshes)
+
+            # Verify no dropped newly-generated token on whichever layer consumed an async prefetch!
+            for c, b_cnt, a_cnt in zip(caches, before, after):
+                if a_cnt > b_cnt:
+                    assert c._dec_max_pos == c.offset - 1
+                    assert c._dec_k is not None and c.hot_k is not None
+                    # The very latest generated token MUST be bit-exact at the end of _dec_k and _dec_v!
+                    np.testing.assert_array_equal(
+                        np.array(c._dec_k[0, :, -1, :].astype(mx.float32)),
+                        np.array(c.hot_k[0, :, -1, :].astype(mx.float32)),
+                    )
+                    np.testing.assert_array_equal(
+                        np.array(c._dec_v[0, :, -1, :].astype(mx.float32)),
+                        np.array(c.hot_v[0, :, -1, :].astype(mx.float32)),
+                    )
+
+        assert max_refreshes_on_any_step <= 1, (
+            f"Staggered refresh violated: max_refreshes_on_any_step={max_refreshes_on_any_step}"
+        )
+        st = qwen4_cache_stats(caches)
+        assert st["refresh_count"] == 35
+        assert st["async_prefetch_hits"] == 35
+        assert st["async_prefetch_wait_ms"] >= 0.0
+
+        # 3. Verify zero dropped tokens across ALL 4 mod-r alignments (kv_len % 4 in {0, 1, 2, 3})
+        #    using refresh_interval=3 (coprime to r=4) on layer 0!
+        c_align = HorizonQwen4LayerCache(
+            n_kv_heads=1,
+            head_dim=16,
+            idx_dim=16,
+            compress_ratio=4,
+            disk_path=tmp_path / "align_L00",
+            hot_window=32,
+            refresh_interval=3,
+            refresh_phase=0,
+            async_prefetch=True,
+        )
+        try:
+            mx.eval(model.layers[0](mx.random.normal((1, 80, text_args.hidden_size)).astype(mx.bfloat16), cache=c_align))
+            seen_mods: set[int] = set()
+            for _ in range(20):
+                prev_hits = c_align._async_prefetch_hits
+                mx.eval(model.layers[0](mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), cache=c_align))
+                if c_align._async_prefetch_hits > prev_hits:
+                    seen_mods.add(c_align.offset % 4)
+                    # Verify last 4 tokens (covering any partial block + newly flushed block!) match hot_k/hot_v!
+                    dec_last4_k = np.array(c_align._dec_k[0, :, -4:, :].astype(mx.float32))
+                    hot_last4_k = np.array(c_align.hot_k[0, :, -4:, :].astype(mx.float32))
+                    # Exact current token is stitched directly from hot_k (0.0 diff); prior tokens <= int8 quant tol
+                    np.testing.assert_array_equal(dec_last4_k[:, -1, :], hot_last4_k[:, -1, :])
+                    np.testing.assert_allclose(dec_last4_k, hot_last4_k, atol=5e-2, rtol=5e-2)
+            assert seen_mods == {0, 1, 2, 3}, f"Did not test all mod-4 alignments: {seen_mods}"
+        finally:
+            c_align.close()
+
+        # 4. Verify _prefetch_decode_blocks_cpu on the n_sboxes > 400 Super-Box branch!
+        c_sbox = HorizonQwen4LayerCache(
+            n_kv_heads=1, head_dim=16, idx_dim=16, compress_ratio=4, disk_path=None, hot_window=32
+        )
+        rng_sb = np.random.default_rng(77)
+        nb_sb = 405 * 64 + 5  # 405 super-boxes (> 400) + 5 tail blocks
+        c_sbox.append_blocks(
+            mx.zeros((1, 1, nb_sb * 4, 16), dtype=mx.bfloat16),
+            mx.zeros((1, 1, nb_sb * 4, 16), dtype=mx.bfloat16),
+            mx.array(rng_sb.standard_normal((1, nb_sb, 16)).astype(np.float32), dtype=mx.bfloat16),
+        )
+        assert c_sbox.n_sboxes == 405 and c_sbox._sbox_tail_n == 5
+        recs_sb, _pf_ublks, pf_nb, pf_off, pf_ms = c_sbox._prefetch_decode_blocks_cpu(
+            rng_sb.standard_normal((2, 16)).astype(np.float32),
+            nb_sb * 4 - 1,
+            c_sbox.n_blocks,
+            c_sbox.n_sboxes,
+            c_sbox._sbox_tail[: c_sbox._sbox_tail_n].copy(),
+            4,
+            16,
+            1.0 / math.sqrt(16),
+        )
+        assert pf_nb == nb_sb and pf_off == nb_sb * 4 - 1 and pf_ms >= 0.0
+        assert recs_sb.shape[0] >= 16
+        c_sbox.close()
+
+        # 5. Verify unprimed Case B initial prime (after S > 256 prefill leaving _dec_k=None)
+        #    also immediately staggers all 10 layers to <=1 refresh per step from step 1 onward!
+        c_unprimed = make_qwen4_horizonkv_cache(
+            model,
+            disk_dir=tmp_path / "unprimed_nvme",
+            hot_window=64,
+            refresh_interval=10,
+            async_prefetch=True,
+        )
+        try:
+            mx.eval(model(mx.random.normal((1, 260, text_args.hidden_size)).astype(mx.bfloat16), c_unprimed))
+            assert all(c._dec_k is None for c in c_unprimed)
+            # Step 0 does initial Case B prime (forward-staggered -phase); Steps 1..35 MUST have <=1 refresh/step & 100% async hits!
+            mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), c_unprimed))
+            max_unprimed_step = 0
+            for _ in range(35):
+                b_u = [c._refresh_count for c in c_unprimed]
+                mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), c_unprimed))
+                a_u = [c._refresh_count for c in c_unprimed]
+                max_unprimed_step = max(max_unprimed_step, sum(a - b for a, b in zip(a_u, b_u)))
+            assert max_unprimed_step <= 1
+            assert qwen4_cache_stats(c_unprimed)["async_prefetch_hits"] == 26
+        finally:
+            close_qwen4_cache(c_unprimed)
+
+        # 6. Verify clean _drain_prefetch() on snapshot(), save_qwen4_session(), S > 1 (Case C), and close()!
+        #    Note: after 40 steps with ri=10, exactly one layer has a pending prefetch right now!
+        assert any(c._pending_prefetch is not None for c in caches)
+
+        # 5a. snapshot() drains pending prefetch cleanly
+        snaps = [c.snapshot() for c in caches]
+        assert all(c._pending_prefetch is None for c in caches)
+        assert all(s._pending_prefetch is None for s in snaps)
+        mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), snaps))
+        close_qwen4_cache(snaps)
+
+        # Advance 1 step so a pending prefetch is active again, then test save_qwen4_session() + load_qwen4_session()
+        mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), caches))
+        assert any(c._pending_prefetch is not None for c in caches)
+        sess_dir = save_qwen4_session(caches, tmp_path / "stagger_session", model_id="tiny-qwen4")
+        assert all(c._pending_prefetch is None for c in caches)
+
+        reloaded = load_qwen4_session(sess_dir, refresh_interval=10, expected_model_id="tiny-qwen4")
+        try:
+            assert [c.refresh_phase for c in reloaded] == list(range(10))
+            for _ in range(12):
+                mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), reloaded))
+            assert qwen4_cache_stats(reloaded)["async_prefetch_hits"] > 0
+        finally:
+            close_qwen4_cache(reloaded)
+
+        # Advance 1 step so a pending prefetch is active, then send S > 1 (Case C) -> drains cleanly!
+        mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), caches))
+        assert any(c._pending_prefetch is not None for c in caches)
+        mx.eval(model(mx.random.normal((1, 8, text_args.hidden_size)).astype(mx.bfloat16), caches))
+        assert all(c._pending_prefetch is None for c in caches)
+
+        # Advance ri=10 steps after Case C so layer 0 submits a pending prefetch right when close() runs!
+        for _ in range(10):
+            mx.eval(model(mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16), caches))
+        assert any(c._pending_prefetch is not None for c in caches)
+    finally:
+        close_qwen4_cache(caches)
+    assert all(c._pending_prefetch is None for c in caches)
+
+
+
+def test_qwen4_v030_p0_p1_regressions(tmp_path: Path) -> None:
+    """Regressions for P0-5 (n_blocks==0 guard), P1-2 (unique flush phases), P1-3 (in-place save), P1-4 (re-stagger)."""
+    import json
+    import math
+    import types
+    import mlx.core as mx
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4Attention,
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        load_qwen4_session,
+        make_qwen4_horizonkv_cache,
+        patch_qwen4_with_horizonkv,
+        save_qwen4_session,
+    )
+
+    text_args = types.SimpleNamespace(
+        hidden_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        indexer_compress_ratio=4,
+        indexer_block_topk=8,
+        indexer_token_budget=16,  # small budget (< 64) to exercise P0-5!
+    )
+
+    class _FakeRoPE:
+        def __call__(self, x, offset=0):
+            return x
+
+    class _FakeIndexer:
+        def __init__(self):
+            self.n_heads = text_args.indexer_n_heads
+            self.head_dim = text_args.indexer_head_dim
+            self.compress_ratio = text_args.indexer_compress_ratio
+            self.block_topk = text_args.indexer_block_topk
+            self.token_budget = text_args.indexer_token_budget
+            self.rope = _FakeRoPE()
+            self.block_rope = _FakeRoPE()
+            self.q_layernorm = lambda x: x
+            self.k_layernorm = lambda x: x
+            self.w = mx.random.normal((text_args.hidden_size, (self.n_heads + 1) * self.head_dim)).astype(mx.bfloat16) * 0.1
+
+        def index_qk_proj(self, x):
+            return x @ self.w
+
+    class _FakeAttn:
+        def __init__(self):
+            self.n_heads = text_args.num_attention_heads
+            self.n_kv_heads = text_args.num_key_value_heads
+            self.head_dim = text_args.head_dim
+            self.scale = 1.0 / math.sqrt(self.head_dim)
+            self.training = False
+            self.sparse_prefill_fused = False
+            self.indexer = _FakeIndexer()
+            self.rope = _FakeRoPE()
+            self.q_norm = lambda x: x
+            self.k_norm = lambda x: x
+            self.wq = mx.random.normal((text_args.hidden_size, 2 * self.n_heads * self.head_dim)).astype(mx.bfloat16) * 0.1
+            self.wk = mx.random.normal((text_args.hidden_size, self.n_kv_heads * self.head_dim)).astype(mx.bfloat16) * 0.1
+            self.wv = mx.random.normal((text_args.hidden_size, self.n_kv_heads * self.head_dim)).astype(mx.bfloat16) * 0.1
+            self.wo = mx.random.normal((self.n_heads * self.head_dim, text_args.hidden_size)).astype(mx.bfloat16) * 0.1
+
+        def q_proj(self, x):
+            return x @ self.wq
+
+        def k_proj(self, x):
+            return x @ self.wk
+
+        def v_proj(self, x):
+            return x @ self.wv
+
+        def o_proj(self, x):
+            return x @ self.wo
+
+    class _TinyModel:
+        def __init__(self, n_layers: int = 6):
+            self.args = types.SimpleNamespace(text=text_args)
+            self.layers = [
+                types.SimpleNamespace(layer_type="full_attention", self_attn=_FakeAttn(), ple=None)
+                for _ in range(n_layers)
+            ]
+
+    m = _TinyModel(6)
+    patch_qwen4_with_horizonkv(m)
+    assert all(l.self_attn.use_certified_qbox is False for l in m.layers)
+
+    # 1. P0-5: token_budget=16 < 64 with S==1 decode must never crash on n_blocks == 0
+    c_small = make_qwen4_horizonkv_cache(m, disk_dir=tmp_path / "small_b", hot_window=64, refresh_interval=8, async_prefetch=True)
+    try:
+        for _ in range(24):
+            x = mx.random.normal((1, 1, text_args.hidden_size)).astype(mx.bfloat16)
+            for lyr, c in zip(m.layers, c_small):
+                x = lyr.self_attn(x, cache=c)
+            mx.eval(x)
+        # P1-2: Unique flush phases across layers
+        assert [c.flush_phase for c in c_small] == list(range(6))
+
+        # 2. P1-3: Saving in-place to disk_dir must disable _unlink_on_close so close() preserves files!
+        inplace_dir = tmp_path / "small_b"
+        save_qwen4_session(c_small, inplace_dir, model_id="tiny-reg")
+    finally:
+        close_qwen4_cache(c_small)
+
+    assert (inplace_dir / "L00.kv").exists(), "In-place save_qwen4_session lost .kv file on close()!"
+    assert (inplace_dir / "meta.json").exists()
+
+    # 3. P1-4: Mid-decode reload with all dec_age == 0 across layers must re-stagger automatically
+    meta_p = inplace_dir / "meta.json"
+    meta_d = json.loads(meta_p.read_text())
+    for lm in meta_d["layers"]:
+        lm["dec_age"] = 0
+    meta_p.write_text(json.dumps(meta_d))
+    reloaded = load_qwen4_session(inplace_dir, refresh_interval=12, expected_model_id="tiny-reg")
+    try:
+        ages = [c._dec_age for c in reloaded]
+        assert len(set(ages)) > 1, f"Loaded mid-decode session stayed lock-step unstaggered: {ages}"
+    finally:
+        close_qwen4_cache(reloaded)

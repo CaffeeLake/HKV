@@ -420,23 +420,60 @@ class X0LayerState:
         self._l2_dirty: bool = True
 
         # Optional L4 tomography-filtered demand-paged cold archive (Host RAM or NVMe Direct-I/O, 0 GPU VRAM)
+        l4_enc_req = bool(
+            cfg.l4_cfg is not None
+            and (cfg.l4_cfg.encrypt_l4 or cfg.l4_cfg.encryption_key is not None)
+        )
         l4_enabled = bool(cfg.l4_cfg is not None and cfg.l4_cfg.enabled and self.l2_bits == 8)
+        if l4_enc_req and not l4_enabled:
+            raise ValueError(
+                "encrypt_l4 / encryption_key requested, but L4 archive is disabled "
+                f"(l4_cfg.enabled={getattr(cfg.l4_cfg, 'enabled', False)}, l2_bits={self.l2_bits}; requires enabled=True and l2_bits=8)."
+            )
         ps = int(cfg.l4_cfg.page_size) if l4_enabled else 32
         ddir = cfg.l4_cfg.disk_dir if l4_enabled else None
         bbsz = int(cfg.l4_cfg.box_block_size) if l4_enabled else 16
         btblks = int(cfg.l4_cfg.box_top_blocks) if l4_enabled else 48
-        self.l4_archives: list[Optional[GroupL4Archive]] = [
-            GroupL4Archive(
-                d_h,
-                page_size=ps,
-                disk_path=(Path(ddir) / f"L{layer_idx:02d}_g{g:02d}") if ddir is not None else None,
-                box_block_size=bbsz,
-                box_top_blocks=btblks,
-            )
-            if (l4_enabled and l4_mask is not None and l4_mask[g])
-            else None
-            for g in range(n_kv)
-        ]
+        l4_enc = bool(l4_enabled and l4_enc_req)
+        l4_sc: Optional[Any] = getattr(cfg.l4_cfg, "_shared_session_cipher", None) if l4_enc else None
+        owns_l4_sc = False
+        if l4_enc and l4_sc is None:
+            from horizonkv.crypto import L4SessionCipher
+
+            l4_sc = L4SessionCipher(master_key=cfg.l4_cfg.encryption_key)
+            owns_l4_sc = True
+        self.l4_archives: list[Optional[GroupL4Archive]] = []
+        try:
+            for g in range(n_kv):
+                if l4_enabled and l4_mask is not None and l4_mask[g]:
+                    cid = int(layer_idx) * 1024 + g
+                    self.l4_archives.append(
+                        GroupL4Archive(
+                            d_h,
+                            page_size=ps,
+                            disk_path=(Path(ddir) / f"L{layer_idx:02d}_g{g:02d}") if ddir is not None else None,
+                            box_block_size=bbsz,
+                            box_top_blocks=btblks,
+                            _session_cipher=l4_sc,
+                            _layer_cipher=l4_sc.for_layer(cid) if l4_sc is not None else None,
+                            cipher_layer_id=cid,
+                        )
+                    )
+                else:
+                    self.l4_archives.append(None)
+        except Exception:
+            for a in self.l4_archives:
+                if a is not None:
+                    a.close()
+            raise
+        finally:
+            if owns_l4_sc and l4_sc is not None:
+                l4_sc.release()
+            # Drop raw key / shared cipher references from config so crypto-shredding is never shadowed in RAM
+            if cfg.l4_cfg is not None:
+                cfg.l4_cfg.encryption_key = None
+                if hasattr(cfg.l4_cfg, "_shared_session_cipher"):
+                    cfg.l4_cfg._shared_session_cipher = None  # type: ignore[attr-defined]
         self.has_l4 = any(a is not None for a in self.l4_archives)
         self._l4_cache = None
         self._l4_cache_pos_sets: list[set[int]] = [set() for _ in range(n_kv)]
@@ -737,6 +774,8 @@ class X0LayerState:
         v: mx.array,      # (G, C, d) float32 or bfloat16
         query_l4: bool = False,
         scale: Optional[float] = None,
+        custom_mask: Optional[mx.array] = None,
+        custom_mask_is_additive: bool = False,
     ) -> mx.array:
         H, C, d = q_raw.shape
         G, N_REP = self.n_kv, self.n_rep
@@ -803,9 +842,10 @@ class X0LayerState:
         n_rg = self.ring_k.shape[1]
         use_sharp = self.cfg.use_sharp and (p.eta is not None)
 
-        # FAST PATH: Single-dispatch Fused Metal int8 FlashDecoding on C==1!
+        # FAST PATH: Single-dispatch Fused Metal int8 FlashDecoding on C==1 (bypassed when a custom mask is supplied)!
         can_flash = (
             C == 1
+            and custom_mask is None
             and self.cfg.use_flash_decode
             and self.l2_bits == 8
             and self.sdtype == mx.bfloat16
@@ -860,7 +900,11 @@ class X0LayerState:
             m_med_base = mx.ones((C, n_med), dtype=mx.bool_) if n_med > 0 else None
             m_rg_base = mx.ones((C, n_rg), dtype=mx.bool_) if n_rg > 0 else None
             dist_ch = q_pos[:, None] - q_pos[None, :]
-            m_ch_base = dist_ch >= 0
+            if custom_mask is not None and int(custom_mask.shape[2]) == C and C > 1:
+                # Caller supplied an explicit per-query custom mask: honor it verbatim on the current chunk.
+                m_ch_base = mx.ones((C, C), dtype=mx.bool_)
+            else:
+                m_ch_base = dist_ch >= 0
             m_sk_base = (sk_pos < dedupe_cut[:, None]) if n_sk > 0 else None
 
             decay_hh = self.cfg.hh_decay ** (C / 128.0)
@@ -917,7 +961,10 @@ class X0LayerState:
             med_hh_new = []
             ring_hh_new = []
             chunk_hh_list = []
-            fast_bf16_attn = bool(self.cfg.fast_bf16_backbone and not use_sharp and C > 1)
+            fast_bf16_attn = bool(self.cfg.fast_bf16_backbone and not use_sharp and C > 1 and custom_mask is None)
+            kv_len_cur = t0 + C
+            cm_hm = int(custom_mask.shape[1]) if custom_mask is not None else 0
+            cm_sm = int(custom_mask.shape[2]) if custom_mask is not None else 0
 
             for g in range(G):
                 n_ep = self.K_ep_g[g]
@@ -926,10 +973,13 @@ class X0LayerState:
                 qg = q_rot_f[hs]  # (N_REP, C, d)
 
                 kp_l, vp_l, mp_l = [], [], []
+                pos_l: list[mx.array] = []
                 if n_sk > 0:
                     kp_l.append(self.sink_k[g, :n_sk, :].astype(mx.float32))
                     vp_l.append(self.sink_v[g, :n_sk, :].astype(mx.float32))
                     mp_l.append(m_sk_base)
+                    if custom_mask is not None:
+                        pos_l.append(mx.arange(n_sk, dtype=mx.int32))
                 if n_ep > 0:
                     if self.l2_bits == 4:
                         kp_l.append(_dequant_int4_g32(self.ep_k[g], self.ep_ks[g]))
@@ -941,6 +991,8 @@ class X0LayerState:
                         kp_l.append(self.ep_k[g].astype(mx.float32))
                         vp_l.append(self.ep_v[g].astype(mx.float32))
                     mp_l.append((self.ep_pos[g][None, :] >= self.SINK) & (self.ep_pos[g][None, :] < dedupe_cut[:, None]))
+                    if custom_mask is not None:
+                        pos_l.append(self.ep_pos[g])
                 if n_hh > 0:
                     if self.l2_bits == 4:
                         kp_l.append(_dequant_int4_g32(self.hh_k[g], self.hh_ks[g]))
@@ -952,6 +1004,8 @@ class X0LayerState:
                         kp_l.append(self.hh_k[g].astype(mx.float32))
                         vp_l.append(self.hh_v[g].astype(mx.float32))
                     mp_l.append((self.hh_pos[g][None, :] >= self.SINK) & (self.hh_pos[g][None, :] < dedupe_cut[:, None]))
+                    if custom_mask is not None:
+                        pos_l.append(self.hh_pos[g])
                 n_l4_g = 0
                 if l4_chunk_pages[g] is not None:
                     pk4, pv4, pks4, pvs4, ppos4 = l4_chunk_pages[g]
@@ -963,6 +1017,8 @@ class X0LayerState:
                     if l4_chunk_masks[g] is not None:
                         l4_valid = l4_valid & mx.array(l4_chunk_masks[g], dtype=mx.bool_)
                     mp_l.append(l4_valid)
+                    if custom_mask is not None:
+                        pos_l.append(ppos4_mx)
                 if n_med > 0:
                     if self.l2_bits == 4:
                         kp_l.append(_dequant_int4_g32(self.med_k[g], self.med_ks[g]))
@@ -974,13 +1030,19 @@ class X0LayerState:
                         kp_l.append(self.med_k[g].astype(mx.float32))
                         vp_l.append(self.med_v[g].astype(mx.float32))
                     mp_l.append(m_med_base)
+                    if custom_mask is not None:
+                        pos_l.append(self.med_pos)
                 if n_rg > 0:
                     kp_l.append(self.ring_k[g].astype(mx.float32))
                     vp_l.append(self.ring_v[g].astype(mx.float32))
                     mp_l.append(m_rg_base)
+                    if custom_mask is not None:
+                        pos_l.append(self.ring_pos)
                 kp_l.append(k_rot_f[g])
                 vp_l.append(v_f[g])
                 mp_l.append(m_ch_base)
+                if custom_mask is not None:
+                    pos_l.append(q_pos)
 
                 Kg = mx.concatenate(kp_l, axis=0)  # (P, d)
                 Vg = mx.concatenate(vp_l, axis=0)  # (P, d)
@@ -1017,8 +1079,30 @@ class X0LayerState:
                     b_l.append(mx.zeros((N_REP, 1, n_med + n_rg + C), dtype=mx.float32))
                     logits = logits + mx.concatenate(b_l, axis=-1)
 
-                logits = mx.where(valid_g[None, :, :], logits, -1e9)
-                A = mx.softmax(logits, axis=-1)  # (N_REP, C, P)
+                if custom_mask is not None:
+                    pos_g = mx.concatenate(pos_l, axis=0)  # (P,)
+                    pos_safe = mx.clip(pos_g, 0, max(0, kv_len_cur - 1))
+                    mg_src = custom_mask[0, 0:1] if cm_hm == 1 else custom_mask[0, hs]  # (1 or N_REP, Sm, kv_len)
+                    if cm_sm == 1 and C > 1:
+                        mg_src = mx.broadcast_to(mg_src, (mg_src.shape[0], C, mg_src.shape[2]))
+                    m_sel = mx.take(mg_src, pos_safe, axis=-1)  # (1 or N_REP, C, P)
+                    if custom_mask_is_additive:
+                        m_sel_f = m_sel.astype(mx.float32)
+                        neg_thr = -1e8 if m_sel.dtype == mx.float32 else -6e4
+                        eff_valid = valid_g[None, :, :] & mx.isfinite(m_sel_f) & (m_sel_f > neg_thr)
+                        logits = logits + mx.where(eff_valid, m_sel_f, 0.0)
+                    else:
+                        eff_valid = valid_g[None, :, :] & m_sel
+                    any_valid = mx.any(eff_valid, axis=-1, keepdims=True)
+                    logits_masked = mx.where(eff_valid, logits, -mx.inf)
+                    safe_logits = mx.where(any_valid, logits_masked, 0.0)
+                    A = mx.where(any_valid, mx.softmax(safe_logits, axis=-1), 0.0)
+                else:
+                    eff_valid = valid_g[None, :, :]
+                    any_valid = mx.any(eff_valid, axis=-1, keepdims=True)
+                    logits_masked = mx.where(eff_valid, logits, -mx.inf)
+                    safe_logits = mx.where(any_valid, logits_masked, 0.0)
+                    A = mx.where(any_valid, mx.softmax(safe_logits, axis=-1), 0.0)  # (N_REP, C, P)
                 if fast_bf16_attn:
                     og = mx.matmul(A.astype(mx.bfloat16), Vg.astype(mx.bfloat16)).astype(mx.float32)
                 else:

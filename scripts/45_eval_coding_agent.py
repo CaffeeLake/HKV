@@ -60,8 +60,8 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("palimpsest/mlx_x0/l4_archive.py", "refresh_interval: int = 32"),
         ),
         required_patterns=(
-            ("refresh_interval=32", r"\b32\b"),
-            ("_F_NOCACHE=48", r"\b48\b"),
+            ("refresh_interval=32", r"(?:refresh_interval\b[^,;\n]{0,40}?\b32\b|\b32\b[^,;\n]{0,25}?\brefresh_interval\b)"),
+            ("_F_NOCACHE=48", r"(?:_?F_NOCACHE\b[^,;\n]{0,40}?\b48\b|\b48\b[^,;\n]{0,25}?\b_?F_NOCACHE\b)"),
         ),
     ),
     CodingQuestion(
@@ -81,10 +81,10 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("horizonkv/gqa_cache.py", "expand_hi: int = 4"),
         ),
         required_patterns=(
-            ("box_block_size=16", r"\b16\b"),
-            ("box_top_blocks=48", r"\b48\b"),
-            ("expand_lo=-1", r"(?<!\d)-1\b"),
-            ("expand_hi=4", r"(?<!-)\b4\b"),
+            ("box_block_size=16", r"box_block_size\b[^,;\n]{0,30}?\b16\b"),
+            ("box_top_blocks=48", r"box_top_blocks\b[^,;\n]{0,30}?\b48\b"),
+            ("expand_lo=-1", r"expand_lo\b[^,;\n]{0,30}?(?<!\d)-1\b"),
+            ("expand_hi=4", r"expand_hi\b[^,;\n]{0,30}?(?<!-)\b4\b"),
         ),
     ),
     CodingQuestion(
@@ -149,8 +149,8 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("palimpsest/mlx_x0/flash_decode.py", "constexpr uint VEC = DK / 32u;"),
         ),
         required_patterns=(
-            ("N_WARPS=8", r"\b8u?\b"),
-            ("VEC=DK/32", r"\bDK\s*/\s*32u?\b"),
+            ("N_WARPS=8", r"N_WARPS\b[^,;\n]{0,30}?\b8u?\b"),
+            ("VEC=DK/32", r"VEC\b[^,;\n]{0,30}?\bDK\s*/\s*32u?\b"),
         ),
     ),
     CodingQuestion(
@@ -172,9 +172,9 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("palimpsest/mlx_x0/baselines.py", "h2o_decay: float = 0.98"),
         ),
         required_patterns=(
-            ("ratio_top_to_bot=0.25", r"\b0\.25\b"),
-            ("pool_kernel=7", r"\b7\b"),
-            ("h2o_decay=0.98", r"\b0\.98\b"),
+            ("ratio_top_to_bot=0.25", r"ratio_top_to_bot\b[^,;\n]{0,30}?\b0\.25\b"),
+            ("pool_kernel=7", r"pool_kernel\b[^,;\n]{0,30}?\b7\b"),
+            ("h2o_decay=0.98", r"h2o_decay\b[^,;\n]{0,30}?\b0\.98\b"),
         ),
     ),
     # --- 6 Multi-Hop Cross-File Coding Questions (20K-100K Token Separation!) ---
@@ -201,7 +201,7 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
         required_patterns=(
             ("fn:make_qwen4_horizonkv_cache", r"\bmake_qwen4_horizonkv_cache\b"),
             ("cls:HorizonQwen4LayerCache", r"\bHorizonQwen4LayerCache\b"),
-            ("sbox_size=64", r"\b64\b"),
+            ("sbox_size=64", r"sbox_size\b[^,;\n]{0,30}?\b64\b"),
         ),
     ),
     CodingQuestion(
@@ -221,14 +221,14 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
         ),
         verbatim_anchors=(
             ("horizonkv/attach.py", "refresh_interval: int = 16,"),
-            ("horizonkv/attach.py", "return load_qwen4_session(sdir, refresh_interval=refresh_interval)"),
+            ("horizonkv/attach.py", "return load_qwen4_session("),
             ("palimpsest/mlx_x0/qwen4_hkv.py", 'saved_ri = int(lm.get("refresh_interval", 32))'),
             ("palimpsest/mlx_x0/qwen4_hkv.py", "if cache.n_sboxes > 400 and S == 1:"),
         ),
         required_patterns=(
-            ("attach_refresh=16", r"\b16\b"),
-            ("load_refresh=32", r"\b32\b"),
-            ("n_sboxes>400", r"\b400\b"),
+            ("attach_refresh=16", r"attach\b[^,;\n]{0,45}?\b16\b"),
+            ("load_refresh=32", r"(?:load_qwen4_session|saved_ri)\b[^,;\n]{0,45}?\b32\b"),
+            ("n_sboxes>400", r"(?:n_sboxes|sbox)\b[^,;\n]{0,40}?\b400\b"),
         ),
     ),
     CodingQuestion(
@@ -251,10 +251,10 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("horizonkv/mla.py", "box_top_blocks: int = 96,"),
         ),
         required_patterns=(
-            ("kv_lora_rank=512", r"\b512\b"),
-            ("qk_rope_head_dim=64", r"\b64\b"),
-            ("sink=16", r"\b16\b"),
-            ("box_top_blocks=96", r"\b96\b"),
+            ("kv_lora_rank=512", r"kv_lora_rank\b[^,;\n]{0,30}?\b512\b"),
+            ("qk_rope_head_dim=64", r"qk_rope_head_dim\b[^,;\n]{0,30}?\b64\b"),
+            ("sink=16", r"\bsink\b[^,;\n]{0,30}?\b16\b"),
+            ("box_top_blocks=96", r"box_top_blocks\b[^,;\n]{0,30}?\b96\b"),
         ),
     ),
     CodingQuestion(
@@ -273,7 +273,7 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
         ),
         verbatim_anchors=(
             ("horizonkv/attach.py", 'meta = json.loads((sdir / "meta.json").read_text())'),
-            ("horizonkv/mla.py", 'state_path = sdir / "state.npz"'),
+            ("horizonkv/mla.py", 'state_name = "state.npz"'),
             ("horizonkv/mla.py", 'c._blk_file = Path(f"{dp}.mla.blk")'),
             ("horizonkv/mla.py", 'c._box_file = Path(f"{dp}.mla.box")'),
         ),
@@ -305,8 +305,8 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             ("palimpsest/mlx_x0/l4_archive.py", 'self._box_file = Path(f"{self.disk_path}.box")'),
         ),
         required_patterns=(
-            ("gqa_refresh=16", r"\b16\b"),
-            ("l4_refresh=32", r"\b32\b"),
+            ("gqa_refresh=16", r"HorizonGQACache\b[^,;\n]{0,45}?\b16\b"),
+            ("l4_refresh=32", r"L4Config\b[^,;\n]{0,45}?\b32\b"),
             ("suffix:.blk", r"\.blk\b"),
             ("suffix:.box", r"\.box\b"),
         ),
@@ -1030,6 +1030,10 @@ def run_live_mode(
 
     from horizonkv.attach import attach, cache_stats, close_cache, detect_architecture
     from palimpsest.mlx_x0.qwen4_hkv import register_qwen4_mlx
+
+    # Fail fast on stale repository anchor fixtures BEFORE loading multi-GB model weights!
+    _precheck_ctx = build_repo_context(REPO_ROOT, target_tokens=target_tokens)
+    del _precheck_ctx
 
     register_qwen4_mlx()
     print(f"\n=== [{mode.upper()}] Loading {model_id} ===", flush=True)

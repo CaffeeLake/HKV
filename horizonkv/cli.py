@@ -34,6 +34,8 @@ def build_wrap_env(
     l2_slots: int = 256,
     refresh_interval: int = 16,
     head_profiles: Optional[str | Path] = None,
+    encrypt_l4: bool = False,
+    encryption_key_env: Optional[str] = None,
     quiet: bool = False,
     base_env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, str]:
@@ -60,6 +62,15 @@ def build_wrap_env(
         env.pop("HKV_NVME_DIR", None)
     if head_profiles is not None and str(head_profiles).strip():
         env["HKV_HEAD_PROFILES"] = str(Path(head_profiles).expanduser())
+    if encrypt_l4:
+        env["HKV_ENCRYPT_L4"] = "1"
+    else:
+        env.pop("HKV_ENCRYPT_L4", None)
+    if encryption_key_env is not None and str(encryption_key_env).strip():
+        env["HKV_L4_KEY_ENV"] = str(encryption_key_env).strip()
+        env["HKV_ENCRYPT_L4"] = "1"
+    else:
+        env.pop("HKV_L4_KEY_ENV", None)
     if quiet:
         env["HKV_QUIET"] = "1"
     return env
@@ -87,17 +98,23 @@ def build_tf_command(
     if args and args[0] == "--":
         args = args[1:]
 
+    for a in args:
+        if a in ("--encrypt-l4", "--encryption-key-env") or a.startswith("--encrypt"):
+            raise ValueError(
+                f"Flag {a!r} is not supported by `hkv tf`: external TensorFold binaries do not "
+                "implement HorizonKV AES-256-GCM L4 encryption."
+            )
+
     has_hkv_flag = any(
         a == "--horizon-kv" or a.startswith("--horizon-kv=")
         for a in args
     )
     cmd = [resolved]
     if not has_hkv_flag:
-        target_dir = (
-            Path(nvme_dir).expanduser()
-            if (nvme_dir is not None and str(nvme_dir).strip())
-            else Path(tempfile.gettempdir()) / "horizonkv_tf"
-        )
+        if nvme_dir is not None and str(nvme_dir).strip():
+            target_dir = Path(nvme_dir).expanduser()
+        else:
+            target_dir = Path(tempfile.mkdtemp(prefix="horizonkv_tf_"))
         cmd.extend(["--horizon-kv", str(target_dir)])
     cmd.extend(args)
     return cmd
@@ -198,10 +215,13 @@ def _record_chat_turn_committed_ids(
     keeps multi-turn token tracking exact across both stop/length finishes and future mlx_lm changes.
     """
     gen_ids: list[int] = []
-    for resp in streamed_responses:
-        tok = getattr(resp, "token", None)
-        if tok is not None:
-            gen_ids.append(int(tok))
+    for item in streamed_responses:
+        if isinstance(item, int) and not isinstance(item, bool):
+            gen_ids.append(item)
+        else:
+            tok = getattr(item, "token", None)
+            if tok is not None:
+                gen_ids.append(int(tok))
     committed = [int(t) for t in prompt_prefix_ids] + gen_ids
     off = int(actual_cache_offset)
     if off == len(committed):
@@ -215,6 +235,15 @@ def _record_chat_turn_committed_ids(
     return []
 
 
+def _resolve_cli_encryption(args: argparse.Namespace) -> tuple[bool, Optional[bytearray]]:
+    key_env = getattr(args, "encryption_key_env", None)
+    if key_env:
+        from horizonkv.crypto import key_from_env
+
+        return True, key_from_env(str(key_env))
+    return bool(getattr(args, "encrypt_l4", False)), None
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     import mlx.core as mx
     from mlx_lm import load, stream_generate
@@ -222,6 +251,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     _register_qwen4_safe(args.model)
     mx.reset_peak_memory()
+    enc_l4, enc_key = _resolve_cli_encryption(args)
 
     print(f"[HorizonKV] Loading {args.model} ...", file=sys.stderr)
     model, tokenizer = load(args.model)
@@ -233,6 +263,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         l4_frac=args.l4_frac,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        encrypt_l4=enc_l4,
+        encryption_key=enc_key,
     )
     info = getattr(model, "_horizonkv_info", {})
     print(
@@ -278,6 +310,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
     finally:
         close_cache(caches)
+        if isinstance(enc_key, bytearray):
+            from horizonkv.crypto import _zero_bytearray
+
+            _zero_bytearray(enc_key)
     return 0
 
 
@@ -288,6 +324,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
     _register_qwen4_safe(args.model)
     mx.reset_peak_memory()
+    enc_l4, enc_key = _resolve_cli_encryption(args)
 
     print(f"[HorizonKV] Loading {args.model} for interactive chat ...", file=sys.stderr)
     model, tokenizer = load(args.model)
@@ -299,6 +336,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         l4_frac=args.l4_frac,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        encrypt_l4=enc_l4,
+        encryption_key=enc_key,
     )
     info = getattr(model, "_horizonkv_info", {})
     print(
@@ -358,8 +397,8 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
             print("Assistant> ", end="", flush=True)
             reply_parts: list[str] = []
-            turn_resps: list[Any] = []
-            last_resp = None
+            turn_token_ids: list[int] = []
+            gen_tps: float = 0.0
             for resp in stream_generate(
                 model,
                 tokenizer,
@@ -371,17 +410,20 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             ):
                 print(resp.text, end="", flush=True)
                 reply_parts.append(resp.text)
-                turn_resps.append(resp)
-                last_resp = resp
+                tok = getattr(resp, "token", None)
+                if tok is not None:
+                    turn_token_ids.append(int(tok))
+                tps_v = getattr(resp, "generation_tps", None)
+                if tps_v is not None:
+                    gen_tps = float(tps_v)
             print()
             reply_text = "".join(reply_parts)
             messages.append({"role": "assistant", "content": reply_text})
 
             st = cache_stats(caches)
             cached_ids = _record_chat_turn_committed_ids(
-                cached_ids + delta_ids, turn_resps, st["offset"]
+                cached_ids + delta_ids, turn_token_ids, st["offset"]
             )
-            gen_tps = getattr(last_resp, "generation_tps", 0.0) if last_resp else 0.0
             print(
                 f"[HorizonKV] GPU KV: {st['gpu_kv_mib']:.2f} MiB | "
                 f"L4 Host: {st['l4_host_mib']:.4f} MiB | "
@@ -391,6 +433,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             )
     finally:
         close_cache(caches)
+        if isinstance(enc_key, bytearray):
+            from horizonkv.crypto import _zero_bytearray
+
+            _zero_bytearray(enc_key)
     return 0
 
 
@@ -402,6 +448,8 @@ def _cmd_serve(args: argparse.Namespace, extra: Sequence[str]) -> int:
         l2_slots=args.l2_slots,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
+        encryption_key_env=getattr(args, "encryption_key_env", None),
     )
     cmd = [
         sys.executable,
@@ -437,13 +485,19 @@ def _cmd_wrap(args: argparse.Namespace, cmd: Sequence[str]) -> int:
         l2_slots=args.l2_slots,
         refresh_interval=args.refresh_interval,
         head_profiles=args.head_profiles,
+        encrypt_l4=bool(getattr(args, "encrypt_l4", False)),
+        encryption_key_env=getattr(args, "encryption_key_env", None),
         quiet=args.quiet,
     )
     return subprocess.call(command, env=env)
 
 
 def _cmd_tf(args: argparse.Namespace, extra: Sequence[str]) -> int:
-    cmd = build_tf_command(bin_name=args.bin, nvme_dir=args.nvme_dir, extra_args=extra)
+    try:
+        cmd = build_tf_command(bin_name=args.bin, nvme_dir=args.nvme_dir, extra_args=extra)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     bin_path = cmd[0]
     if not Path(bin_path).is_file() and shutil.which(bin_path) is None:
         print(
@@ -469,6 +523,14 @@ def format_info() -> str:
     qwen4_status = "UNAVAILABLE (requires mlx-lm with qwen4_exp; see constraints-apple-silicon.txt)"
     torch_status = "not installed (optional: pip install -e '.[cuda]')"
     vllm_status = "not installed (standalone protocol fallback active)"
+    crypto_status = "not installed (optional: pip install 'horizonkv[crypto]')"
+
+    try:
+        import cryptography  # type: ignore[import-not-found]
+
+        crypto_status = f"OK (AES-256-GCM AEAD + HKDF-SHA256, cryptography {getattr(cryptography, '__version__', 'installed')})"
+    except Exception:
+        pass
 
     try:
         import mlx.core as mx
@@ -515,6 +577,12 @@ def format_info() -> str:
         pass
 
     mlx_ok = "OK" if (mlx_ver != "not installed" and mlx_lm_ver != "not installed") else "UNAVAILABLE"
+    if torch_status.startswith("OK") and vllm_status.startswith("OK"):
+        vllm_adapter_status = "OK (vLLM imported; CPU-tested)"
+    elif torch_status.startswith("OK"):
+        vllm_adapter_status = "FALLBACK (vLLM not installed; standalone CPU stub)"
+    else:
+        vllm_adapter_status = "OPTIONAL (requires PyTorch + vLLM)"
     lines = [
         f"HorizonKV v{horizonkv.__version__}  (O(1) GPU VRAM + O(1) Host RAM + O(T) NVMe L4)",
         f"  Python       : {platform.python_version()} ({platform.system()} {platform.machine()})",
@@ -522,6 +590,7 @@ def format_info() -> str:
         f"  Metal Device : {device_str}  ({metal_status})",
         f"  PyTorch/CUDA : {torch_status}",
         f"  vLLM         : {vllm_status}",
+        f"  L4 AEAD      : {crypto_status}",
         f"  Direct-I/O   : macOS F_NOCACHE / Linux POSIX_FADV_DONTNEED",
         f"  Sitehook     : {get_sitehook_dir() / 'sitecustomize.py'}",
         "",
@@ -536,7 +605,7 @@ def format_info() -> str:
         "     -> HorizonMLACache + Absorbed-Space B=16 Box-Bound NVMe Direct-I/O L4",
         f"  5. PyTorch / CUDA MLA [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (DeepSeek-V2, DeepSeek-V3, R1, Kimi-K2)",
         "     -> horizonkv.torch_mla.TorchHorizonMLACache + Persistent NVMe Sessions",
-        f"  6. vLLM v1 Connector  [{'OK' if torch_status.startswith('OK') else 'OPTIONAL'}] (full_restore KVConnectorBase_V1)",
+        f"  6. vLLM v1 Connector  [{vllm_adapter_status}] (full_restore KVConnectorBase_V1)",
         "     -> horizonkv.vllm_connector.HorizonKVConnector",
         "  7. TensorFold Zig     [CLI] (mlx_tf, qwen4)",
         "     -> `hkv tf` auto-injecting `--horizon-kv <dir>` Direct-I/O L4",
@@ -556,6 +625,17 @@ def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--l4-frac", type=float, default=0.50, help="Fraction of GQA KV groups with L4 cold archive (default: 0.50).")
     p.add_argument("--refresh-interval", type=int, default=16, help="Decode working-set L4 refresh interval (default: 16).")
     p.add_argument("--head-profiles", type=str, default=None, help="Optional tomography head_profiles.json for GQA compilation.")
+    p.add_argument(
+        "--encrypt-l4",
+        action="store_true",
+        help="Encrypt cold NVMe L4 blocks with per-session hardware AES-256-GCM AEAD + instant crypto-shredding on close.",
+    )
+    p.add_argument(
+        "--encryption-key-env",
+        type=str,
+        default=None,
+        help="Environment variable holding a 256-bit hex/base64 L4 master key (implies --encrypt-l4; enables encrypted cold resume).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

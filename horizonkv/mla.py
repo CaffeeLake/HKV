@@ -27,11 +27,15 @@ import concurrent.futures
 import copy
 import fcntl
 import hashlib
+import hmac
+import io
 import json
 import math
 import os
 import resource
+import shutil
 import sys
+import tempfile
 import threading
 import uuid
 from pathlib import Path
@@ -358,18 +362,90 @@ def mla_absorbed_attention(
             if mask == "causal":
                 q_idx = mx.arange(T - L, T, dtype=mx.int32)[:, None]
                 k_idx = mx.arange(T, dtype=mx.int32)[None, :]
-                scores = mx.where(q_idx >= k_idx, scores, mx.array(-1e9, dtype=mx.float32))
+                scores = mx.where(q_idx >= k_idx, scores, mx.array(-mx.inf, dtype=mx.float32))
             else:
                 raise ValueError(f"Unsupported string mask: {mask!r}")
         elif isinstance(mask, mx.array):
             if mask.dtype == mx.bool_:
-                scores = mx.where(mask, scores, mx.array(-1e9, dtype=mx.float32))
+                scores = mx.where(mask, scores, mx.array(-mx.inf, dtype=mx.float32))
             else:
                 scores = scores + mask.astype(mx.float32)
+        else:
+            raise ValueError(f"Unsupported mask type: {type(mask).__name__}")
 
-    probs = mx.softmax(scores, axis=-1, precise=True)
+    any_valid = mx.any(mx.isfinite(scores), axis=-1, keepdims=True)
+    safe_scores = mx.where(any_valid, scores, mx.zeros_like(scores))
+    probs = mx.softmax(safe_scores, axis=-1, precise=True)
+    probs = mx.where(any_valid, probs, mx.zeros_like(probs))
     out = mx.matmul(probs, cf).astype(orig_dtype)
     return out[0] if squeeze_batch else out
+
+
+def _combine_caller_mask_mlx(
+    caller_mask: Optional[Any],
+    base_bool_mask: Optional[mx.array],  # (1, 1, q_len, K_active) bool or None
+    key_pos: mx.array,                   # (K_active,) int32
+    *,
+    q_start: int,
+    q_len: int,
+    total_k: int,
+    q_total: int,
+) -> tuple[Optional[mx.array | str], Optional[mx.array]]:
+    """Intersect/combine caller's custom MLX attention mask with HorizonKV's active key positions.
+
+    Returns `(effective_mask, any_valid_row)` where `any_valid_row` is `None` when no custom mask
+    was supplied or `(1, H_or_1, q_len, 1)` bool indicating rows with at least one unmasked key.
+    """
+    if caller_mask is None:
+        return base_bool_mask, None
+    if isinstance(caller_mask, str):
+        if caller_mask == "causal":
+            return base_bool_mask, None
+        raise ValueError(f"Unsupported string attention mask: {caller_mask!r}")
+    if not isinstance(caller_mask, mx.array):
+        raise ValueError(f"Unsupported attention mask type: {type(caller_mask).__name__}")
+
+    m = caller_mask
+    if m.ndim == 2:
+        if m.shape == (q_total, total_k):
+            m = m[None, None, :, :]
+        elif m.shape == (1, total_k):
+            m = mx.broadcast_to(m[:, None, None, :], (1, 1, q_total, total_k))
+        else:
+            raise ValueError(
+                f"Unsupported 2D attention mask shape {tuple(m.shape)} for q_total={q_total}, total_k={total_k}"
+            )
+    elif m.ndim == 3:
+        if m.shape[0] == 1 and m.shape[1] == q_total and m.shape[2] == total_k:
+            m = m[:, None, :, :]
+        elif m.shape[1] == q_total and m.shape[2] == total_k:
+            m = m[None, :, :, :]
+        else:
+            raise ValueError(
+                f"Unsupported 3D attention mask shape {tuple(m.shape)} for q_total={q_total}, total_k={total_k}"
+            )
+    elif m.ndim == 4:
+        if m.shape[0] != 1 or m.shape[-2] != q_total or m.shape[-1] != total_k:
+            raise ValueError(
+                f"Unsupported 4D attention mask shape {tuple(m.shape)} for B=1, q_total={q_total}, total_k={total_k}"
+            )
+    else:
+        raise ValueError(f"Unsupported attention mask rank {m.ndim}; expected 2D, 3D, or 4D.")
+
+    m_sub = m[:, :, q_start : q_start + q_len, :]
+    m_sel = mx.take(m_sub, key_pos, axis=-1)
+    if m_sel.dtype == mx.bool_:
+        eff = (m_sel & base_bool_mask) if base_bool_mask is not None else m_sel
+        any_valid = mx.any(eff, axis=-1, keepdims=True)
+        # Keep SDPA NaN-free on fully-masked rows by unmasking col 0 inside SDPA and zeroing output after
+        safe_eff = mx.where(any_valid, eff, mx.ones_like(eff))
+        return safe_eff, any_valid
+    m_f32 = m_sel.astype(mx.float32)
+    if base_bool_mask is not None:
+        m_f32 = mx.where(base_bool_mask, m_f32, mx.array(-mx.inf, dtype=mx.float32))
+    any_valid = mx.any(mx.isfinite(m_f32), axis=-1, keepdims=True)
+    safe_eff = mx.where(any_valid, m_f32, mx.zeros_like(m_f32))
+    return safe_eff, any_valid
 
 
 class HorizonMLACache:
@@ -400,6 +476,10 @@ class HorizonMLACache:
         refresh_interval: int = 16,
         dtype: mx.Dtype = mx.bfloat16,
         unlink_on_close: bool = True,
+        encrypt_l4: bool = False,
+        encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        _session_cipher: Optional[Any] = None,
+        _layer_cipher: Optional[Any] = None,
     ):
         self.d_c = int(kv_lora_rank)
         self.d_pe = int(qk_rope_head_dim)
@@ -431,7 +511,9 @@ class HorizonMLACache:
         # Transient single-token decode working set (reused for refresh_interval steps)
         self._dec_c: Optional[mx.array] = None
         self._dec_pe: Optional[mx.array] = None
+        self._dec_pos: Optional[mx.array] = None
         self._dec_age: int = 0
+        self._last_cold_pos: mx.array = mx.zeros((0,), dtype=mx.int32)
 
         # Exact os.pread byte telemetry
         self.last_pread_box_bytes: int = 0
@@ -467,6 +549,26 @@ class HorizonMLACache:
         self._blk_bytes: int = int(self._blk_dtype.itemsize)
         self._box_bytes: int = int(self._box_dtype.itemsize)
 
+        # Optional per-session hardware AES-256-GCM AEAD encryption + crypto-shredding
+        self._session_cipher: Optional[Any] = None
+        self._layer_cipher: Optional[Any] = None
+        if _layer_cipher is not None:
+            self._session_cipher = _session_cipher if _session_cipher is not None else _layer_cipher.session
+            self._session_cipher.retain()
+            self._layer_cipher = _layer_cipher
+        elif encrypt_l4 or encryption_key is not None:
+            from horizonkv.crypto import L4SessionCipher
+
+            self._session_cipher = L4SessionCipher(master_key=encryption_key)
+            self._layer_cipher = self._session_cipher.for_layer(0)
+        self.encrypt_l4: bool = self._layer_cipher is not None
+        self._disk_blk_bytes: int = (
+            self._layer_cipher.disk_record_bytes(self._blk_bytes) if self._layer_cipher is not None else self._blk_bytes
+        )
+        self._disk_box_bytes: int = (
+            self._layer_cipher.disk_record_bytes(self._box_bytes) if self._layer_cipher is not None else self._box_bytes
+        )
+
         # RAM-mode cold archive buffers (used only when disk_path is None)
         self._ram_cap: int = 0
         self._ram_c: Optional[np.ndarray] = None
@@ -484,6 +586,16 @@ class HorizonMLACache:
         self._blk_file: Optional[Path] = None
         self._box_file: Optional[Path] = None
         self._owns_fds: bool = True
+
+        # Immutable base + isolated ephemeral-key delta overlay (for O_RDONLY resumed sessions)
+        self._base_readonly: bool = False
+        self._base_n_blocks: int = 0
+        self._delta_blk_fd: int = -1
+        self._delta_box_fd: int = -1
+        self._delta_blk_file: Optional[Path] = None
+        self._delta_box_file: Optional[Path] = None
+        self._delta_session_cipher: Optional[Any] = None
+        self._delta_layer_cipher: Optional[Any] = None
 
         self._tail_c: Optional[np.ndarray] = None
         self._tail_pe: Optional[np.ndarray] = None
@@ -511,14 +623,71 @@ class HorizonMLACache:
         self._tail_ps = np.empty((B,), dtype=np.float16)
         self._tail_pos = np.full((B,), -1, dtype=np.int32)
 
+    def _ensure_delta_files(self) -> None:
+        """Lazily open isolated temp delta files so resumed sessions stay immutable & never reuse GCM nonces."""
+        if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+            return
+        _ensure_nofile(4096)
+        tag = f".hkv_mla_delta_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        parent = self._blk_file.parent if self._blk_file is not None else Path(tempfile.gettempdir())
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            d_blk = parent / f"{tag}.mla.blk"
+            d_box = parent / f"{tag}.mla.box"
+            bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            try:
+                xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            except Exception:
+                os.close(bfd)
+                d_blk.unlink(missing_ok=True)
+                raise
+        except OSError:
+            fallback = Path(tempfile.gettempdir())
+            d_blk = fallback / f"{tag}.mla.blk"
+            d_box = fallback / f"{tag}.mla.box"
+            bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            try:
+                xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            except Exception:
+                os.close(bfd)
+                d_blk.unlink(missing_ok=True)
+                raise
+        self._delta_blk_file = d_blk
+        self._delta_box_file = d_box
+        self._delta_blk_fd = bfd
+        self._delta_box_fd = xfd
+        if self._layer_cipher is not None and self._delta_layer_cipher is None:
+            from horizonkv.crypto import L4SessionCipher
+
+            # Dedicated fresh ephemeral key+salt for delta overlay files so multiple concurrent
+            # resumes from the same saved snapshot NEVER reuse a GCM nonce!
+            self._delta_session_cipher = L4SessionCipher(master_key=None, ephemeral=True)
+            self._delta_layer_cipher = self._delta_session_cipher.for_layer(self._layer_cipher.layer_idx)
+        _enable_nocache(self._delta_blk_fd)
+        _enable_nocache(self._delta_box_fd)
+
     @property
     def is_disk(self) -> bool:
         return self.disk_path is not None
 
     def close(self) -> None:
-        if not self._owns_fds:
-            return
-        for attr in ("_blk_fd", "_box_fd"):
+        if getattr(self, "_owns_fds", False):
+            for attr in ("_blk_fd", "_box_fd"):
+                fd = getattr(self, attr, -1)
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+                    setattr(self, attr, -1)
+            if getattr(self, "_unlink_on_close", False) and not getattr(self, "_base_readonly", False):
+                for p in (self._blk_file, self._box_file):
+                    if p is not None:
+                        try:
+                            p.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+        for attr in ("_delta_blk_fd", "_delta_box_fd"):
             fd = getattr(self, attr, -1)
             if fd >= 0:
                 try:
@@ -526,84 +695,122 @@ class HorizonMLACache:
                 except Exception:
                     pass
                 setattr(self, attr, -1)
-        if self._unlink_on_close:
-            for p in (self._blk_file, self._box_file):
-                if p is not None:
-                    try:
-                        p.unlink(missing_ok=True)
-                    except Exception:
-                        pass
+        for p in (getattr(self, "_delta_blk_file", None), getattr(self, "_delta_box_file", None)):
+            if p is not None:
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        self._delta_blk_file = None
+        self._delta_box_file = None
+        dsc = getattr(self, "_delta_session_cipher", None)
+        if dsc is not None:
+            self._delta_session_cipher = None
+            self._delta_layer_cipher = None
+            dsc.release()
+        sc = getattr(self, "_session_cipher", None)
+        if sc is not None:
+            self._session_cipher = None
+            self._layer_cipher = None
+            sc.release()
 
     def __del__(self) -> None:
         self.close()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "HorizonMLACache":
-        """Safe deep copy for mlx_lm LRUPromptCache without double-closing NVMe fds."""
+        """Safe deep copy for mlx_lm LRUPromptCache without double-closing NVMe fds or reusing GCM nonces."""
         new_dp: Optional[Path] = None
         if self.disk_path is not None:
-            new_dp = self.disk_path.parent / f"{self.disk_path.name}_fork_{uuid.uuid4().hex[:8]}"
-        clone = HorizonMLACache(
-            kv_lora_rank=self.d_c,
-            qk_rope_head_dim=self.d_pe,
-            sink=self.sink,
-            hot_window=self.hot_window,
-            disk_path=new_dp,
-            box_block_size=self.box_block_size,
-            box_top_blocks=self.box_top_blocks,
-            top_tokens=self.top_tokens,
-            k_per_query=self.k_per_query,
-            expand_lo=self.expand_lo,
-            expand_hi=self.expand_hi,
-            max_l4_tokens=self.max_l4_tokens,
-            refresh_interval=self.refresh_interval,
-            dtype=self.dtype,
-            unlink_on_close=self._unlink_on_close,
-        )
-        memo[id(self)] = clone
-        clone.offset = self.offset
-        clone.n_sink = self.n_sink
-        clone.hot_start = self.hot_start
-        clone.sink_c = mx.contiguous(self.sink_c)
-        clone.sink_pe = mx.contiguous(self.sink_pe)
-        clone.hot_c = mx.contiguous(self.hot_c)
-        clone.hot_pe = mx.contiguous(self.hot_pe)
-        clone.hot_pos = mx.contiguous(self.hot_pos)
-        clone._dec_c = mx.contiguous(self._dec_c) if self._dec_c is not None else None
-        clone._dec_pe = mx.contiguous(self._dec_pe) if self._dec_pe is not None else None
-        clone._dec_age = int(self._dec_age)
-        clone._n_cold = self._n_cold
-        clone._n_blocks = self._n_blocks
-        clone._tail_n = self._tail_n
+            if self._base_readonly:
+                new_dp = Path(tempfile.gettempdir()) / f"hkv_mla_fork_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+            else:
+                new_dp = self.disk_path.parent / f"{self.disk_path.name}_fork_{uuid.uuid4().hex[:8]}"
+        fork_sc: Optional[Any] = None
+        fork_lc: Optional[Any] = None
+        if self.encrypt_l4:
+            if self._session_cipher is None:
+                raise RuntimeError("Encrypted MLA cache has already been closed / crypto-shredded.")
+            fork_sc = self._session_cipher.spawn_fork()
+            lidx = self._layer_cipher.layer_idx if self._layer_cipher is not None else 0
+            fork_lc = fork_sc.for_layer(lidx)
+        try:
+            clone = HorizonMLACache(
+                kv_lora_rank=self.d_c,
+                qk_rope_head_dim=self.d_pe,
+                sink=self.sink,
+                hot_window=self.hot_window,
+                disk_path=new_dp,
+                box_block_size=self.box_block_size,
+                box_top_blocks=self.box_top_blocks,
+                top_tokens=self.top_tokens,
+                k_per_query=self.k_per_query,
+                expand_lo=self.expand_lo,
+                expand_hi=self.expand_hi,
+                max_l4_tokens=self.max_l4_tokens,
+                refresh_interval=self.refresh_interval,
+                dtype=self.dtype,
+                unlink_on_close=True,
+                encrypt_l4=self.encrypt_l4,
+                _session_cipher=fork_sc,
+                _layer_cipher=fork_lc,
+            )
+        finally:
+            if fork_sc is not None:
+                fork_sc.release()
+        try:
+            memo[id(self)] = clone
+            clone.offset = self.offset
+            clone.n_sink = self.n_sink
+            clone.hot_start = self.hot_start
+            clone.sink_c = mx.contiguous(self.sink_c)
+            clone.sink_pe = mx.contiguous(self.sink_pe)
+            clone.hot_c = mx.contiguous(self.hot_c)
+            clone.hot_pe = mx.contiguous(self.hot_pe)
+            clone.hot_pos = mx.contiguous(self.hot_pos)
+            clone._dec_c = mx.contiguous(self._dec_c) if self._dec_c is not None else None
+            clone._dec_pe = mx.contiguous(self._dec_pe) if self._dec_pe is not None else None
+            clone._dec_pos = mx.contiguous(self._dec_pos) if self._dec_pos is not None else None
+            clone._dec_age = int(self._dec_age)
 
-        if self.is_disk:
-            if self._n_blocks > 0:
-                chunk_sz = 4 * 1024 * 1024
-                for src_fd, dst_fd, total_bytes in (
-                    (self._blk_fd, clone._blk_fd, self._n_blocks * self._blk_bytes),
-                    (self._box_fd, clone._box_fd, self._n_blocks * self._box_bytes),
-                ):
-                    off = 0
-                    while off < total_bytes:
-                        take = min(chunk_sz, total_bytes - off)
-                        buf = _pread_all(src_fd, take, off)
-                        _pwrite_all(dst_fd, buf, off)
-                        off += len(buf)
-            if self._tail_n > 0:
-                tn = self._tail_n
-                clone._tail_c[:tn] = self._tail_c[:tn]
-                clone._tail_pe[:tn] = self._tail_pe[:tn]
-                clone._tail_cs[:tn] = self._tail_cs[:tn]
-                clone._tail_ps[:tn] = self._tail_ps[:tn]
-                clone._tail_pos[:tn] = self._tail_pos[:tn]
-        elif self._n_cold > 0:
-            clone._ensure_ram_cap(self._n_cold)
-            n = self._n_cold
-            clone._ram_c[:n] = self._ram_c[:n]
-            clone._ram_pe[:n] = self._ram_pe[:n]
-            clone._ram_cs[:n] = self._ram_cs[:n]
-            clone._ram_ps[:n] = self._ram_ps[:n]
-            clone._ram_pos[:n] = self._ram_pos[:n]
-        return clone
+            if self.is_disk:
+                clone._n_cold = self._n_cold
+                clone._n_blocks = self._n_blocks
+                clone._tail_n = self._tail_n
+                if self._n_blocks > 0:
+                    sub = 2048
+                    for b0 in range(0, self._n_blocks, sub):
+                        b1 = min(b0 + sub, self._n_blocks)
+                        cnt = b1 - b0
+                        blk_pt = self._pread_blk_range_plain(b0, cnt)
+                        box_pt, _ = self._pread_box_range_plain(b0, cnt)
+                        if clone._layer_cipher is not None:
+                            blk_dst = clone._layer_cipher.encrypt_records("blk", b0, blk_pt, clone._blk_bytes)
+                            box_dst = clone._layer_cipher.encrypt_records("box", b0, box_pt, clone._box_bytes)
+                        else:
+                            blk_dst, box_dst = blk_pt, box_pt
+                        _pwrite_all(clone._blk_fd, blk_dst, b0 * clone._disk_blk_bytes)
+                        _pwrite_all(clone._box_fd, box_dst, b0 * clone._disk_box_bytes)
+                if self._tail_n > 0:
+                    tn = self._tail_n
+                    clone._tail_c[:tn] = self._tail_c[:tn]
+                    clone._tail_pe[:tn] = self._tail_pe[:tn]
+                    clone._tail_cs[:tn] = self._tail_cs[:tn]
+                    clone._tail_ps[:tn] = self._tail_ps[:tn]
+                    clone._tail_pos[:tn] = self._tail_pos[:tn]
+            elif self._n_cold > 0:
+                # Allocate destination RAM arrays while clone._n_cold == 0, copy valid slice, THEN set _n_cold!
+                clone._ensure_ram_cap(self._n_cold)
+                n = self._n_cold
+                clone._ram_c[:n] = self._ram_c[:n]
+                clone._ram_pe[:n] = self._ram_pe[:n]
+                clone._ram_cs[:n] = self._ram_cs[:n]
+                clone._ram_ps[:n] = self._ram_ps[:n]
+                clone._ram_pos[:n] = self._ram_pos[:n]
+                clone._n_cold = n
+            return clone
+        except Exception:
+            clone.close()
+            raise
 
     # --- Standard mlx_lm cache protocol ---
 
@@ -698,7 +905,7 @@ class HorizonMLACache:
         """Exact NVMe bytes stored on disk (0 in RAM mode)."""
         if not self.is_disk:
             return 0
-        return int(self._n_blocks * (self._blk_bytes + self._box_bytes))
+        return int(self._n_blocks * (self._disk_blk_bytes + self._disk_box_bytes))
 
     # --- Cold L4 storage internals ---
 
@@ -713,7 +920,7 @@ class HorizonMLACache:
         rcs = np.empty((nc,), dtype=np.float16)
         rps = np.empty((nc,), dtype=np.float16)
         rpos = np.full((nc,), -1, dtype=np.int32)
-        if self._n_cold > 0:
+        if self._n_cold > 0 and self._ram_c is not None:
             n = self._n_cold
             rc[:n] = self._ram_c[:n]
             rpe[:n] = self._ram_pe[:n]
@@ -755,32 +962,124 @@ class HorizonMLACache:
         boxes["c_scale"] = c_scale
         boxes["pe_scale"] = pe_scale
 
-        _pwrite_all(self._blk_fd, blks.tobytes(), self._n_blocks * self._blk_bytes)
-        _pwrite_all(self._box_fd, boxes.tobytes(), self._n_blocks * self._box_bytes)
+        blk_raw = blks.tobytes()
+        box_raw = boxes.tobytes()
+        if self._base_readonly:
+            self._ensure_delta_files()
+            rel_idx = self._n_blocks - self._base_n_blocks
+            if self._delta_layer_cipher is not None:
+                blk_raw = self._delta_layer_cipher.encrypt_records("blk", rel_idx, blk_raw, self._blk_bytes)
+                box_raw = self._delta_layer_cipher.encrypt_records("box", rel_idx, box_raw, self._box_bytes)
+            _pwrite_all(self._delta_blk_fd, blk_raw, rel_idx * self._disk_blk_bytes)
+            _pwrite_all(self._delta_box_fd, box_raw, rel_idx * self._disk_box_bytes)
+        else:
+            if self._layer_cipher is not None:
+                blk_raw = self._layer_cipher.encrypt_records("blk", self._n_blocks, blk_raw, self._blk_bytes)
+                box_raw = self._layer_cipher.encrypt_records("box", self._n_blocks, box_raw, self._box_bytes)
+            _pwrite_all(self._blk_fd, blk_raw, self._n_blocks * self._disk_blk_bytes)
+            _pwrite_all(self._box_fd, box_raw, self._n_blocks * self._disk_box_bytes)
         self._n_blocks += nb
+
+    def _pread_blk_range_plain(self, b0: int, cnt: int) -> bytes:
+        """Read & decrypt contiguous plaintext `.mla.blk` records `[b0, b0+cnt)` across base + delta."""
+        if cnt <= 0:
+            return b""
+        bsz = self._disk_blk_bytes
+        plain_bsz = self._blk_bytes
+        if not self._base_readonly:
+            raw = _pread_all(self._blk_fd, cnt * bsz, b0 * bsz)
+            return self._layer_cipher.decrypt_records("blk", b0, raw, plain_bsz) if self._layer_cipher is not None else raw
+        base_n = self._base_n_blocks
+        b1 = b0 + cnt
+        parts: list[bytes] = []
+        if b0 < base_n:
+            hi = min(b1, base_n)
+            c0 = hi - b0
+            raw = _pread_all(self._blk_fd, c0 * bsz, b0 * bsz)
+            if self._layer_cipher is not None:
+                raw = self._layer_cipher.decrypt_records("blk", b0, raw, plain_bsz)
+            parts.append(raw)
+        if b1 > base_n:
+            lo = max(b0, base_n)
+            rel = lo - base_n
+            c1 = b1 - lo
+            raw = _pread_all(self._delta_blk_fd, c1 * bsz, rel * bsz)
+            if self._delta_layer_cipher is not None:
+                raw = self._delta_layer_cipher.decrypt_records("blk", rel, raw, plain_bsz)
+            parts.append(raw)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    def _pread_box_range_plain(self, b0: int, cnt: int) -> tuple[bytes, int]:
+        """Read & decrypt contiguous plaintext `.mla.box` records `[b0, b0+cnt)` across base + delta."""
+        if cnt <= 0:
+            return b"", 0
+        xsz = self._disk_box_bytes
+        plain_xsz = self._box_bytes
+        if not self._base_readonly:
+            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
+            rb = len(raw)
+            if self._layer_cipher is not None:
+                raw = self._layer_cipher.decrypt_records("box", b0, raw, plain_xsz)
+            return raw, rb
+        base_n = self._base_n_blocks
+        b1 = b0 + cnt
+        parts: list[bytes] = []
+        rb = 0
+        if b0 < base_n:
+            hi = min(b1, base_n)
+            c0 = hi - b0
+            raw = _pread_all(self._box_fd, c0 * xsz, b0 * xsz)
+            rb += len(raw)
+            if self._layer_cipher is not None:
+                raw = self._layer_cipher.decrypt_records("box", b0, raw, plain_xsz)
+            parts.append(raw)
+        if b1 > base_n:
+            lo = max(b0, base_n)
+            rel = lo - base_n
+            c1 = b1 - lo
+            raw = _pread_all(self._delta_box_fd, c1 * xsz, rel * xsz)
+            rb += len(raw)
+            if self._delta_layer_cipher is not None:
+                raw = self._delta_layer_cipher.decrypt_records("box", rel, raw, plain_xsz)
+            parts.append(raw)
+        return (parts[0] if len(parts) == 1 else b"".join(parts)), rb
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
         """Coalesced (and QD=16 parallel for scattered runs) NVMe pread returning `(blocks, bytes_read)`."""
         nb = int(blk_ids.shape[0])
         if nb == 0:
             return np.empty((0,), dtype=self._blk_dtype), 0
-        runs: list[tuple[int, int, int, int]] = []
+        base_n = self._base_n_blocks if self._base_readonly else self._n_blocks
+        runs: list[tuple[int, int, int, int, bool]] = []
         s0 = 0
         for i in range(1, nb):
-            if int(blk_ids[i]) != int(blk_ids[i - 1]) + 1:
-                runs.append((s0, i, int(blk_ids[s0]), int(blk_ids[i - 1]) + 1))
+            prev = int(blk_ids[i - 1])
+            curr = int(blk_ids[i])
+            if curr != prev + 1 or (prev < base_n <= curr):
+                bl0 = int(blk_ids[s0])
+                runs.append((s0, i, bl0, prev + 1, bl0 >= base_n))
                 s0 = i
-        runs.append((s0, nb, int(blk_ids[s0]), int(blk_ids[nb - 1]) + 1))
+        bl0 = int(blk_ids[s0])
+        runs.append((s0, nb, bl0, int(blk_ids[nb - 1]) + 1, bl0 >= base_n))
 
-        bsz = self._blk_bytes
-        fd = self._blk_fd
+        bsz = self._disk_blk_bytes
+        plain_bsz = self._blk_bytes
+        base_lc = self._layer_cipher
+        delta_lc = self._delta_layer_cipher
+        base_fd = self._blk_fd
+        delta_fd = self._delta_blk_fd
         if len(runs) <= 4:
             out = np.empty((nb,), dtype=self._blk_dtype)
             read_bytes = 0
-            for os0, os1, bl, bh in runs:
+            for os0, os1, bl, bh, is_delta in runs:
                 cnt = bh - bl
-                raw = _pread_all(fd, cnt * bsz, bl * bsz)
+                fd = delta_fd if is_delta else base_fd
+                lc = delta_lc if is_delta else base_lc
+                rec_start = (bl - base_n) if is_delta else bl
+                raw = _pread_all(fd, cnt * bsz, rec_start * bsz)
                 read_bytes += len(raw)
+                if lc is not None:
+                    raw = lc.decrypt_records("blk", rec_start, raw, plain_bsz)
                 out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
             return out, read_bytes
 
@@ -788,14 +1087,27 @@ class HorizonMLACache:
         n_w = min(16, len(runs))
         step = (len(runs) + n_w - 1) // n_w
 
-        def _worker(sub_runs: list[tuple[int, int, int, int]]) -> bytes:
-            return b"".join(_pread_all(fd, (bh - bl) * bsz, bl * bsz) for _, _, bl, bh in sub_runs)
+        def _worker(sub_runs: list[tuple[int, int, int, int, bool]]) -> tuple[bytes, int]:
+            parts: list[bytes] = []
+            rb = 0
+            for _, _, bl, bh, is_delta in sub_runs:
+                fd = delta_fd if is_delta else base_fd
+                lc = delta_lc if is_delta else base_lc
+                rec_start = (bl - base_n) if is_delta else bl
+                raw = _pread_all(fd, (bh - bl) * bsz, rec_start * bsz)
+                rb += len(raw)
+                if lc is not None:
+                    raw = lc.decrypt_records("blk", rec_start, raw, plain_bsz)
+                parts.append(raw)
+            return b"".join(parts), rb
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
         # Wait for ALL workers before propagating any exception so fd is never closed mid-pread
         concurrent.futures.wait(futs)
-        raw_all = b"".join(f.result() for f in futs)
-        return np.frombuffer(raw_all, dtype=self._blk_dtype, count=nb).copy(), len(raw_all)
+        results = [f.result() for f in futs]
+        raw_all = b"".join(p for p, _ in results)
+        total_read_bytes = sum(rb for _, rb in results)
+        return np.frombuffer(raw_all, dtype=self._blk_dtype, count=nb).copy(), total_read_bytes
 
     def _read_blocks_disk(self, blk_ids: np.ndarray) -> np.ndarray:
         """Coalesced (and QD=16 parallel for scattered runs) NVMe pread for sorted unique block IDs."""
@@ -974,14 +1286,14 @@ class HorizonMLACache:
         top_ub_i: list[np.ndarray] = []
         top_md_v: list[np.ndarray] = []
         top_md_i: list[np.ndarray] = []
-        xsz = self._box_bytes
+        xsz = self._disk_box_bytes
         box_bytes_read = 0
 
         for b0 in range(0, nb, chunk_blocks):
             b1 = min(b0 + chunk_blocks, nb)
             cnt = b1 - b0
-            raw = _pread_all(self._box_fd, cnt * xsz, b0 * xsz)
-            box_bytes_read += len(raw)
+            raw, rb = self._pread_box_range_plain(b0, cnt)
+            box_bytes_read += rb
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
 
             c_min = mx.array(boxes["c_min"]).astype(mx.float32)
@@ -1206,7 +1518,9 @@ class HorizonMLACache:
 
         eff_fast_budget = min(ttok if ttok > 0 else kpq, self.max_l4_tokens)
         if n <= eff_fast_budget:
-            (lc, lpe), cand_b = self._gather_cold_indices_counted(np.arange(n, dtype=np.int32))
+            all_idx = np.arange(n, dtype=np.int32)
+            (lc, lpe), cand_b = self._gather_cold_indices_counted(all_idx)
+            self._last_cold_pos = mx.array(all_idx + self.sink, dtype=mx.int32)
             self.last_pread_cand_bytes = cand_b
             self.last_pread_total_bytes = cand_b
             return lc, lpe, np.ones((S, n), dtype=bool)
@@ -1267,6 +1581,7 @@ class HorizonMLACache:
             )
             sel = self._select_seeds_and_expand(all_v, all_i, n, ttok, elo, ehi)
             (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel, cached_blks=blk_cache)
+            self._last_cold_pos = mx.array(sel + self.sink, dtype=mx.int32)
             self.last_pread_box_bytes = box_bytes
             self.last_pread_cand_bytes = cand_bytes
             self.last_pread_span_bytes = span_bytes
@@ -1347,6 +1662,7 @@ class HorizonMLACache:
 
         sel_union = np.unique(np.concatenate(non_empty)).astype(np.int32)
         (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel_union, cached_blks=blk_cache)
+        self._last_cold_pos = mx.array(sel_union + self.sink, dtype=mx.int32)
         cold_mask = np.zeros((S, int(sel_union.size)), dtype=bool)
         for s, ss in enumerate(sel_per_s):
             if ss.size > 0:
@@ -1443,15 +1759,42 @@ class HorizonMLACache:
 
     def update(self, c_kv: mx.array, k_pe: mx.array) -> None:
         """Append new `(c_KV, k_pe)` tokens into L0 / L1_hot / L4 without running attention."""
+        if c_kv.ndim not in (2, 3, 4) or k_pe.ndim != c_kv.ndim:
+            raise ValueError(
+                f"HorizonMLACache.update expects matching 2D/3D/4D (c_kv, k_pe), "
+                f"got shapes {tuple(c_kv.shape)} and {tuple(k_pe.shape)}."
+            )
         if c_kv.ndim == 4:
+            if int(c_kv.shape[0]) != 1 or int(k_pe.shape[0]) != 1:
+                raise ValueError(
+                    f"HorizonMLACache.update supports batch_size == 1 only; got {int(c_kv.shape[0])} / {int(k_pe.shape[0])}."
+                )
+            if int(c_kv.shape[1]) != 1 or int(k_pe.shape[1]) != 1:
+                raise ValueError(
+                    f"HorizonMLACache.update expects 1 latent head on dim 1; got {int(c_kv.shape[1])} / {int(k_pe.shape[1])}."
+                )
             c_2 = c_kv[0, 0]
             pe_2 = k_pe[0, 0]
         elif c_kv.ndim == 3:
+            if int(c_kv.shape[0]) != 1 or int(k_pe.shape[0]) != 1:
+                raise ValueError(
+                    f"HorizonMLACache.update supports batch_size == 1 only; got {int(c_kv.shape[0])} / {int(k_pe.shape[0])}."
+                )
             c_2 = c_kv[0]
             pe_2 = k_pe[0]
         else:
             c_2 = c_kv
             pe_2 = k_pe
+
+        if int(c_2.shape[-1]) != self.d_c or int(pe_2.shape[-1]) != self.d_pe:
+            raise ValueError(
+                f"HorizonMLACache.update dim mismatch: expected (d_c={self.d_c}, d_pe={self.d_pe}), "
+                f"got ({int(c_2.shape[-1])}, {int(pe_2.shape[-1])})."
+            )
+        if int(c_2.shape[0]) != int(pe_2.shape[0]):
+            raise ValueError(
+                f"HorizonMLACache.update length mismatch: c_kv={int(c_2.shape[0])} != k_pe={int(pe_2.shape[0])}."
+            )
 
         L = int(c_2.shape[0])
         if L == 0:
@@ -1506,16 +1849,18 @@ class HorizonMLACache:
         *,
         query_l4: bool = True,
         return_mask: bool = False,
+        return_positions: bool = False,
     ) -> Any:
         """Assemble compact disjoint `(K_c, K_pe)` over L0 U L4_paged U L1_hot U current.
 
-        When `return_mask=True`, returns `(K_c, K_pe, attn_mask)` where `attn_mask` is `None` for
-        `L == 1` and an exact `(1, 1, L, K_total)` boolean causal + per-query cold candidate mask
-        for `L > 1` (preventing any future-query leakage!).
+        When `return_mask=True`, returns `(K_c, K_pe, attn_mask)` (or `(K_c, K_pe, attn_mask, K_pos)`
+        if `return_positions=True`) where `attn_mask` is `None` for `L == 1` and an exact
+        `(1, 1, L, K_total)` boolean causal + per-query cold candidate mask for `L > 1`.
         """
         L = int(c_cur.shape[0])
         c_parts: list[mx.array] = []
         pe_parts: list[mx.array] = []
+        pos_parts: list[mx.array] = []
         mask_parts: list[mx.array] = []
 
         # 1. L0 sinks strictly older than L1_hot (100% disjoint)
@@ -1524,6 +1869,8 @@ class HorizonMLACache:
         if sk_lim > 0:
             c_parts.append(self.sink_c[:sk_lim])
             pe_parts.append(self.sink_pe[:sk_lim])
+            if return_positions:
+                pos_parts.append(mx.arange(sk_lim, dtype=mx.int32))
             if return_mask and L > 1:
                 mask_parts.append(mx.ones((L, sk_lim), dtype=mx.bool_))
 
@@ -1533,39 +1880,53 @@ class HorizonMLACache:
                 if self._dec_c is None or self._dec_age >= self.refresh_interval:
                     q_abs = q_nope_abs_or_fn() if callable(q_nope_abs_or_fn) else q_nope_abs_or_fn
                     lc, lpe, _ = self.query_cold_with_mask(q_abs[0], q_pe[0])
+                    lpos = self._last_cold_pos
                     mx.eval(lc, lpe)
                     if self.refresh_interval > 1:
                         self._dec_c = lc
                         self._dec_pe = lpe
+                        self._dec_pos = lpos
                         self._dec_age = 1
                     else:
                         self._dec_c = None
                         self._dec_pe = None
+                        self._dec_pos = None
                         self._dec_age = 0
-                    c_l4, pe_l4 = lc, lpe
+                    c_l4, pe_l4, pos_l4 = lc, lpe, lpos
                 else:
                     self._dec_age += 1
-                    c_l4, pe_l4 = self._dec_c, self._dec_pe
+                    c_l4, pe_l4, pos_l4 = self._dec_c, self._dec_pe, self._dec_pos
                 if c_l4 is not None and int(c_l4.shape[0]) > 0:
                     c_parts.append(c_l4)
                     pe_parts.append(pe_l4)
+                    if return_positions:
+                        pos_parts.append(
+                            pos_l4
+                            if (pos_l4 is not None and int(pos_l4.shape[0]) == int(c_l4.shape[0]))
+                            else mx.arange(self.sink, self.sink + int(c_l4.shape[0]), dtype=mx.int32)
+                        )
             else:
                 q_abs = q_nope_abs_or_fn() if callable(q_nope_abs_or_fn) else q_nope_abs_or_fn
                 lc, lpe, cold_mask_np = self.query_cold_with_mask(q_abs[0], q_pe[0])
+                lpos = self._last_cold_pos
                 mx.eval(lc, lpe)
                 if int(lc.shape[0]) > 0:
                     c_parts.append(lc)
                     pe_parts.append(lpe)
+                    if return_positions:
+                        pos_parts.append(lpos)
                     if return_mask:
                         mask_parts.append(mx.array(cold_mask_np, dtype=mx.bool_))
                 # NEVER warm _dec_c on L > 1 (mirror torch_mla.py) so the next L == 1
                 # prompt[-1] step ALWAYS performs a fresh L4 lookup for its own query!
                 self._dec_c = None
                 self._dec_pe = None
+                self._dec_pos = None
                 self._dec_age = 0
         elif L > 1:
             self._dec_c = None
             self._dec_pe = None
+            self._dec_pos = None
             self._dec_age = 0
 
         # 3. L1_hot chronological window
@@ -1573,12 +1934,16 @@ class HorizonMLACache:
         if n_hot > 0:
             c_parts.append(self.hot_c)
             pe_parts.append(self.hot_pe)
+            if return_positions:
+                pos_parts.append(self.hot_pos)
             if return_mask and L > 1:
                 mask_parts.append(mx.ones((L, n_hot), dtype=mx.bool_))
 
         # 4. Current incoming tokens (strict lower-triangular causal mask for L > 1)
         c_parts.append(c_cur.astype(self.dtype))
         pe_parts.append(pe_cur.astype(self.dtype))
+        if return_positions:
+            pos_parts.append(mx.arange(self.offset, self.offset + L, dtype=mx.int32))
         if return_mask and L > 1:
             q_i = mx.arange(L, dtype=mx.int32)[:, None]
             k_i = mx.arange(L, dtype=mx.int32)[None, :]
@@ -1586,12 +1951,19 @@ class HorizonMLACache:
 
         K_c = c_parts[0] if len(c_parts) == 1 else mx.concatenate(c_parts, axis=0)
         K_pe = pe_parts[0] if len(pe_parts) == 1 else mx.concatenate(pe_parts, axis=0)
+        K_pos = (
+            (pos_parts[0] if len(pos_parts) == 1 else mx.concatenate(pos_parts, axis=0))
+            if return_positions
+            else None
+        )
         if not return_mask:
-            return K_c, K_pe
-        if L <= 1:
-            return K_c, K_pe, None
-        full_mask = mask_parts[0] if len(mask_parts) == 1 else mx.concatenate(mask_parts, axis=1)
-        return K_c, K_pe, full_mask[None, None, :, :]
+            return (K_c, K_pe, K_pos) if return_positions else (K_c, K_pe)
+        full_mask = (
+            None
+            if L <= 1
+            else (mask_parts[0] if len(mask_parts) == 1 else mx.concatenate(mask_parts, axis=1))[None, None, :, :]
+        )
+        return (K_c, K_pe, full_mask, K_pos) if return_positions else (K_c, K_pe, full_mask)
 
     def update_and_attend(
         self,
@@ -1728,15 +2100,44 @@ class HorizonMLACache:
             self._tail_cs[:new_rem] = blk["cs"][:new_rem]
             self._tail_ps[:new_rem] = blk["ps"][:new_rem]
             self._tail_pos[:new_rem] = blk["pos"][:new_rem]
+        old_nb = self._n_blocks
         self._n_blocks = new_nb
         self._tail_n = new_rem
         self._n_cold = new_n
-        if self._owns_fds and self._blk_fd >= 0 and self._box_fd >= 0:
-            try:
-                os.ftruncate(self._blk_fd, self._n_blocks * self._blk_bytes)
-                os.ftruncate(self._box_fd, self._n_blocks * self._box_bytes)
-            except Exception:
-                pass
+        if self._base_readonly:
+            if new_nb < self._base_n_blocks:
+                # Logically retract base blocks without ever mutating persisted O_RDONLY files!
+                self._base_n_blocks = new_nb
+                if self._delta_layer_cipher is not None:
+                    self._delta_layer_cipher.bump_epoch("blk", from_idx=0)
+                    self._delta_layer_cipher.bump_epoch("box", from_idx=0)
+                if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+                    try:
+                        os.ftruncate(self._delta_blk_fd, 0)
+                        os.ftruncate(self._delta_box_fd, 0)
+                    except Exception:
+                        pass
+            elif new_nb < old_nb:
+                rel_nb = new_nb - self._base_n_blocks
+                if self._delta_layer_cipher is not None:
+                    self._delta_layer_cipher.bump_epoch("blk", from_idx=rel_nb)
+                    self._delta_layer_cipher.bump_epoch("box", from_idx=rel_nb)
+                if self._delta_blk_fd >= 0 and self._delta_box_fd >= 0:
+                    try:
+                        os.ftruncate(self._delta_blk_fd, rel_nb * self._disk_blk_bytes)
+                        os.ftruncate(self._delta_box_fd, rel_nb * self._disk_box_bytes)
+                    except Exception:
+                        pass
+        else:
+            if self._layer_cipher is not None and new_nb < old_nb:
+                self._layer_cipher.bump_epoch("blk", from_idx=new_nb)
+                self._layer_cipher.bump_epoch("box", from_idx=new_nb)
+            if self._owns_fds and self._blk_fd >= 0 and self._box_fd >= 0:
+                try:
+                    os.ftruncate(self._blk_fd, self._n_blocks * self._disk_blk_bytes)
+                    os.ftruncate(self._box_fd, self._n_blocks * self._disk_box_bytes)
+                except Exception:
+                    pass
 
 
 def _extract_kv_b_weights(
@@ -1821,7 +2222,19 @@ class HorizonMLAAttention(nn.Module):
         use_l4 = (L == 1) or (cache._n_cold > 0)
         is_v3_path = hasattr(attn, "embed_q") and hasattr(attn, "unembed_out")
 
-        def _attend_slice(qn_s: mx.array, qp_s: mx.array, cc_s: mx.array, cp_s: mx.array, q_l4: bool) -> mx.array:
+        has_custom_mask = isinstance(mask, mx.array)
+        if mask is not None and not has_custom_mask and mask != "causal":
+            raise ValueError(f"HorizonMLAAttention received unsupported mask: {mask!r}")
+        total_k_all = offset + L
+
+        def _attend_slice(
+            qn_s: mx.array,
+            qp_s: mx.array,
+            cc_s: mx.array,
+            cp_s: mx.array,
+            q_l4: bool,
+            q_start: int,
+        ) -> mx.array:
             Ls = int(cc_s.shape[0])
             if is_v3_path:
                 q_abs_box: list[mx.array] = []
@@ -1831,9 +2244,18 @@ class HorizonMLAAttention(nn.Module):
                         q_abs_box.append(attn.embed_q(qn_s))
                     return q_abs_box[0]
 
-                K_c, K_pe, attn_mask = cache.fetch_active_latents(
-                    _get_q_abs_v3, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
-                )
+                if has_custom_mask:
+                    K_c, K_pe, attn_mask, K_pos = cache.fetch_active_latents(
+                        _get_q_abs_v3, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True, return_positions=True
+                    )
+                    eff_mask, any_valid = _combine_caller_mask_mlx(
+                        mask, attn_mask, K_pos, q_start=q_start, q_len=Ls, total_k=total_k_all, q_total=L
+                    )
+                else:
+                    K_c, K_pe, eff_mask = cache.fetch_active_latents(
+                        _get_q_abs_v3, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
+                    )
+                    any_valid = None
                 if Ls == 1:
                     q_abs = _get_q_abs_v3()
                     out_latent = mla_absorbed_attention(
@@ -1842,8 +2264,10 @@ class HorizonMLAAttention(nn.Module):
                         K_c[None, None, :, :],
                         K_pe[None, None, :, :],
                         scale=float(attn.scale),
-                        mask=None,
+                        mask=eff_mask,
                     )
+                    if any_valid is not None:
+                        out_latent = mx.where(any_valid, out_latent, mx.zeros_like(out_latent))
                     out_s = attn.unembed_out(out_latent.astype(act_dtype))
                 else:
                     kc_4 = K_c.astype(act_dtype)[None, None, :, :]
@@ -1853,8 +2277,10 @@ class HorizonMLAAttention(nn.Module):
                     keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
                     queries = mx.concatenate([qn_s, qp_s], axis=-1)
                     out_s = mx.fast.scaled_dot_product_attention(
-                        queries, keys, values, scale=float(attn.scale), mask=attn_mask
+                        queries, keys, values, scale=float(attn.scale), mask=eff_mask
                     )
+                    if any_valid is not None:
+                        out_s = mx.where(any_valid, out_s, mx.zeros_like(out_s))
             else:
                 def _get_q_abs_v2() -> mx.array:
                     w_uk, _ = _extract_kv_b_weights(
@@ -1862,9 +2288,18 @@ class HorizonMLAAttention(nn.Module):
                     )
                     return mx.matmul(qn_s.astype(w_uk.dtype), w_uk)
 
-                K_c, K_pe, attn_mask = cache.fetch_active_latents(
-                    _get_q_abs_v2, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
-                )
+                if has_custom_mask:
+                    K_c, K_pe, attn_mask, K_pos = cache.fetch_active_latents(
+                        _get_q_abs_v2, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True, return_positions=True
+                    )
+                    eff_mask, any_valid = _combine_caller_mask_mlx(
+                        mask, attn_mask, K_pos, q_start=q_start, q_len=Ls, total_k=total_k_all, q_total=L
+                    )
+                else:
+                    K_c, K_pe, eff_mask = cache.fetch_active_latents(
+                        _get_q_abs_v2, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
+                    )
+                    any_valid = None
                 P = int(K_c.shape[0])
                 kv_exp = attn.kv_b_proj(K_c.astype(act_dtype))
                 kv_exp = kv_exp.reshape(1, P, num_heads, qk_nope_head_dim + v_head_dim).transpose(0, 2, 1, 3)
@@ -1873,8 +2308,10 @@ class HorizonMLAAttention(nn.Module):
                 keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
                 queries = mx.concatenate([qn_s, qp_s], axis=-1)
                 out_s = mx.fast.scaled_dot_product_attention(
-                    queries, keys, values, scale=float(attn.scale), mask=attn_mask
+                    queries, keys, values, scale=float(attn.scale), mask=eff_mask
                 )
+                if any_valid is not None:
+                    out_s = mx.where(any_valid, out_s, mx.zeros_like(out_s))
             cache.update(cc_s, cp_s)
             return out_s
 
@@ -1884,11 +2321,11 @@ class HorizonMLAAttention(nn.Module):
             for s0 in range(0, L, 32):
                 s1 = min(s0 + 32, L)
                 out_parts.append(
-                    _attend_slice(q_nope[:, :, s0:s1, :], q_pe[:, :, s0:s1, :], c_cur[s0:s1], pe_cur[s0:s1], True)
+                    _attend_slice(q_nope[:, :, s0:s1, :], q_pe[:, :, s0:s1, :], c_cur[s0:s1], pe_cur[s0:s1], True, s0)
                 )
             out = mx.concatenate(out_parts, axis=2)
         else:
-            out = _attend_slice(q_nope, q_pe, c_cur, pe_cur, use_l4)
+            out = _attend_slice(q_nope, q_pe, c_cur, pe_cur, use_l4, 0)
 
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1).astype(act_dtype)
         return attn.o_proj(out)
@@ -1934,31 +2371,48 @@ def make_mla_horizonkv_cache(
     top_tokens: int = 384,
     k_per_query: int = 32,
     dtype: mx.Dtype = mx.bfloat16,
+    encrypt_l4: bool = False,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> list[HorizonMLACache]:
     """Create a per-layer list of `HorizonMLACache` objects for an MLA model."""
     caches: list[HorizonMLACache] = []
     base_dir = Path(disk_dir) if disk_dir is not None else None
-    for li, layer in enumerate(_get_layers(model)):
-        attn = getattr(layer, "self_attn", None)
-        orig = attn._orig if isinstance(attn, HorizonMLAAttention) else attn
-        d_c = int(getattr(orig, "kv_lora_rank", 512))
-        d_pe = int(getattr(orig, "qk_rope_head_dim", 64))
-        dp = (base_dir / f"L{li:02d}") if base_dir is not None else None
-        caches.append(
-            HorizonMLACache(
-                kv_lora_rank=d_c,
-                qk_rope_head_dim=d_pe,
-                sink=sink,
-                hot_window=hot_window,
-                disk_path=dp,
-                box_block_size=box_block_size,
-                box_top_blocks=box_top_blocks,
-                top_tokens=top_tokens,
-                k_per_query=k_per_query,
-                refresh_interval=refresh_interval,
-                dtype=dtype,
+    sc: Optional[Any] = None
+    if encrypt_l4 or encryption_key is not None:
+        from horizonkv.crypto import L4SessionCipher
+
+        sc = L4SessionCipher(master_key=encryption_key)
+    try:
+        for li, layer in enumerate(_get_layers(model)):
+            attn = getattr(layer, "self_attn", None)
+            orig = attn._orig if isinstance(attn, HorizonMLAAttention) else attn
+            d_c = int(getattr(orig, "kv_lora_rank", 512))
+            d_pe = int(getattr(orig, "qk_rope_head_dim", 64))
+            dp = (base_dir / f"L{li:02d}") if base_dir is not None else None
+            caches.append(
+                HorizonMLACache(
+                    kv_lora_rank=d_c,
+                    qk_rope_head_dim=d_pe,
+                    sink=sink,
+                    hot_window=hot_window,
+                    disk_path=dp,
+                    box_block_size=box_block_size,
+                    box_top_blocks=box_top_blocks,
+                    top_tokens=top_tokens,
+                    k_per_query=k_per_query,
+                    refresh_interval=refresh_interval,
+                    dtype=dtype,
+                    _session_cipher=sc,
+                    _layer_cipher=sc.for_layer(li) if sc is not None else None,
+                )
             )
-        )
+    except Exception:
+        for c in caches:
+            c.close()
+        raise
+    finally:
+        if sc is not None:
+            sc.release()
     return caches
 
 
@@ -2110,133 +2564,339 @@ def _build_mla_config_fingerprint(
     return struct
 
 
+def _canonical_mla_manifest_bytes(payload: dict[str, Any]) -> bytes:
+    clean = dict(payload)
+    enc = clean.get("encryption")
+    if isinstance(enc, dict):
+        enc_c = dict(enc)
+        enc_c.pop("manifest_mac_hex", None)
+        clean["encryption"] = enc_c
+    return json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _resolve_session_relpath(sdir: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `sdir` (blocks path traversal & external symlinks)."""
+    if not isinstance(rel_path, str) or not rel_path:
+        raise ValueError(f"Invalid empty session relative path: {rel_path!r}")
+    p_rel = Path(rel_path)
+    if p_rel.is_absolute():
+        raise ValueError(f"Refusing absolute path in session manifest: {rel_path!r}")
+    root = sdir.resolve()
+    target = (root / p_rel).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Session manifest path escapes session directory: {rel_path!r}") from exc
+    return target
+
+
+def _write_reencrypted_mla_files(
+    c: HorizonMLACache,
+    dst_blk: Path,
+    dst_box: Path,
+    dst_lc: Optional[Any],
+) -> tuple[int, int]:
+    """Stream `.mla.blk` + `.mla.box` across base+delta atomically into `dst_blk`/`dst_box`."""
+    dst_blk.parent.mkdir(parents=True, exist_ok=True)
+    dst_blk_sz = dst_lc.disk_record_bytes(c._blk_bytes) if dst_lc is not None else c._blk_bytes
+    dst_box_sz = dst_lc.disk_record_bytes(c._box_bytes) if dst_lc is not None else c._box_bytes
+    tmp_blk = dst_blk.with_name(f".{dst_blk.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    tmp_box = dst_box.with_name(f".{dst_box.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    out_blk = os.open(str(tmp_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    out_box = os.open(str(tmp_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    _enable_nocache(out_blk)
+    _enable_nocache(out_box)
+    try:
+        sub = 2048
+        for b0 in range(0, c._n_blocks, sub):
+            b1 = min(b0 + sub, c._n_blocks)
+            cnt = b1 - b0
+            raw_blk = c._pread_blk_range_plain(b0, cnt)
+            raw_box, _ = c._pread_box_range_plain(b0, cnt)
+            if dst_lc is not None:
+                enc_blk = dst_lc.encrypt_records("blk", b0, raw_blk, c._blk_bytes)
+                enc_box = dst_lc.encrypt_records("box", b0, raw_box, c._box_bytes)
+            else:
+                enc_blk, enc_box = raw_blk, raw_box
+            _pwrite_all(out_blk, enc_blk, b0 * dst_blk_sz)
+            _pwrite_all(out_box, enc_box, b0 * dst_box_sz)
+        _fsync_fd(out_blk)
+        _fsync_fd(out_box)
+        _drop_page_cache(out_blk, 0, 0)
+        _drop_page_cache(out_box, 0, 0)
+        os.close(out_blk)
+        os.close(out_box)
+        out_blk = -1
+        out_box = -1
+        os.replace(tmp_blk, dst_blk)
+        os.replace(tmp_box, dst_box)
+        _fsync_dir(dst_blk.parent)
+        return int(c._n_blocks * dst_blk_sz), int(c._n_blocks * dst_box_sz)
+    except Exception:
+        if out_blk >= 0:
+            os.close(out_blk)
+        if out_box >= 0:
+            os.close(out_box)
+        tmp_blk.unlink(missing_ok=True)
+        tmp_box.unlink(missing_ok=True)
+        raise
+
+
 def save_mla_session(
     caches: list[HorizonMLACache],
     session_dir: Path,
     *,
     model_fingerprint: Optional[dict[str, Any]] = None,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
 ) -> Path:
-    """Persist self-contained MLA NVMe L4 block/box files + lossless GPU L0/L1_hot + decode working set."""
+    """Persist self-contained MLA NVMe L4 block/box files + lossless GPU L0/L1_hot + decode working set.
+
+    Replacement saves into an existing session directory stage into an isolated immutable
+    `gen_<id>/` subdirectory before atomically replacing `meta.json`, so an interrupted overwrite
+    never mixes generations. All export reads use the caller's open file descriptors (never
+    reopening by path), and any in-place live writer is frozen read-only so subsequent rollback
+    cannot truncate persisted files.
+    """
     sdir = Path(session_dir)
     sdir.mkdir(parents=True, exist_ok=True)
-    nvme_dir = sdir / "nvme"
-    nvme_dir.mkdir(parents=True, exist_ok=True)
-    arrays: dict[str, np.ndarray] = {}
-    layers_meta: list[dict[str, Any]] = []
-
-    for li, c in enumerate(caches):
-        if not isinstance(c, HorizonMLACache):
-            layers_meta.append({"type": "other", "layer_idx": li})
-            continue
-        if not c.is_disk:
-            raise ValueError("save_mla_session requires disk-backed HorizonMLACache (disk_dir != None)")
-
-        # Flush & copy exact active prefix of .mla.blk/.mla.box into session_dir (100% self-contained!)
-        _fsync_fd(c._blk_fd)
-        _fsync_fd(c._box_fd)
-        rel_stem = f"nvme/L{li:02d}"
-        dst_blk = sdir / f"{rel_stem}.mla.blk"
-        dst_box = sdir / f"{rel_stem}.mla.box"
-        blk_nbytes = int(c._n_blocks * c._blk_bytes)
-        box_nbytes = int(c._n_blocks * c._box_bytes)
-        _copy_file_prefix_fsync(c._blk_file, dst_blk, blk_nbytes)
-        _copy_file_prefix_fsync(c._box_file, dst_box, box_nbytes)
-
-        sink_c_np, enc_sc = _mx_to_lossless_np(c.sink_c)
-        sink_pe_np, _ = _mx_to_lossless_np(c.sink_pe)
-        hot_c_np, _ = _mx_to_lossless_np(c.hot_c)
-        hot_pe_np, _ = _mx_to_lossless_np(c.hot_pe)
-
-        has_dec = bool(c._dec_c is not None and c._dec_pe is not None)
-        lm: dict[str, Any] = {
-            "type": "hkv_mla",
-            "layer_idx": li,
-            "d_c": int(c.d_c),
-            "d_pe": int(c.d_pe),
-            "sink": int(c.sink),
-            "hot_window": int(c.hot_window),
-            "box_block_size": int(c.box_block_size),
-            "box_top_blocks": int(c.box_top_blocks),
-            "top_tokens": int(c.top_tokens),
-            "k_per_query": int(c.k_per_query),
-            "expand_lo": int(c.expand_lo),
-            "expand_hi": int(c.expand_hi),
-            "max_l4_tokens": int(c.max_l4_tokens),
-            "refresh_interval": int(c.refresh_interval),
-            "dtype": _dtype_to_str(c.dtype),
-            "tensor_encoding": enc_sc,
-            "offset": int(c.offset),
-            "n_sink": int(c.n_sink),
-            "hot_start": int(c.hot_start),
-            "n_cold": int(c._n_cold),
-            "n_blocks": int(c._n_blocks),
-            "tail_n": int(c._tail_n),
-            "has_dec": has_dec,
-            "dec_age": int(c._dec_age),
-            "disk_relpath": rel_stem,
-            "disk_path": str(sdir / rel_stem),
-            "blk_bytes": blk_nbytes,
-            "box_bytes": box_nbytes,
-        }
-        arrays[f"L{li:02d}_sink_c"] = sink_c_np
-        arrays[f"L{li:02d}_sink_pe"] = sink_pe_np
-        arrays[f"L{li:02d}_hot_c"] = hot_c_np
-        arrays[f"L{li:02d}_hot_pe"] = hot_pe_np
-        arrays[f"L{li:02d}_hot_pos"] = np.array(c.hot_pos, dtype=np.int32)
-        if has_dec:
-            dec_c_np, _ = _mx_to_lossless_np(c._dec_c)
-            dec_pe_np, _ = _mx_to_lossless_np(c._dec_pe)
-            arrays[f"L{li:02d}_dec_c"] = dec_c_np
-            arrays[f"L{li:02d}_dec_pe"] = dec_pe_np
-        if c._tail_n > 0:
-            tn = c._tail_n
-            arrays[f"L{li:02d}_tail_c"] = c._tail_c[:tn].copy()
-            arrays[f"L{li:02d}_tail_pe"] = c._tail_pe[:tn].copy()
-            arrays[f"L{li:02d}_tail_cs"] = c._tail_cs[:tn].copy()
-            arrays[f"L{li:02d}_tail_ps"] = c._tail_ps[:tn].copy()
-            arrays[f"L{li:02d}_tail_pos"] = c._tail_pos[:tn].copy()
-        layers_meta.append(lm)
-
-    state_path = sdir / "state.npz"
-    tmp_state = sdir / f".state.npz.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-    try:
-        with open(tmp_state, "wb") as f_npz:
-            np.savez(f_npz, **arrays)
-            f_npz.flush()
-            os.fsync(f_npz.fileno())
-        os.replace(tmp_state, state_path)
-        _fsync_dir(sdir)
-    except Exception:
-        try:
-            tmp_state.unlink(missing_ok=True)
-        except Exception:
-            pass
-        raise
-
-    fingerprint = _build_mla_config_fingerprint(layers_meta, model_fingerprint=model_fingerprint)
-    meta_payload = {
-        "version": 2,
-        "family": "mla",
-        "self_contained": True,
-        "config_fingerprint": fingerprint,
-        "layers": layers_meta,
-    }
     meta_path = sdir / "meta.json"
-    tmp_meta = sdir / f".meta.json.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+
+    mla_caches = [c for c in caches if isinstance(c, HorizonMLACache)]
+    if mla_caches:
+        offsets = {int(c.offset) for c in mla_caches}
+        if len(offsets) > 1:
+            raise ValueError(
+                f"Refusing to save inconsistent MLA session: layer offsets disagree ({sorted(offsets)})."
+            )
+
+    # Whenever replacing an existing saved session, isolate the entire new generation in a fresh
+    # subdirectory so any failure leaves the prior generation 100% untouched!
+    gen_prefix: Optional[str] = f"gen_{uuid.uuid4().hex[:8]}" if meta_path.exists() else None
+    gen_root = (sdir / gen_prefix) if gen_prefix is not None else sdir
+    nvme_dir = gen_root / "nvme"
+    nvme_dir.mkdir(parents=True, exist_ok=True)
+
+    any_enc = any(c.encrypt_l4 for c in mla_caches)
+    save_cipher: Optional[Any] = None
+    owns_save_cipher = False
+    if encryption_key is not None:
+        from horizonkv.crypto import L4SessionCipher
+
+        save_cipher = L4SessionCipher(master_key=encryption_key, ephemeral=False)
+        owns_save_cipher = True
+    elif any_enc:
+        first_sc = next((c._session_cipher for c in mla_caches if c._session_cipher is not None), None)
+        if first_sc is None:
+            raise RuntimeError("Encrypted MLA cache has already been closed / crypto-shredded.")
+        save_cipher = first_sc.spawn_resalted()
+        owns_save_cipher = True
+
+    committed = False
     try:
-        with open(tmp_meta, "w", encoding="utf-8") as f_meta:
-            json.dump(meta_payload, f_meta, indent=2)
-            f_meta.flush()
-            os.fsync(f_meta.fileno())
-        os.replace(tmp_meta, meta_path)
-        _fsync_dir(sdir)
-    except Exception:
+        arrays: dict[str, np.ndarray] = {}
+        layers_meta: list[dict[str, Any]] = []
+        freeze_after_commit: list[HorizonMLACache] = []
+
+        for li, c in enumerate(caches):
+            if not isinstance(c, HorizonMLACache):
+                layers_meta.append({"type": "other", "layer_idx": li})
+                continue
+            if not c.is_disk:
+                raise ValueError("save_mla_session requires disk-backed HorizonMLACache (disk_dir != None)")
+
+            if not c._base_readonly:
+                _fsync_fd(c._blk_fd)
+                _fsync_fd(c._box_fd)
+            if c._delta_blk_fd >= 0:
+                _fsync_fd(c._delta_blk_fd)
+            if c._delta_box_fd >= 0:
+                _fsync_fd(c._delta_box_fd)
+            rel_stem = f"{gen_prefix}/nvme/L{li:02d}" if gen_prefix is not None else f"nvme/L{li:02d}"
+            dst_blk = sdir / f"{rel_stem}.mla.blk"
+            dst_box = sdir / f"{rel_stem}.mla.box"
+            # Always stream from pinned open FDs (NEVER reopen c._blk_file by path!) so concurrent
+            # directory replacement cannot splice another session's cold blocks into this export!
+            if save_cipher is not None:
+                dst_lc = save_cipher.for_layer(li)
+                blk_nbytes, box_nbytes = _write_reencrypted_mla_files(c, dst_blk, dst_box, dst_lc)
+                crypto_state: Optional[dict[str, Any]] = dst_lc.export_state()
+            else:
+                blk_nbytes, box_nbytes = _write_reencrypted_mla_files(c, dst_blk, dst_box, None)
+                crypto_state = None
+            # Guard against in-place save data loss & live rollback: freeze writer to O_RDONLY base!
+            try:
+                if (
+                    (c._blk_file is not None and c._blk_file.resolve() == dst_blk.resolve())
+                    or (c._box_file is not None and c._box_file.resolve() == dst_box.resolve())
+                ):
+                    c._unlink_on_close = False
+                    freeze_after_commit.append(c)
+            except Exception:
+                pass
+
+            sink_c_np, enc_sc = _mx_to_lossless_np(c.sink_c)
+            sink_pe_np, _ = _mx_to_lossless_np(c.sink_pe)
+            hot_c_np, _ = _mx_to_lossless_np(c.hot_c)
+            hot_pe_np, _ = _mx_to_lossless_np(c.hot_pe)
+
+            has_dec = bool(c._dec_c is not None and c._dec_pe is not None)
+            lm: dict[str, Any] = {
+                "type": "hkv_mla",
+                "layer_idx": li,
+                "d_c": int(c.d_c),
+                "d_pe": int(c.d_pe),
+                "sink": int(c.sink),
+                "hot_window": int(c.hot_window),
+                "box_block_size": int(c.box_block_size),
+                "box_top_blocks": int(c.box_top_blocks),
+                "top_tokens": int(c.top_tokens),
+                "k_per_query": int(c.k_per_query),
+                "expand_lo": int(c.expand_lo),
+                "expand_hi": int(c.expand_hi),
+                "max_l4_tokens": int(c.max_l4_tokens),
+                "refresh_interval": int(c.refresh_interval),
+                "dtype": _dtype_to_str(c.dtype),
+                "tensor_encoding": enc_sc,
+                "offset": int(c.offset),
+                "n_sink": int(c.n_sink),
+                "hot_start": int(c.hot_start),
+                "n_cold": int(c._n_cold),
+                "n_blocks": int(c._n_blocks),
+                "tail_n": int(c._tail_n),
+                "has_dec": has_dec,
+                "dec_age": int(c._dec_age),
+                "disk_relpath": rel_stem,
+                "blk_bytes": blk_nbytes,
+                "box_bytes": box_nbytes,
+            }
+            if crypto_state is not None:
+                lm["crypto_state"] = crypto_state
+            arrays[f"L{li:02d}_sink_c"] = sink_c_np
+            arrays[f"L{li:02d}_sink_pe"] = sink_pe_np
+            arrays[f"L{li:02d}_hot_c"] = hot_c_np
+            arrays[f"L{li:02d}_hot_pe"] = hot_pe_np
+            arrays[f"L{li:02d}_hot_pos"] = np.array(c.hot_pos, dtype=np.int32)
+            if has_dec:
+                dec_c_np, _ = _mx_to_lossless_np(c._dec_c)
+                dec_pe_np, _ = _mx_to_lossless_np(c._dec_pe)
+                arrays[f"L{li:02d}_dec_c"] = dec_c_np
+                arrays[f"L{li:02d}_dec_pe"] = dec_pe_np
+            if c._tail_n > 0:
+                tn = c._tail_n
+                arrays[f"L{li:02d}_tail_c"] = c._tail_c[:tn].copy()
+                arrays[f"L{li:02d}_tail_pe"] = c._tail_pe[:tn].copy()
+                arrays[f"L{li:02d}_tail_cs"] = c._tail_cs[:tn].copy()
+                arrays[f"L{li:02d}_tail_ps"] = c._tail_ps[:tn].copy()
+                arrays[f"L{li:02d}_tail_pos"] = c._tail_pos[:tn].copy()
+            layers_meta.append(lm)
+
+        state_save_id: Optional[str] = None
+        state_sha256: Optional[str] = None
+        if save_cipher is not None:
+            state_name = "state.npz.enc"
+            state_file = f"{gen_prefix}/{state_name}" if gen_prefix is not None else state_name
+            buf = io.BytesIO()
+            np.savez(buf, **arrays)
+            state_save_id = os.urandom(16).hex()
+            enc_state = save_cipher.encrypt_blob(
+                "state_npz", buf.getvalue(), context=state_save_id.encode("ascii")
+            )
+            state_sha256 = hashlib.sha256(enc_state).hexdigest()
+            state_path = sdir / state_file
+            tmp_state = state_path.with_name(f".{state_name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+            try:
+                fd_s = os.open(str(tmp_state), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                try:
+                    mv_s = memoryview(enc_state)
+                    w_s = 0
+                    while w_s < len(mv_s):
+                        nw = os.write(fd_s, mv_s[w_s:])
+                        if nw <= 0:
+                            raise OSError(f"Short write to {tmp_state}")
+                        w_s += nw
+                    os.fsync(fd_s)
+                finally:
+                    os.close(fd_s)
+                os.replace(tmp_state, state_path)
+                _fsync_dir(state_path.parent)
+            except Exception:
+                tmp_state.unlink(missing_ok=True)
+                raise
+        else:
+            state_name = "state.npz"
+            state_file = f"{gen_prefix}/{state_name}" if gen_prefix is not None else state_name
+            state_path = sdir / state_file
+            tmp_state = state_path.with_name(f".state.npz.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+            try:
+                with open(tmp_state, "wb") as f_npz:
+                    np.savez(f_npz, **arrays)
+                    f_npz.flush()
+                    os.fsync(f_npz.fileno())
+                os.replace(tmp_state, state_path)
+                _fsync_dir(state_path.parent)
+            except Exception:
+                try:
+                    tmp_state.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+        fingerprint = _build_mla_config_fingerprint(layers_meta, model_fingerprint=model_fingerprint)
+        meta_payload: dict[str, Any] = {
+            "version": 2,
+            "family": "mla",
+            "self_contained": True,
+            "state_file": state_file,
+            "config_fingerprint": fingerprint,
+            "layers": layers_meta,
+        }
+        if state_save_id is not None:
+            meta_payload["state_save_id"] = state_save_id
+        if state_sha256 is not None:
+            meta_payload["state_sha256"] = state_sha256
+        if save_cipher is not None:
+            enc_meta = save_cipher.make_metadata()
+            meta_payload["encryption"] = enc_meta
+            enc_meta["manifest_mac_hex"] = save_cipher.sign_manifest(
+                _canonical_mla_manifest_bytes(meta_payload)
+            )
+        tmp_meta = sdir / f".meta.json.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         try:
-            tmp_meta.unlink(missing_ok=True)
+            with open(tmp_meta, "w", encoding="utf-8") as f_meta:
+                json.dump(meta_payload, f_meta, indent=2)
+                f_meta.flush()
+                os.fsync(f_meta.fileno())
+            os.replace(tmp_meta, meta_path)
+            _fsync_dir(sdir)
+            committed = True
         except Exception:
-            pass
+            try:
+                tmp_meta.unlink(missing_ok=True)
+            except Exception:
+                pass
+            raise
+
+        # Freeze any live writer that saved in-place so future truncate()/append() cannot mutate saved files!
+        for c in freeze_after_commit:
+            if not c._base_readonly:
+                if c._blk_fd >= 0:
+                    os.close(c._blk_fd)
+                    c._blk_fd = os.open(str(c._blk_file), os.O_RDONLY)
+                    _enable_nocache(c._blk_fd)
+                if c._box_fd >= 0:
+                    os.close(c._box_fd)
+                    c._box_fd = os.open(str(c._box_file), os.O_RDONLY)
+                    _enable_nocache(c._box_fd)
+                c._base_readonly = True
+                c._base_n_blocks = c._n_blocks
+        return sdir
+    except Exception:
+        if (not committed) and gen_prefix is not None:
+            shutil.rmtree(gen_root, ignore_errors=True)
         raise
-    return sdir
+    finally:
+        if owns_save_cipher and save_cipher is not None:
+            save_cipher.release()
 
 
 def load_mla_session(
@@ -2244,47 +2904,98 @@ def load_mla_session(
     refresh_interval: Optional[int] = None,
     *,
     expected_fingerprint: Optional[dict[str, Any]] = None,
+    encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    require_encryption: bool = False,
 ) -> list[HorizonMLACache]:
-    """Re-open a persisted self-contained MLA NVMe L4 session with lossless state & mid-decode parity."""
+    """Re-open a persisted self-contained MLA NVMe L4 session immutably (O_RDONLY base + ephemeral delta)."""
     sdir = Path(session_dir)
     meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
-    if expected_fingerprint is not None:
-        saved_fp = meta.get("config_fingerprint", {})
-        if isinstance(expected_fingerprint, dict):
-            if "sha256" in expected_fingerprint:
-                if saved_fp.get("sha256") != expected_fingerprint["sha256"]:
-                    raise ValueError(
-                        f"MLA session fingerprint mismatch: expected {expected_fingerprint['sha256']!r}, "
-                        f"got {saved_fp.get('sha256')!r}"
-                    )
-            else:
-                saved_model = saved_fp.get("model", {})
-                for k, v in expected_fingerprint.items():
-                    actual = saved_fp.get(k, saved_model.get(k))
-                    if actual != v:
-                        raise ValueError(
-                            f"MLA session fingerprint mismatch on {k!r}: expected {v!r}, got {actual!r}"
-                        )
+    enc_meta = meta.get("encryption")
+    sc: Optional[Any] = None
+    if enc_meta is not None:
+        from horizonkv.crypto import L4IntegrityError, L4SessionCipher
 
-    npz = np.load(sdir / "state.npz")
+        if encryption_key is None:
+            raise L4IntegrityError(
+                f"MLA session in {sdir} is AES-256-GCM encrypted; pass `encryption_key=...` to load_mla_session()."
+            )
+        sc = L4SessionCipher.from_metadata(enc_meta, encryption_key)
+    elif encryption_key is not None or require_encryption:
+        from horizonkv.crypto import L4IntegrityError
+
+        raise L4IntegrityError(
+            f"MLA session in {sdir} is unencrypted; refusing downgrade "
+            "(encryption_key supplied or require_encryption=True)."
+        )
+
+    npz = None
     caches: list[HorizonMLACache] = []
-
     try:
+        if sc is not None:
+            sc.verify_manifest(_canonical_mla_manifest_bytes(meta), enc_meta.get("manifest_mac_hex", ""))
+
+        if expected_fingerprint is not None:
+            saved_fp = meta.get("config_fingerprint", {})
+            if isinstance(expected_fingerprint, dict):
+                if "sha256" in expected_fingerprint:
+                    if saved_fp.get("sha256") != expected_fingerprint["sha256"]:
+                        raise ValueError(
+                            f"MLA session fingerprint mismatch: expected {expected_fingerprint['sha256']!r}, "
+                            f"got {saved_fp.get('sha256')!r}"
+                        )
+                else:
+                    saved_model = saved_fp.get("model", {})
+                    for k, v in expected_fingerprint.items():
+                        actual = saved_fp.get(k, saved_model.get(k))
+                        if actual != v:
+                            raise ValueError(
+                                f"MLA session fingerprint mismatch on {k!r}: expected {v!r}, got {actual!r}"
+                            )
+
+        mla_layer_offsets = {int(lm["offset"]) for lm in meta["layers"] if lm.get("type") == "hkv_mla"}
+        if len(mla_layer_offsets) > 1:
+            raise ValueError(
+                f"Refusing to load inconsistent MLA session in {sdir}: layer offsets disagree ({sorted(mla_layer_offsets)})."
+            )
+
+        state_file = str(meta.get("state_file", "state.npz.enc" if sc is not None else "state.npz"))
+        state_path = _resolve_session_relpath(sdir, state_file)
+        if sc is not None:
+            from horizonkv.crypto import L4IntegrityError
+
+            raw_enc_npz = state_path.read_bytes()
+            exp_sha = meta.get("state_sha256")
+            if exp_sha is not None:
+                if not hmac.compare_digest(hashlib.sha256(raw_enc_npz).hexdigest(), str(exp_sha)):
+                    raise L4IntegrityError(
+                        f"MLA state blob SHA-256 mismatch for {state_file!r} (possible swap or tampering)."
+                    )
+            sid = meta.get("state_save_id")
+            raw_npz = sc.decrypt_blob(
+                "state_npz", raw_enc_npz, context=str(sid).encode("ascii") if sid else b""
+            )
+            npz = np.load(io.BytesIO(raw_npz))
+        else:
+            npz = np.load(state_path)
+
         for lm in meta["layers"]:
             li = int(lm["layer_idx"])
             if lm["type"] != "hkv_mla":
                 caches.append(None)  # type: ignore[arg-type]
                 continue
-            dp = (sdir / lm["disk_relpath"]) if "disk_relpath" in lm else Path(lm["disk_path"])
+            if "disk_relpath" not in lm:
+                raise ValueError(f"MLA session manifest layer {li} missing required 'disk_relpath'.")
+            dp = _resolve_session_relpath(sdir, str(lm["disk_relpath"]))
             ri = int(lm["refresh_interval"]) if refresh_interval is None else int(refresh_interval)
             dt = _str_to_dtype(str(lm.get("dtype", "bfloat16")))
             enc = lm.get("tensor_encoding")
+            lc = sc.for_layer(li) if sc is not None else None
             c = HorizonMLACache(
                 kv_lora_rank=int(lm["d_c"]),
                 qk_rope_head_dim=int(lm["d_pe"]),
                 sink=int(lm["sink"]),
                 hot_window=int(lm["hot_window"]),
-                disk_path=None,  # attach existing fds without O_TRUNC
+                disk_path=None,  # attach existing fds O_RDONLY without O_TRUNC
                 box_block_size=int(lm["box_block_size"]),
                 box_top_blocks=int(lm["box_top_blocks"]),
                 top_tokens=int(lm["top_tokens"]),
@@ -2295,27 +3006,46 @@ def load_mla_session(
                 refresh_interval=ri,
                 dtype=dt,
                 unlink_on_close=False,
+                _session_cipher=sc,
+                _layer_cipher=lc,
             )
+            caches.append(c)
+            if c._layer_cipher is not None and lm.get("crypto_state"):
+                c._layer_cipher.restore_state(lm.get("crypto_state"))
             _ensure_nofile(4096)
             c.disk_path = dp
             c._blk_file = Path(f"{dp}.mla.blk")
             c._box_file = Path(f"{dp}.mla.box")
             n_blks = int(lm["n_blocks"])
-            need_blk_bytes = n_blks * c._blk_bytes
-            need_box_bytes = n_blks * c._box_bytes
+            need_blk_bytes = n_blks * c._disk_blk_bytes
+            need_box_bytes = n_blks * c._disk_box_bytes
             if not c._blk_file.exists() or not c._box_file.exists():
-                raise FileNotFoundError(f"Missing persisted MLA NVMe files for layer {li} at {dp}")
+                msg = f"Missing persisted MLA NVMe files for layer {li} at {dp}"
+                if c._layer_cipher is not None:
+                    from horizonkv.crypto import L4IntegrityError
+
+                    raise L4IntegrityError(msg)
+                raise FileNotFoundError(msg)
             if c._blk_file.stat().st_size < need_blk_bytes or c._box_file.stat().st_size < need_box_bytes:
-                raise ValueError(
+                msg = (
                     f"Corrupt/truncated MLA NVMe files for layer {li}: "
                     f"blk={c._blk_file.stat().st_size} (need {need_blk_bytes}), "
                     f"box={c._box_file.stat().st_size} (need {need_box_bytes})"
                 )
-            c._blk_fd = os.open(str(c._blk_file), os.O_RDWR)
-            c._box_fd = os.open(str(c._box_file), os.O_RDWR)
+                if c._layer_cipher is not None:
+                    from horizonkv.crypto import L4IntegrityError
+
+                    raise L4IntegrityError(msg)
+                raise ValueError(msg)
+            # Open persisted base files strictly O_RDONLY so snapshots stay immutable and concurrent
+            # resumes NEVER reuse saved GCM nonces (spills route to isolated ephemeral-key delta files)!
+            c._blk_fd = os.open(str(c._blk_file), os.O_RDONLY)
+            c._box_fd = os.open(str(c._box_file), os.O_RDONLY)
             _enable_nocache(c._blk_fd)
             _enable_nocache(c._box_fd)
             c._owns_fds = True
+            c._base_readonly = True
+            c._base_n_blocks = n_blks
             B, dc, dpe = c.box_block_size, c.d_c, c.d_pe
             c._tail_c = np.empty((B, dc), dtype=np.int8)
             c._tail_pe = np.empty((B, dpe), dtype=np.int8)
@@ -2352,7 +3082,6 @@ def load_mla_session(
                 c._tail_cs[:tn] = npz[f"L{li:02d}_tail_cs"]
                 c._tail_ps[:tn] = npz[f"L{li:02d}_tail_ps"]
                 c._tail_pos[:tn] = npz[f"L{li:02d}_tail_pos"]
-            caches.append(c)
     except Exception:
         for opened in caches:
             if opened is not None:
@@ -2362,5 +3091,8 @@ def load_mla_session(
                     pass
         raise
     finally:
-        npz.close()
+        if npz is not None:
+            npz.close()
+        if sc is not None:
+            sc.release()
     return caches

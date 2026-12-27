@@ -1340,3 +1340,457 @@ def test_torch_mla_quant_floor_higham_margin_top_tokens_immutable_and_0layer(tmp
             assert float((o_a[:, 1:] - o_b[:, 1:]).abs().max().item()) == 0.0
     finally:
         c_tile.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. v0.3.0 Breakthrough A: Staggered Refresh Phases + Double-Buffered Async
+#    NVMe Prefetch + Lifecycle Drain Safety (close / truncate / save_session)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("async_prefetch", [True, False])
+def test_staggered_refresh_phase_distribution_8_layers(tmp_path: Path, async_prefetch: bool):
+    """Verify staggered per-layer refresh phases across an 8-layer TorchHorizonMLASession
+    with refresh_interval=8 so at most 1 layer refreshes on any steady-state decode step
+    (and <= ceil(num_layers / refresh_interval) when num_layers > refresh_interval)."""
+    torch.manual_seed(2026)
+
+    # Check phase assignment formulas for <, ==, and > refresh_interval
+    with TorchHorizonMLASession(num_layers=4, kv_lora_rank=32, qk_rope_head_dim=16, refresh_interval=16) as s4:
+        assert [l.refresh_phase for l in s4] == [0, 4, 8, 12]
+        assert s4.stats()["refresh_phase"] == [0, 4, 8, 12]
+    with TorchHorizonMLASession(num_layers=20, kv_lora_rank=32, qk_rope_head_dim=16, refresh_interval=8) as s20:
+        phases_20 = [l.refresh_phase for l in s20]
+        assert phases_20 == [li % 8 for li in range(20)]
+        counts = [phases_20.count(p) for p in range(8)]
+        assert max(counts) <= math.ceil(20 / 8)
+
+    d_c, d_pe, H = 64, 16, 4
+    n_layers, ri = 8, 8
+    sdir = tmp_path / f"stagger8_async_{int(async_prefetch)}"
+    sess = TorchHorizonMLASession(
+        num_layers=n_layers,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=8,
+        hot_window=16,
+        device="cpu",
+        dtype=torch.float32,
+        disk_dir=sdir,
+        box_block_size=16,
+        box_top_blocks=8,
+        k_per_query=4,
+        top_tokens=32,
+        max_l4_tokens=64,
+        refresh_interval=ri,
+        async_prefetch=async_prefetch,
+        unlink_on_close=False,
+    )
+    try:
+        assert [layer.refresh_phase for layer in sess] == list(range(8))
+        assert sess.stats()["refresh_phase"] == list(range(8))
+        assert sess.stats()["async_prefetch"] is async_prefetch
+
+        # Populate cold NVMe blocks across all 8 layers (128 tokens -> 104 cold = 6 blocks + 8 tail)
+        for li in range(n_layers):
+            sess[li].update(torch.randn((128, d_c)), torch.randn((128, d_pe)))
+            assert sess[li].n_cold == 104
+
+        q_abs = torch.randn((H, 1, d_c))
+        q_pe = torch.randn((H, 1, d_pe))
+        c_one = torch.randn((1, d_c))
+        pe_one = torch.randn((1, d_pe))
+
+        # Step 0: initial cold working-set fill across all layers
+        for layer in sess:
+            layer.fetch_active_latents(q_abs, q_pe, c_one, pe_one, query_l4=True)
+            layer.update(c_one, pe_one)
+
+        # Steady-state steps 1..24 (3 full refresh cycles): EXACTLY 1 layer refreshes per step!
+        refreshed_layer_per_step: list[list[int]] = []
+        for _step in range(1, 25):
+            before = [layer._refresh_count for layer in sess]
+            for layer in sess:
+                layer.fetch_active_latents(q_abs, q_pe, c_one, pe_one, query_l4=True)
+                layer.update(c_one, pe_one)
+            refreshed = [li for li, layer in enumerate(sess) if layer._refresh_count > before[li]]
+            assert len(refreshed) <= 1, f"Staggered 8L/RI=8 refreshed {len(refreshed)} layers in one step: {refreshed}"
+            assert len(refreshed) == 1
+            refreshed_layer_per_step.append(refreshed)
+
+        # Every 8-step window refreshes each of the 8 layers exactly once!
+        for cycle in range(3):
+            window_layers = [r[0] for r in refreshed_layer_per_step[cycle * 8 : (cycle + 1) * 8]]
+            assert sorted(window_layers) == list(range(8))
+
+        st = sess.stats()
+        assert st["refresh_phase"] == list(range(8))
+        if async_prefetch:
+            assert st["async_prefetch_hits"] == 24
+            assert st["async_prefetch_wait_ms"] >= 0.0
+        else:
+            assert st["async_prefetch_hits"] == 0
+            assert st["sync_refresh_count"] == 8 + 24
+
+        # Persist mid-decode and verify resumed session preserves staggered 1-layer/step cadence
+        sess.save_session(sdir)
+    finally:
+        sess.close()
+
+    with TorchHorizonMLASession.load_session(sdir, device="cpu") as resumed:
+        assert [layer.refresh_phase for layer in resumed] == list(range(8))
+        assert resumed.stats()["async_prefetch"] is async_prefetch
+        q_abs = torch.randn((H, 1, d_c))
+        q_pe = torch.randn((H, 1, d_pe))
+        c_one = torch.randn((1, d_c))
+        pe_one = torch.randn((1, d_pe))
+        seen_after_resume: list[int] = []
+        for _ in range(8):
+            before = [layer._refresh_count for layer in resumed]
+            for layer in resumed:
+                layer.fetch_active_latents(q_abs, q_pe, c_one, pe_one, query_l4=True)
+                layer.update(c_one, pe_one)
+            refreshed = [li for li, layer in enumerate(resumed) if layer._refresh_count > before[li]]
+            assert len(refreshed) == 1
+            seen_after_resume.append(refreshed[0])
+        assert sorted(seen_after_resume) == list(range(8))
+
+
+@pytest.mark.parametrize("use_disk", [True, False])
+def test_async_prefetch_hits_needle_recall_and_causality(tmp_path: Path, use_disk: bool):
+    """Verify async double-buffered prefetch hits (> 0), exact planted-needle & cross-block
+    [-1..+4] recall after async refresh handoff, concurrent update() across B=16 spill
+    boundaries, and strict multi-query causality (prefix_delta == 0.0)."""
+    torch.manual_seed(404)
+    d_c, d_pe, H = 128, 32, 4
+    sink, hot_window, B = 16, 64, 16
+    T = 1024  # 16 sink + 64 hot + 944 cold (= 59 full B=16 blocks)
+
+    # Plant 3 needles including B=16 block boundaries (cold_idx % 16 == 15 and 0)
+    needle_pos = [
+        sink + 10 * B + 15,  # pos 191: +1..+4 crosses into block 11
+        sink + 30 * B + 15,  # pos 511: +1..+4 crosses into block 31
+        sink + 48 * B + 0,   # pos 784: -1 crosses into block 47
+    ]
+    needle_c = F.normalize(torch.randn((3, d_c)), dim=-1) * math.sqrt(d_c)
+    needle_pe = F.normalize(torch.randn((3, d_pe)), dim=-1) * math.sqrt(d_pe)
+
+    c_stream = torch.randn((T, d_c), dtype=torch.float32)
+    pe_stream = torch.randn((T, d_pe), dtype=torch.float32)
+    for ni, pos in enumerate(needle_pos):
+        c_stream[pos] = needle_c[ni] * 1.6
+        pe_stream[pos] = needle_pe[ni] * 1.6
+
+    def _make_q(ni: int) -> tuple[torch.Tensor, torch.Tensor]:
+        qa = F.normalize(torch.randn((H, 1, d_c)), dim=-1) * math.sqrt(d_c)
+        qp = F.normalize(torch.randn((H, 1, d_pe)), dim=-1) * math.sqrt(d_pe)
+        qa[0, 0] = needle_c[ni]
+        qp[0, 0] = needle_pe[ni]
+        return qa.to(torch.bfloat16), qp.to(torch.bfloat16)
+
+    attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+    with TorchHorizonMLACache(
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=sink,
+        hot_window=hot_window,
+        device="cpu",
+        dtype=torch.bfloat16,
+        disk_path=(tmp_path / "async_needle") if use_disk else None,
+        box_block_size=B,
+        box_top_blocks=16,
+        k_per_query=8,
+        top_tokens=64,
+        expand_lo=-1,
+        expand_hi=4,
+        max_l4_tokens=256,
+        refresh_interval=4,
+        refresh_phase=0,
+        async_prefetch=True,
+    ) as cache:
+        cache.update(c_stream, pe_stream)
+
+        qa0, qp0 = _make_q(0)
+        qa1, qp1 = _make_q(1)
+        qa2, qp2 = _make_q(2)
+
+        # Step 0: initial cold fill targeting needle 0
+        c_one = torch.randn((1, d_c), dtype=torch.bfloat16)
+        pe_one = torch.randn((1, d_pe), dtype=torch.bfloat16)
+        _, _, pos0 = cache.fetch_active_latents(qa0, qp0, c_one, pe_one, return_positions=True)
+        assert set(range(needle_pos[0] - 1, needle_pos[0] + 5)).issubset(set(pos0.tolist()))
+        cache.update(c_one, pe_one)
+
+        # Steps 1, 2, 3: reuse needle 0 working set while feeding needle 1 query;
+        # step 3 hits _dec_age == 4 == refresh_interval and submits 1-step-ahead prefetch for needle 1!
+        for step in (1, 2, 3):
+            c_s = torch.randn((1, d_c), dtype=torch.bfloat16)
+            pe_s = torch.randn((1, d_pe), dtype=torch.bfloat16)
+            cache.fetch_active_latents(qa1, qp1, c_s, pe_s, return_positions=True)
+            if step < 3:
+                assert cache._pending_prefetch is None
+            else:
+                assert cache._pending_prefetch is not None
+            # Concurrent update() right after submit (must NOT corrupt or block-race!)
+            cache.update(c_s, pe_s)
+
+        # Step 4: consumes async prefetch for needle 1 -> exact cross-block span & cosine > 0.99!
+        c4 = torch.randn((1, d_c), dtype=torch.bfloat16)
+        pe4 = torch.randn((1, d_pe), dtype=torch.bfloat16)
+        K_c, K_pe, K_pos = cache.fetch_active_latents(qa1, qp1, c4, pe4, return_positions=True)
+        assert cache.stats()["async_prefetch_hits"] == 1
+        assert cache.stats()["async_prefetch_wait_ms"] >= 0.0
+        assert cache.stats()["refresh_phase"] == 0
+        assert cache.last_query_stats["async_prefetch"] == 1
+        pos_list = K_pos.tolist()
+        assert len(pos_list) == len(set(pos_list)), "Duplicate positions after async refresh handoff!"
+        assert set(range(needle_pos[1] - 1, needle_pos[1] + 5)).issubset(set(pos_list))
+        out1 = torch_mla_absorbed_attention(qa1, qp1, K_c, K_pe, scale=attn_scale)
+        cos1 = float(F.cosine_similarity(out1[0, 0].float().unsqueeze(0), needle_c[1].unsqueeze(0)).item())
+        assert cos1 > 0.99, f"Async-prefetched needle 1 cosine too low: {cos1}"
+        cache.update(c4, pe4)
+
+        # Run across another full refresh cycle (also crossing a B=16 block spill!) targeting needle 2
+        for _ in range(15):
+            c_s = torch.randn((1, d_c), dtype=torch.bfloat16)
+            pe_s = torch.randn((1, d_pe), dtype=torch.bfloat16)
+            K_c2, K_pe2, K_pos2 = cache.fetch_active_latents(qa2, qp2, c_s, pe_s, return_positions=True)
+            cache.update(c_s, pe_s)
+        assert cache.stats()["async_prefetch_hits"] >= 4
+        assert set(range(needle_pos[2] - 1, needle_pos[2] + 5)).issubset(set(K_pos2.tolist()))
+        out2 = torch_mla_absorbed_attention(qa2, qp2, K_c2, K_pe2, scale=attn_scale)
+        cos2 = float(F.cosine_similarity(out2[0, 0].float().unsqueeze(0), needle_c[2].unsqueeze(0)).item())
+        assert cos2 > 0.99, f"Async-prefetched needle 2 cosine too low: {cos2}"
+
+        # Strict tier disjointness across entire cache
+        tiers = cache.all_tier_positions()
+        assert len(tiers["L0"] & tiers["L1_hot"]) == 0
+        assert len(tiers["L0"] & tiers["L4"]) == 0
+        assert len(tiers["L1_hot"] & tiers["L4"]) == 0
+        assert (tiers["L0"] | tiers["L1_hot"] | tiers["L4"]) == set(range(cache.offset))
+
+    # Strict causality (prefix_delta == 0.0) when L > 1 arrives while an async prefetch is pending!
+    with TorchHorizonMLACache(
+        32,
+        16,
+        sink=0,
+        hot_window=16,
+        dtype=torch.float32,
+        disk_path=(tmp_path / "async_causal") if use_disk else None,
+        k_per_query=1,
+        top_tokens=1,
+        expand_lo=0,
+        expand_hi=0,
+        refresh_interval=2,
+        async_prefetch=True,
+    ) as c_causal:
+        c = torch.zeros(144, 32)
+        c[10, 0] = 10.0
+        c[90, 1] = 10.0
+        c_causal.update(c, torch.zeros(144, 16))
+
+        q1 = torch.zeros(1, 1, 32)
+        q1[0, 0, 0] = 1.0
+        q2 = torch.zeros(1, 1, 32)
+        q2[0, 0, 1] = 1.0
+        pe1 = torch.zeros(1, 1, 16)
+
+        # Warm step 0 (_dec_age=1), then step 1 (_dec_age=2 -> submits pending prefetch!)
+        c_causal.fetch_active_latents(q1, pe1, torch.zeros(1, 32), torch.zeros(1, 16))
+        c_causal.fetch_active_latents(q2, pe1, torch.zeros(1, 32), torch.zeros(1, 16))
+        assert c_causal._pending_prefetch is not None
+
+        # Multi-query L==2 call must drain prefetch and preserve bit-exact causality (prefix_delta == 0.0)
+        pe2 = torch.zeros(1, 2, 16)
+        k_a, v_a = c_causal.fetch_active_latents(
+            torch.cat([q1, q1], dim=1), pe2, torch.zeros(2, 32), torch.zeros(2, 16)
+        )
+        assert c_causal._pending_prefetch is None
+        y_a = torch_mla_absorbed_attention(torch.cat([q1, q1], dim=1), pe2, k_a, v_a, scale=0.1, mask="causal")
+
+        k_b, v_b = c_causal.fetch_active_latents(
+            torch.cat([q1, q2], dim=1), pe2, torch.zeros(2, 32), torch.zeros(2, 16)
+        )
+        y_b = torch_mla_absorbed_attention(torch.cat([q1, q2], dim=1), pe2, k_b, v_b, scale=0.1, mask="causal")
+        assert float((y_a[:, :1] - y_b[:, :1]).abs().max().item()) == 0.0
+
+
+def test_async_prefetch_drain_safety_on_close_truncate_save(tmp_path: Path):
+    """Prove `_drain_prefetch()` cleanly waits for actively in-flight background NVMe preads
+    before `save_session()`, `truncate()` (including `os.ftruncate`), and `close()` (including
+    `os.close`) — zero EBADF/EOF races even when worker is mid-read."""
+    import threading
+    import time
+
+    torch.manual_seed(777)
+    d_c, d_pe, H = 64, 16, 4
+    sink, hot_window, B = 8, 16, 16
+    T = 512  # 8 sink + 16 hot + 488 cold = 30 blocks + 8 tail
+    needle_pos = sink + 12 * B + 5
+    needle_c = F.normalize(torch.randn((d_c,)), dim=-1) * math.sqrt(d_c)
+    needle_pe = F.normalize(torch.randn((d_pe,)), dim=-1) * math.sqrt(d_pe)
+
+    c_data = torch.randn((T, d_c), dtype=torch.float32)
+    pe_data = torch.randn((T, d_pe), dtype=torch.float32)
+    c_data[needle_pos] = needle_c * 1.8
+    pe_data[needle_pos] = needle_pe * 1.8
+
+    q_abs = torch.randn((H, 1, d_c), dtype=torch.float32)
+    q_pe = torch.randn((H, 1, d_pe), dtype=torch.float32)
+    q_abs[0, 0] = needle_c
+    q_pe[0, 0] = needle_pe
+
+    def _make_cache_and_trigger_inflight(name: str):
+        cache = TorchHorizonMLACache(
+            kv_lora_rank=d_c,
+            qk_rope_head_dim=d_pe,
+            sink=sink,
+            hot_window=hot_window,
+            device="cpu",
+            dtype=torch.float32,
+            disk_path=tmp_path / name,
+            box_block_size=B,
+            box_top_blocks=4,
+            k_per_query=4,
+            top_tokens=16,
+            max_l4_tokens=64,
+            refresh_interval=2,
+            async_prefetch=True,
+        )
+        cache.update(c_data, pe_data)
+
+        worker_entered = threading.Event()
+        worker_finished = threading.Event()
+        worker_errors: list[Exception] = []
+        orig_pread_box = cache._pread_box_range
+
+        def _slow_pread_box(b0: int, cnt: int) -> bytes:
+            worker_entered.set()
+            time.sleep(0.05)  # hold background thread mid-read while caller invokes save/truncate/close
+            try:
+                return orig_pread_box(b0, cnt)
+            except Exception as exc:
+                worker_errors.append(exc)
+                raise
+            finally:
+                worker_finished.set()
+
+        cache._pread_box_range = _slow_pread_box  # type: ignore[method-assign]
+
+        # Step 0 warm (_dec_age=1), step 1 submits prefetch (_dec_age=2)
+        cache.fetch_active_latents(q_abs, q_pe, torch.zeros((1, d_c)), torch.zeros((1, d_pe)))
+        cache.fetch_active_latents(q_abs, q_pe, torch.zeros((1, d_c)), torch.zeros((1, d_pe)))
+        assert cache._pending_prefetch is not None
+        assert worker_entered.wait(timeout=5.0), "Background prefetch worker did not start!"
+        return cache, worker_finished, worker_errors
+
+    # 1. save_session() drains actively running prefetch cleanly
+    c_save, fin_save, err_save = _make_cache_and_trigger_inflight("drain_save")
+    save_dir = tmp_path / "saved_during_prefetch"
+    try:
+        c_save.save_session(save_dir)
+        assert fin_save.is_set(), "save_session() returned before draining in-flight prefetch!"
+        assert c_save._pending_prefetch is None
+        assert err_save == []
+    finally:
+        c_save.close()
+
+    with TorchHorizonMLACache.load_session(save_dir, device="cpu") as loaded:
+        _, _, pos = loaded.fetch_active_latents(q_abs, q_pe, return_positions=True)
+        assert needle_pos in set(pos.tolist())
+        # Verify truncate() on a read-only resumed session leaves saved snapshot immutable!
+        blk_orig = (save_dir / "layer_000.mla.blk").read_bytes()
+        box_orig = (save_dir / "layer_000.mla.box").read_bytes()
+        loaded.truncate(200)
+        assert loaded.offset == 200
+        tiers_ro = loaded.all_tier_positions()
+        assert (tiers_ro["L0"] | tiers_ro["L1_hot"] | tiers_ro["L4"]) == set(range(200))
+        assert (save_dir / "layer_000.mla.blk").read_bytes() == blk_orig
+        assert (save_dir / "layer_000.mla.box").read_bytes() == box_orig
+
+    # 2. truncate() (deep cold ftruncate + shallow hot truncate + full reset) drains cleanly
+    c_trunc, fin_trunc, err_trunc = _make_cache_and_trigger_inflight("drain_trunc")
+    try:
+        c_trunc.truncate(260)  # deep rollback into L4 -> calls os.ftruncate on .blk and .box!
+        assert fin_trunc.is_set(), "truncate() returned before draining in-flight prefetch!"
+        assert c_trunc._pending_prefetch is None
+        assert err_trunc == []
+        assert c_trunc.offset == 260
+        tiers = c_trunc.all_tier_positions()
+        assert len(tiers["L0"] & tiers["L1_hot"]) == 0
+        assert len(tiers["L0"] & tiers["L4"]) == 0
+        assert len(tiers["L1_hot"] & tiers["L4"]) == 0
+        assert (tiers["L0"] | tiers["L1_hot"] | tiers["L4"]) == set(range(260))
+
+        # Shallow hot-only truncation and full truncation to 0
+        c_trunc.truncate(250)
+        assert c_trunc.offset == 250
+        tiers_sh = c_trunc.all_tier_positions()
+        assert (tiers_sh["L0"] | tiers_sh["L1_hot"] | tiers_sh["L4"]) == set(range(250))
+
+        c_trunc.truncate(0)
+        assert c_trunc.offset == 0
+        assert c_trunc.n_cold == 0
+        assert c_trunc.n_blocks == 0
+    finally:
+        c_trunc.close()
+
+    # 3. close() drains actively running prefetch BEFORE closing fds (zero EBADF!)
+    c_close, fin_close, err_close = _make_cache_and_trigger_inflight("drain_close")
+    c_close.close()
+    assert fin_close.is_set(), "close() closed fds before draining in-flight prefetch!"
+    assert c_close._pending_prefetch is None
+    assert err_close == []
+    assert c_close._blk_fd == -1 and c_close._box_fd == -1
+
+
+
+
+def test_torch_mla_prefetch_packed_int8_and_resume_forwarding(tmp_path: Path) -> None:
+    """Regression for P0-3 (packed int8 CPU prefetch, zero worker pin_memory) & P1-4 (load_session re-stagger)."""
+    d_c, d_pe = 32, 16
+    sess_dir = tmp_path / "mla_reg_sess"
+    sess = TorchHorizonMLASession(
+        num_layers=4,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=4,
+        hot_window=8,
+        box_block_size=8,
+        refresh_interval=8,
+        async_prefetch=True,
+        disk_dir=tmp_path / "mla_live",
+        device="cpu",
+        dtype=torch.float32,
+    )
+    try:
+        g = torch.Generator().manual_seed(123)
+        c_in = torch.randn((48, d_c), generator=g)
+        pe_in = torch.randn((48, d_pe), generator=g)
+        for lyr in sess.layers:
+            lyr.update(c_in, pe_in)
+        # Verify _prefetch_cold_cpu returns compact int8 + fp16 scales (NOT expanded float32/bf16!)
+        q_abs = np.random.default_rng(7).standard_normal((2, d_c)).astype(np.float32)
+        q_pe = np.random.default_rng(8).standard_normal((2, d_pe)).astype(np.float32)
+        c_i8, pe_i8, cs, ps, pos, n_snap, st = sess[0]._prefetch_cold_cpu(q_abs, q_pe, sess[0].n_blocks, None)
+        assert c_i8.dtype == torch.int8 and pe_i8.dtype == torch.int8
+        assert cs.dtype == torch.float16 and ps.dtype == torch.float16
+        assert pos.dtype == torch.int32 and not c_i8.is_pinned()
+        assert n_snap == sess[0].n_blocks * 8 and st["async_prefetch"] == 1
+
+        # Trigger live async decode + save mid-decode session
+        qa_t = torch.randn((2, 1, d_c), generator=g)
+        qp_t = torch.randn((2, 1, d_pe), generator=g)
+        for lyr in sess.layers:
+            lyr.fetch_active_latents(qa_t, qp_t, query_l4=True)
+            lyr._dec_age = 0  # simulate v0.2.1 lock-step saved session
+        sess.save_session(sess_dir)
+    finally:
+        sess.close()
+
+    reloaded = TorchHorizonMLASession.load_session(sess_dir, device="cpu", dtype=torch.float32, refresh_interval=8)
+    try:
+        ages = [lyr._dec_age for lyr in reloaded.layers]
+        assert len(set(ages)) > 1, f"Reloaded mid-decode MLA session stayed lock-step: {ages}"
+    finally:
+        reloaded.close()
