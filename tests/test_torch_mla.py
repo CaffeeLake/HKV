@@ -2791,3 +2791,80 @@ def test_issue11_width_debiased_sbox_channel_improves_tail_rank(tmp_path: Path) 
             assert set(range(pos - 1, pos + 5)).issubset(set(pos_ret.tolist())), (
                 f"Missed non-boundary needle at pos={pos} (slot={(pos - sink) % B})"
             )
+
+
+# --- issue #27 acceptance: mismatched format_version refused by name ---
+
+
+def _write_single_layer_session(tmp_path: Path, total_tokens: int = 64) -> Path:
+    """Build a real single-layer session on disk so we can tamper with its meta."""
+    torch.manual_seed(314)
+    d_c, d_pe = 128, 32
+    session_dir = tmp_path / "fmt_ver_single"
+    cache = TorchHorizonMLACache(
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        sink=16,
+        hot_window=512,
+        device="cpu",
+        dtype=torch.bfloat16,
+        disk_path=session_dir / "layer_000",
+        box_block_size=16,
+        box_top_blocks=16,
+        k_per_query=8,
+        top_tokens=64,
+        refresh_interval=1,
+        unlink_on_close=True,
+    )
+    cache.update(torch.randn((total_tokens, d_c)), torch.randn((total_tokens, d_pe)))
+    cache.save_session(session_dir)
+    cache.close()
+    return session_dir
+
+
+def test_load_session_rejects_mismatched_format_version(tmp_path: Path):
+    """A session written with an unknown format_version is refused by name (issue #27)."""
+    import json
+
+    session_dir = _write_single_layer_session(tmp_path)
+    meta_path = session_dir / "session_meta.json"
+    envelope = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert envelope["format_version"] == 1  # sanity: what we write
+
+    for bad in (0, 2, 99, "1", None):
+        tampered = dict(envelope)
+        if bad is None:
+            tampered.pop("format_version", None)
+        else:
+            tampered["format_version"] = bad
+        meta_path.write_text(json.dumps(tampered), encoding="utf-8")
+        with pytest.raises(ValueError, match="format_version"):
+            TorchHorizonMLACache.load_session(session_dir, device="cpu")
+
+    # restoring the correct version loads cleanly again
+    meta_path.write_text(json.dumps(envelope), encoding="utf-8")
+    resumed = TorchHorizonMLACache.load_session(session_dir, device="cpu", dtype=torch.bfloat16)
+    resumed.close()
+
+
+def test_load_session_rejects_mismatched_format_version_multi_layer(tmp_path: Path):
+    """Multi-layer sessions get the same by-name refusal (issue #27)."""
+    import json
+
+    torch.manual_seed(7)
+    d_c, d_pe = 128, 32
+    session_dir = tmp_path / "fmt_ver_multi"
+    sess = TorchHorizonMLASession(num_layers=2, kv_lora_rank=d_c, qk_rope_head_dim=d_pe, device="cpu")
+    sess.layers[0].update(torch.randn((32, d_c)), torch.randn((32, d_pe)))
+    sess.layers[1].update(torch.randn((32, d_c)), torch.randn((32, d_pe)))
+    sess.save_session(session_dir)
+
+    meta_path = session_dir / "session_meta.json"
+    envelope = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert envelope["format_version"] == 1
+
+    tampered = dict(envelope)
+    tampered["format_version"] = 2
+    meta_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="format_version"):
+        TorchHorizonMLASession.load_session(session_dir, device="cpu")

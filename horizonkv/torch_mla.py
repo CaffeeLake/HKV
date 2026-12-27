@@ -315,6 +315,24 @@ def _canonical_manifest_bytes(envelope: dict[str, Any]) -> bytes:
     return json.dumps(clean, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# Sessions written by this module carry `format_version`; refuse to load any
+# session whose format version is unknown, by name, before touching any payload
+# (issue #27 acceptance: "a session with a mismatched format version ... is
+# refused by name before anything is loaded").
+_SESSION_FORMAT_VERSION = 1
+
+
+def _require_session_format_version(envelope: dict[str, Any], sdir: Path) -> None:
+    """Reject sessions whose `format_version` is missing or not the one we write."""
+    fv = envelope.get("format_version")
+    if fv != _SESSION_FORMAT_VERSION:
+        raise ValueError(
+            f"Refusing to load session in {sdir}: format_version {fv!r} "
+            f"(this build writes {_SESSION_FORMAT_VERSION}). The session was written "
+            "by an incompatible HorizonKV format version."
+        )
+
+
 def _resolve_session_relpath(sdir: Path, rel_path: str) -> Path:
     """Resolve `rel_path` strictly inside `sdir` (blocks path traversal & external symlinks)."""
     if not isinstance(rel_path, str) or not rel_path:
@@ -6201,6 +6219,7 @@ class TorchHorizonMLACache:
         if not meta_path.exists():
             raise FileNotFoundError(f"No session_meta.json found in {sdir}")
         envelope = json.loads(meta_path.read_text(encoding="utf-8"))
+        _require_session_format_version(envelope, sdir)
         if envelope.get("session_type") != "single_layer":
             raise ValueError(
                 f"Expected single_layer session in {sdir}, found {envelope.get('session_type')!r}. "
@@ -6711,6 +6730,7 @@ class TorchHorizonMLASession:
         if not meta_path.exists():
             raise FileNotFoundError(f"No session_meta.json found in {sdir}")
         envelope = json.loads(meta_path.read_text(encoding="utf-8"))
+        _require_session_format_version(envelope, sdir)
         if envelope.get("session_type") != "multi_layer":
             raise ValueError(
                 f"Expected multi_layer session in {sdir}, found {envelope.get('session_type')!r}."
