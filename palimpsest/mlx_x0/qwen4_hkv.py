@@ -268,6 +268,50 @@ def _fp16_scale_ceil(amax: np.ndarray) -> np.ndarray:
     return raw
 
 
+def _fp16_ceil(x: np.ndarray) -> np.ndarray:
+    """Round non-negative float64 values up to float16 (fp16(x) >= x, inf on overflow)."""
+    x64 = np.asarray(x, dtype=np.float64)
+    h = x64.astype(np.float16)
+    return np.where(h.astype(np.float64) < x64, np.nextafter(h, np.float16(np.inf)), h)
+
+
+def exact_index_encode(keys: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-key INT8 certified index of fp16 QSAIndexer keys: codes, fp16 scale, fp16 rho >= ||k - codes*scale||."""
+    k64 = np.asarray(keys, dtype=np.float16).astype(np.float64)
+    scale = _fp16_scale_ceil(np.abs(k64).max(axis=-1))
+    s64 = scale.astype(np.float64)[:, None]
+    codes = np.clip(np.rint(k64 / s64), -127.0, 127.0).astype(np.int8)
+    rho = _fp16_ceil(np.linalg.norm(k64 - codes.astype(np.float64) * s64, axis=-1))
+    return codes, scale, rho
+
+
+def exact_index_bounds(
+    q_f: np.ndarray,      # (H_idx, Di) float32
+    codes: np.ndarray,    # (n, Di) int8
+    scale: np.ndarray,    # (n,) float16
+    rho: np.ndarray,      # (n,) float16
+    inv_sq: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Certified [L, U] (float64) around the float32 score sum_h relu(q_h . k) * inv_sq of every indexed key.
+
+    Margin per head: ||q_h|| * rho (quantization) + c_d * ||q_h|| * (||k~|| + rho), which covers the float32
+    rounding of both this bound and the float32 reference score (gamma_Di <= Di * 2^-24, c_d = (Di + 4) * 2^-22).
+    """
+    q64 = np.asarray(q_f, dtype=np.float64)
+    Di = int(q64.shape[-1])
+    c_d = float((Di + 4) * (2.0 ** -22))
+    q_l2 = np.linalg.norm(q64, axis=-1)[:, None]                       # (H, 1)
+    cf = codes.astype(np.float32)
+    s64 = scale.astype(np.float64)
+    r64 = rho.astype(np.float64)
+    a = (np.asarray(q_f, dtype=np.float32) @ cf.T).astype(np.float64) * s64[None, :]  # (H, n)
+    kt_l2 = np.linalg.norm(cf, axis=-1).astype(np.float64) * s64      # ||k~||
+    e = q_l2 * (r64 + c_d * (kt_l2 + r64))[None, :]
+    lo = np.maximum(a - e, 0.0).sum(axis=0) * inv_sq * (1.0 - 2.0 ** -18)
+    hi = np.maximum(a + e, 0.0).sum(axis=0) * inv_sq * (1.0 + 2.0 ** -18)
+    return lo, hi
+
+
 class HorizonQwen4LayerCache:
     """Drop-in O(1)-GPU + O(1)-Host-RAM / O(T)-NVMe Direct-I/O cache for one Qwen4 full_attention layer."""
 
@@ -289,6 +333,7 @@ class HorizonQwen4LayerCache:
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         _session_cipher: Optional[Any] = None,
         _layer_cipher: Optional[Any] = None,
+        exact_select: bool = False,
     ):
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
@@ -302,6 +347,14 @@ class HorizonQwen4LayerCache:
         self.dtype = dtype
         self.disk_path = Path(disk_path) if disk_path is not None else None
         self._unlink_on_close = bool(unlink_on_close)
+
+        # Opt-in exact decode selection: resident per-key INT8 index (132 B/key at Di=128) -> certified [L, U]
+        # screen + exact fp16 rerank of the survivors (replaces the UB + midpoint Super-Box seed heuristic).
+        self.exact_select: bool = bool(exact_select)
+        self._xq_codes: Optional[np.ndarray] = None   # (cap, Di) int8
+        self._xq_scale: Optional[np.ndarray] = None   # (cap,) float16
+        self._xq_rho: Optional[np.ndarray] = None     # (cap,) float16, rho >= ||k - k~||
+        self._xq_n: int = 0
 
         self.offset: int = 0
         self.n_blocks: int = 0
@@ -853,6 +906,10 @@ class HorizonQwen4LayerCache:
             ns._ov_sbox_cap = 0
 
         ns._sbox_tail = self._sbox_tail.copy()
+        if self._xq_codes is not None:
+            ns._xq_codes = self._xq_codes[: self._xq_n].copy()
+            ns._xq_scale = self._xq_scale[: self._xq_n].copy()
+            ns._xq_rho = self._xq_rho[: self._xq_n].copy()
         ns._dec_k = None
         ns._dec_v = None
         ns._dec_pos = None
@@ -905,6 +962,7 @@ class HorizonQwen4LayerCache:
                 encrypt_l4=self.encrypt_l4,
                 _session_cipher=fork_sc,
                 _layer_cipher=fork_lc,
+                exact_select=self.exact_select,
             )
         finally:
             if fork_sc is not None:
@@ -1254,6 +1312,87 @@ class HorizonQwen4LayerCache:
 
         # Update Level-2 B=64 outward-rounded [floor(min), ceil(max)] Super-Box index
         self._append_sbox_keys(idx_np)
+        if self.exact_select and self._xq_n == self.n_blocks - nb:
+            self._append_exact_index(idx_np)
+
+    def _append_exact_index(self, idx_np: np.ndarray) -> None:
+        """Append fp16 keys to the resident per-key INT8 index (amortized doubling, host RAM only)."""
+        nb = int(idx_np.shape[0])
+        need = self._xq_n + nb
+        if self._xq_codes is None or need > int(self._xq_codes.shape[0]):
+            nc = max(1024, need, 2 * (0 if self._xq_codes is None else int(self._xq_codes.shape[0])))
+            codes = np.empty((nc, self.idx_dim), dtype=np.int8)
+            scale = np.empty((nc,), dtype=np.float16)
+            rho = np.empty((nc,), dtype=np.float16)
+            if self._xq_n > 0:
+                codes[: self._xq_n] = self._xq_codes[: self._xq_n]
+                scale[: self._xq_n] = self._xq_scale[: self._xq_n]
+                rho[: self._xq_n] = self._xq_rho[: self._xq_n]
+            self._xq_codes, self._xq_scale, self._xq_rho = codes, scale, rho
+        c, s, r = exact_index_encode(idx_np)
+        self._xq_codes[self._xq_n : need] = c
+        self._xq_scale[self._xq_n : need] = s
+        self._xq_rho[self._xq_n : need] = r
+        self._xq_n = need
+
+    def ensure_exact_index(self) -> None:
+        """Index keys not yet covered (resumed sessions, deep copies) by streaming them once from .idx."""
+        if self._xq_n > self.n_blocks:
+            self._xq_n = self.n_blocks
+        for b0 in range(self._xq_n, self.n_blocks, 32768):
+            b1 = min(b0 + 32768, self.n_blocks)
+            self._append_exact_index(np.ascontiguousarray(self.read_idx_range(b0, b1)["bk"]))
+
+    def exact_select_topk(
+        self,
+        q_f: np.ndarray,              # (H_idx, Di) float32
+        n_blocks: int,
+        n_comp: int,
+        k_top: int,
+        inv_sq: float,
+        sbox_tail_snap: Optional[np.ndarray],
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> tuple[np.ndarray, np.ndarray, int]:
+        """Exact causal top-k of the float32 QSAIndexer score: certified INT8 screen + fp16 rerank of survivors.
+
+        tau = k-th largest lower bound; every key with U >= tau survives (the true top-k always does), only the
+        survivors' fp16 keys are read. Returns (best, ids, n_survivors); no mutation of self (prefetch-safe).
+        """
+        n_valid = min(int(n_blocks), int(n_comp), self._xq_n)
+        if n_valid < min(int(n_blocks), int(n_comp)):
+            raise RuntimeError(
+                f"exact_select: resident index covers {self._xq_n} keys < {min(n_blocks, n_comp)} (call ensure_exact_index)"
+            )
+        k_eff = min(int(k_top), n_valid)
+        if k_eff <= 0:
+            return np.empty((0,), dtype=np.float32), np.empty((0,), dtype=np.int32), 0
+        lo, hi = exact_index_bounds(
+            q_f, self._xq_codes[:n_valid], self._xq_scale[:n_valid], self._xq_rho[:n_valid], inv_sq
+        )
+        tau = np.partition(lo, n_valid - k_eff)[n_valid - k_eff] if k_eff < n_valid else -np.inf
+        surv = np.flatnonzero(hi >= tau).astype(np.int32)
+        if int(surv.size) < k_eff:
+            raise RuntimeError(f"exact_select: certified screen kept {surv.size} keys < k={k_eff} (broken bounds)")
+        SB = self.sbox_size
+        tail0 = n_blocks - (0 if sbox_tail_snap is None else int(sbox_tail_snap.shape[0]))
+        disk_ids = surv[surv < tail0]
+        kb = np.empty((int(surv.size), self.idx_dim), dtype=np.float32)
+        nd = int(disk_ids.size)
+        if nd > 0:
+            if self.is_disk and self._layer_cipher is not None:
+                pages = np.unique(disk_ids // SB).astype(np.int32)
+                recs, blk = self.read_idx_sboxes(pages, _io_acc=_io_acc)
+                kb[:nd] = recs["bk"][np.searchsorted(blk, disk_ids)]
+            else:
+                kb[:nd] = self._read_idx_blocks_any(disk_ids, _io_acc=_io_acc)["bk"]
+        if nd < int(surv.size):
+            kb[nd:] = sbox_tail_snap[surv[nd:] - tail0]
+        sc = np.maximum(q_f @ kb.T, np.float32(0.0)).sum(axis=0, dtype=np.float32) * np.float32(inv_sq)
+        if k_eff < int(sc.shape[0]):
+            top = np.argpartition(-sc, k_eff - 1)[:k_eff]
+            return sc[top], surv[top], int(surv.size)
+        return sc, surv, int(surv.size)
 
     def _append_sbox_keys(self, idx_np: np.ndarray) -> None:
         """Flush complete sbox_size=64 groups of QSAIndexer keys into outward-rounded Super-Boxes."""
@@ -1600,24 +1739,30 @@ class HorizonQwen4LayerCache:
                 sb = int(sbox_ids[pos_i])
                 recs[pos_i * SB : (pos_i + 1) * SB] = self.read_idx_range(sb * SB, (sb + 1) * SB, _io_acc=_io_acc)
             return recs, blk_ids
+        return self._read_idx_blocks_any(blk_ids, _io_acc=_io_acc), blk_ids
+
+    def _read_idx_blocks_any(
+        self,
+        blk_ids: np.ndarray,
+        *,
+        _io_acc: Optional[list[int]] = None,
+    ) -> np.ndarray:
+        """Read sorted unique block IDs from a block-granular (unencrypted base) store, base + overlay aware."""
         if self._readonly_base:
             base_n = self._base_n_blocks
             base_mask = blk_ids < base_n
             if bool(np.all(base_mask)):
-                return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc), blk_ids
+                return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc)
             if not bool(np.any(base_mask)):
                 if self.is_disk and self._delta_idx_fd >= 0:
-                    return (
-                        self._read_idx_blocks_fd(
-                            self._delta_idx_fd,
-                            self._delta_layer_cipher,
-                            self._delta_disk_idx_bytes,
-                            blk_ids - base_n,
-                            _io_acc=_io_acc,
-                        ),
-                        blk_ids,
+                    return self._read_idx_blocks_fd(
+                        self._delta_idx_fd,
+                        self._delta_layer_cipher,
+                        self._delta_disk_idx_bytes,
+                        blk_ids - base_n,
+                        _io_acc=_io_acc,
                     )
-                return self._ov_idx[blk_ids - base_n], blk_ids
+                return self._ov_idx[blk_ids - base_n]
             recs = np.empty((blk_ids.shape[0],), dtype=self._idx_dtype)
             recs[base_mask] = self._read_idx_blocks_base(blk_ids[base_mask], _io_acc=_io_acc)
             if self.is_disk and self._delta_idx_fd >= 0:
@@ -1630,8 +1775,8 @@ class HorizonQwen4LayerCache:
                 )
             else:
                 recs[~base_mask] = self._ov_idx[blk_ids[~base_mask] - base_n]
-            return recs, blk_ids
-        return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc), blk_ids
+            return recs
+        return self._read_idx_blocks_base(blk_ids, _io_acc=_io_acc)
 
     def read_idx_range(
         self,
@@ -1903,7 +2048,11 @@ class HorizonQwen4LayerCache:
         inv_sq_f32 = np.float32(inv_sq)
         zero_f32 = np.float32(0.0)
 
-        if n_sboxes > 400:
+        if self.exact_select:
+            best_np, ids_np, _ = self.exact_select_topk(
+                q_f, n_blocks, n_comp, k_top_eff, inv_sq, sbox_tail_snap, _io_acc=io_acc
+            )
+        elif n_sboxes > 400:
             # Stage 1: Exact float32 + Higham Cauchy-Schwarz margin (Zig @Vector SIMD zero-unpack fast path!)
             top_sboxes = 256
             srecs = self.read_sbox_range(0, n_sboxes, _io_acc=io_acc)
@@ -2616,6 +2765,18 @@ class HorizonQwen4Attention(nn.Module):
           (`_score_indexer_sbox`) for `S == 1` live decode refreshes above ~102K tokens
           (`n_sboxes > 400`), reducing NVMe idx reads 12x-16x with sound float32 upper bounds.
         """
+        if cache.exact_select and S == 1 and cache.n_blocks > 0:
+            cache.ensure_exact_index()
+            q_np = np.array(q_i[0, :, 0, :], dtype=np.float32)
+            best_np, ids_np, _ = cache.exact_select_topk(
+                q_np,
+                cache.n_blocks,
+                (offset + 1) // indexer.compress_ratio,
+                min(indexer.block_topk, cache.n_blocks),
+                1.0 / math.sqrt(indexer.head_dim),
+                cache._sbox_tail[: cache._sbox_tail_n].copy(),
+            )
+            return mx.array(ids_np, dtype=mx.int32)[None, None], mx.array(best_np, dtype=mx.float32)[None, None]
         if cache.n_sboxes > 400 and S == 1:
             return self._score_indexer_sbox(
                 indexer, q_i, cache, offset, S=S,
@@ -2923,6 +3084,8 @@ class HorizonQwen4Attention(nn.Module):
                 mx.eval(q_i_cached)
                 q_i_np = np.array(q_i_cached[0, :, 0, :], dtype=np.float32, copy=True)
                 sbox_tail_snap = cache._sbox_tail[: cache._sbox_tail_n].copy()
+                if cache.exact_select:
+                    cache.ensure_exact_index()
                 k_top = min(indexer.block_topk, cache.n_blocks)
                 inv_sq = 1.0 / math.sqrt(indexer.head_dim)
                 pool = _get_async_prefetch_pool()
@@ -3177,6 +3340,7 @@ def make_qwen4_horizonkv_cache(
     async_prefetch: bool = True,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    exact_select: bool = False,
 ) -> list[Any]:
     """Create a complete Qwen4 cache list: ArraysCache on linear layers, HorizonQwen4LayerCache on full_attention."""
     from mlx_lm.models.cache import ArraysCache
@@ -3211,6 +3375,7 @@ def make_qwen4_horizonkv_cache(
                         async_prefetch=async_prefetch,
                         _session_cipher=sc,
                         _layer_cipher=sc.for_layer(li) if sc is not None else None,
+                        exact_select=exact_select,
                     )
                 )
             else:
