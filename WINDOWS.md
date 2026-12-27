@@ -60,10 +60,16 @@ python -m pytest tests/ -q `
 ```
 
 `tests/test_audit_regressions.py` imports `mlx` transitively and is an
-Apple-Silicon-only test target. `tests/test_vllm_connector.py` now runs on
-Windows (4 tests skip via `@pytest.mark.skipif` — see below).
-`tests/test_direct_io.py` skips automatically on Windows when
-`os.pread`/`os.pwrite` are absent.
+Apple-Silicon-only test target (all MLX-only test modules now skip cleanly via
+`pytest.importorskip("mlx")`). `tests/test_vllm_connector.py` runs on Windows
+(2 tests skip via `@pytest.mark.skipif`, see below). `tests/test_direct_io.py`
+skips automatically on Windows when `os.pread`/`os.pwrite` are absent.
+
+For native CUDA FlashDecode kernel tests (`tests/test_flash_decode_cuda.py`),
+install `ninja` (`pip install ninja`) and launch from an MSVC developer prompt
+(`vcvars64.bat`). If an interrupted compile leaves a stale
+`torch_extensions/.../lock` file, remove that lock file before retrying so
+`cpp_extension.load` does not block waiting on it.
 
 ### Resolved Windows platform gaps (merged in `v0.4.1`)
 
@@ -80,29 +86,32 @@ in ~20 s) surfaced two cross-platform failures, both now fixed in `v0.4.1`:
    importing `horizonkv.attach` (which imports `mlx`), so fail-closed key
    validation works on Linux and Windows without `mlx`.
 
-### Resolved Windows platform gaps (vLLM KV connector, PR #21)
+### Resolved Windows platform gaps (vLLM KV connector, PR #23 / v0.5.2)
 
 `horizonkv/vllm_connector.py` previously crashed at import time on Windows
-(`import fcntl` → `ModuleNotFoundError`), making the whole vLLM KV-connector
-path unusable there. Fixed in PR #21:
+(`import fcntl` -> `ModuleNotFoundError`), making the whole vLLM KV-connector
+path unusable there. Fixed in PR #23 and hardened in `v0.5.2`:
 
 1. **POSIX-only `import fcntl` gated** behind `try/except` so the module
    imports on Windows.
 2. **Cross-platform `_flock()` helper**: POSIX keeps `fcntl.flock()`; Windows
-   maps `LOCK_EX`/`LOCK_NB`/`LOCK_UN` onto `msvcrt.locking()`
-   (`LK_LOCK`/`LK_NBLCK`/`LK_UNLCK`).
+   maps `LOCK_EX`/`LOCK_NB`/`LOCK_UN` onto `msvcrt.locking()` with byte-0
+   seek and bounded retry/backoff on blocking lock contention (Issue #25).
 3. **Reader-pin refcount fix**: `msvcrt` has no shared-lock mode, so on Windows
    `_acquire_reader_pin` relies on the in-process refcount alone (NVMe session
    directories are single-process on Windows). Previously the shared-lock
    acquisition silently failed yet still incremented the refcount, desyncing
    pin state.
+4. **Deferred cleanup for evict-while-open directories**: Windows cannot unlink
+   directories containing open files, so evicted directories with live handles
+   reap automatically on FD close via a `torch_mla._close_tracked` hook plus
+   an `atexit` backstop.
 
-Four `test_vllm_connector.py` tests (`test_5`, `test_12`, `test_15`, `test_22`)
-skip on Windows via `@pytest.mark.skipif`: they exercise POSIX open-file unlink
-semantics or simulate cross-process shared locks via `fcntl`. Windows cannot
-unlink or rename directories containing open files, so evict-while-open cleanup
-needs platform adaptation (deferred cleanup) to pass there. The remaining 22
-tests pass on Windows 11.
+Two `test_vllm_connector.py` tests (`test_15`, `test_22`) skip on Windows via
+`@pytest.mark.skipif`: they simulate cross-process shared locks via `fcntl` or
+POSIX open-file directory unlink semantics. The remaining 24 tests pass on
+Windows 11, and `tests/test_verify_receipts.py` avoids Windows symlink teardown
+races by staging isolated copies instead of repo symlinks.
 
 ## Running the CUDA benchmark
 

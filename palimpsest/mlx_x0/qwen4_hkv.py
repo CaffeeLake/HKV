@@ -776,6 +776,10 @@ class HorizonQwen4LayerCache:
             self._session_cipher = None
             self._layer_cipher = None
             sc.release()
+        self._xq_codes = None
+        self._xq_scale = None
+        self._xq_rho = None
+        self._xq_n = 0
 
     def __del__(self) -> None:
         self.close()
@@ -1119,7 +1123,14 @@ class HorizonQwen4LayerCache:
         return self.hot_kv_bytes() + self.working_set_bytes()
 
     def host_bytes(self) -> int:
-        """Exact host RAM bytes held by L4 (strictly O(1) < 32 KiB tail in NVMe mode, including resumed deltas)."""
+        """Exact host RAM bytes held by L4 (strictly O(1) < 32 KiB tail in NVMe mode, plus optional exact_select INT8 index)."""
+        xq_bytes = 0
+        if getattr(self, "_xq_codes", None) is not None:
+            xq_bytes += int(self._xq_codes.nbytes)
+        if getattr(self, "_xq_scale", None) is not None:
+            xq_bytes += int(self._xq_scale.nbytes)
+        if getattr(self, "_xq_rho", None) is not None:
+            xq_bytes += int(self._xq_rho.nbytes)
         if self.is_disk:
             base_tail_b = (
                 int(self._base_idx_tail.shape[0]) * self._idx_bytes
@@ -1131,8 +1142,13 @@ class HorizonQwen4LayerCache:
                 ov_n = max(0, self.n_blocks - self._base_n_blocks)
                 ov_sb = max(0, self.n_sboxes - self._base_n_sboxes)
                 ov_bytes = ov_n * (self._kv_bytes + self._idx_bytes) + ov_sb * self._sbox_bytes
-            return int(self._sbox_tail_n * self._idx_bytes + base_tail_b + ov_bytes)
-        return int(self.n_blocks * (self._kv_bytes + self._idx_bytes) + self.n_sboxes * self._sbox_bytes + self._sbox_tail_n * self._idx_bytes)
+            return int(self._sbox_tail_n * self._idx_bytes + base_tail_b + ov_bytes + xq_bytes)
+        return int(
+            self.n_blocks * (self._kv_bytes + self._idx_bytes)
+            + self.n_sboxes * self._sbox_bytes
+            + self._sbox_tail_n * self._idx_bytes
+            + xq_bytes
+        )
 
     def disk_bytes(self) -> int:
         """Exact NVMe bytes stored on disk across base + per-reader delta files (0 in RAM mode)."""

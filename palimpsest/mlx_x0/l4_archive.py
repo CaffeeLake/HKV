@@ -1644,7 +1644,9 @@ class GroupL4Archive:
         """Multi-token causal retrieval sharing NVMe reads while isolating each query token's candidates.
 
         Returns `(k, v, ks, vs, pos, mask)` where `mask` has shape `(S, K_union)` boolean and
-        `mask[s, j]` is True iff token `j` was selected solely by query token `s` (zero future leakage!).
+        `mask[s, j]` is True iff token `j` was selected by any query token `0..s` (cumulative
+        causal union: zero future leakage from `s+1..S-1`, while preserving multi-fact retrievals
+        from earlier prompt tokens for both token `S-1` and subsequent `C == 1` decode caching).
         """
         n = self.n_tok
         if n == 0 or k_per_q <= 0 or qg_3d.shape[1] == 0:
@@ -1734,6 +1736,7 @@ class GroupL4Archive:
             for s, ss in enumerate(sel_per_s):
                 if ss.size > 0:
                     mask[s, np.searchsorted(sel_union, ss)] = True
+            mask = np.maximum.accumulate(mask, axis=0)
             res_r = (
                 self._k[sel_union],
                 self._v[sel_union],
@@ -1830,6 +1833,7 @@ class GroupL4Archive:
         for s, ss in enumerate(sel_per_s):
             if ss.size > 0:
                 mask[s, np.searchsorted(sel_union, ss)] = True
+        mask = np.maximum.accumulate(mask, axis=0)
         if not self._sorted and res[4].size > 1:
             ord_p = np.argsort(res[4], kind="mergesort")
             res = tuple(arr[ord_p] for arr in res)  # type: ignore[assignment]

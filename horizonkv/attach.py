@@ -205,6 +205,8 @@ def attach(
     sector_align: bool = False,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    max_pages: Optional[int] = None,
+    exact_select: bool = False,
 ) -> nn.Module:
     """1-line universal HorizonKV bolt-on for any loaded MLX model.
 
@@ -277,6 +279,7 @@ def attach(
                 refresh_interval=refresh_interval,
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
+                exact_select=bool(exact_select),
             )
 
         model.make_cache = _make_qwen4_cache
@@ -287,6 +290,7 @@ def attach(
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
             "encrypt_l4": eff_encrypt,
+            "exact_select": bool(exact_select),
         }
         return model
 
@@ -327,6 +331,8 @@ def attach(
             return make_delta_softmax_horizonkv_cache(
                 m,
                 nvme_dir=base_nvme,
+                max_pages=max_pages,
+                refresh_interval=refresh_interval,
                 sector_align=bool(sector_align),
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
@@ -337,6 +343,8 @@ def attach(
             "family": "delta_softmax",
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "max_pages": int(max_pages) if max_pages is not None else None,
+            "refresh_interval": int(refresh_interval),
             "sector_align": bool(sector_align),
             "encrypt_l4": eff_encrypt,
         }
@@ -792,6 +800,7 @@ def load_session(
     if meta.get("family") == "delta_softmax":
         return load_delta_softmax_session(
             sdir,
+            refresh_interval=refresh_interval,
             encryption_key=encryption_key,
             require_encryption=require_encryption,
         )

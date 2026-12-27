@@ -244,6 +244,7 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         layer_idx: int = 0,
         top_cold_pages: int = 16,
         box_top_blocks: int = 48,
+        refresh_interval: int = 1,
         sector_align: bool = False,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
@@ -268,8 +269,11 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         self.layer_idx: int = int(layer_idx)
         self.top_cold_pages: int = max(0, int(top_cold_pages))
         self.box_top_blocks: int = max(0, int(box_top_blocks))
+        self.refresh_interval: int = max(1, int(refresh_interval))
         self.sector_align: bool = bool(sector_align)
         self._unlink_on_close: bool = bool(unlink_on_close)
+        self._cold_dec_cache: Optional[Tuple[mx.array, mx.array, mx.array]] = None
+        self._cold_dec_age: int = 0
 
         # Stock DeltaSoftmaxPagedCache live GPU state (exact field names & shapes)
         self.offset: int = 0
@@ -545,6 +549,8 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             except Exception:
                 pass
         self._l4_archives = []
+        self._cold_dec_cache = None
+        self._cold_dec_age = 0
         sc = getattr(self, "_session_cipher", None)
         if sc is not None:
             self._session_cipher = None
@@ -578,8 +584,11 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         clone.layer_idx = self.layer_idx
         clone.top_cold_pages = self.top_cold_pages
         clone.box_top_blocks = self.box_top_blocks
+        clone.refresh_interval = self.refresh_interval
         clone.sector_align = self.sector_align
         clone._unlink_on_close = True
+        clone._cold_dec_cache = None
+        clone._cold_dec_age = 0
         clone.offset = self.offset
 
         for attr in (
@@ -734,6 +743,8 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
         self._n_cold_pages += n_drop
         self.spilled_pages_l4 += n_drop
         self.spilled_tokens_l4 += n_drop * blk
+        self._cold_dec_cache = None
+        self._cold_dec_age = 0
 
     def _select_pages(self, keep_indices: list[int]) -> None:
         if self.page_k is None:
@@ -889,8 +900,16 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
                 qg_mx = mx.array(qg_np, dtype=mx.float32)
 
                 if arch.is_disk:
+                    # On multi-token prefill subblocks (step > 1), pool Stage-1 box-scan queries
+                    # to mean + final token per GQA head (<= 2 * n_rep rows instead of n_rep * step),
+                    # cutting Stage-1 candidate amplification ~4-8x while keeping exact Stage-2 scoring.
+                    if step > 2:
+                        q_h_3d = q_np_all[h * n_rep : (h + 1) * n_rep]  # (n_rep, step, D)
+                        q_scan = np.concatenate([q_h_3d.mean(axis=1), q_h_3d[:, -1, :]], axis=0)
+                    else:
+                        q_scan = qg_np
                     cand_blks, _, _ = arch._select_candidate_blocks_per_row_disk(
-                        qg_np, top_blocks_per_q=top_b_scan
+                        q_scan, top_blocks_per_q=top_b_scan
                     )
                     if cand_blks.size == 0:
                         continue
@@ -1084,9 +1103,20 @@ class HorizonDeltaSoftmaxL4Cache(_BaseDeltaSoftmaxCache):
             return k_all, v_all, bias_2d, lm_end, surv_q_off
 
         # Cold L4 path: splice `[sinks | retrieved_cold_l4 | active_non_sink | tail | sub]`
-        cold_k, cold_v, cold_lm = self.retrieve_cold_for_query(
-            q_sub, scale=scale, dtype=keys_sub.dtype
-        )
+        # Reuse cached cold working set across `refresh_interval` single-token decode steps.
+        if step == 1 and self.refresh_interval > 1 and self._cold_dec_cache is not None and self._cold_dec_age < self.refresh_interval:
+            cold_k, cold_v, cold_lm = self._cold_dec_cache
+            self._cold_dec_age += 1
+        else:
+            cold_k, cold_v, cold_lm = self.retrieve_cold_for_query(
+                q_sub, scale=scale, dtype=keys_sub.dtype
+            )
+            if step == 1 and self.refresh_interval > 1:
+                self._cold_dec_cache = (cold_k, cold_v, cold_lm)
+                self._cold_dec_age = 1
+            else:
+                self._cold_dec_cache = None
+                self._cold_dec_age = 0
         n_cold_ret = int(cold_lm.shape[2])
         prot_s = min(self.sink_blocks, n_act)
         n_non_sink = n_act - prot_s
@@ -1398,6 +1428,7 @@ def make_delta_softmax_horizonkv_cache(
     recent_blocks: Optional[int] = None,
     top_cold_pages: int = 16,
     box_top_blocks: int = 48,
+    refresh_interval: int = 1,
     sector_align: bool = False,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
@@ -1445,6 +1476,7 @@ def make_delta_softmax_horizonkv_cache(
                         layer_idx=li,
                         top_cold_pages=top_cold_pages,
                         box_top_blocks=box_top_blocks,
+                        refresh_interval=refresh_interval,
                         sector_align=sector_align,
                         encrypt_l4=bool(encrypt_l4 or encryption_key is not None),
                         _session_cipher=sc,
@@ -1663,6 +1695,7 @@ def save_delta_softmax_session(
                         "sink_blocks": int(c.sink_blocks),
                         "recent_blocks": int(c.recent_blocks),
                         "top_cold_pages": int(c.top_cold_pages),
+                        "refresh_interval": int(c.refresh_interval),
                         "box_top_blocks": int(c.box_top_blocks),
                         "sector_align": bool(c.sector_align),
                         "offset": int(c.offset),
@@ -1775,6 +1808,7 @@ def load_delta_softmax_session(
     session_dir: Union[str, Path],
     *,
     top_cold_pages: Optional[int] = None,
+    refresh_interval: Optional[int] = None,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     require_encryption: bool = False,
 ) -> list[Any]:
@@ -1872,6 +1906,7 @@ def load_delta_softmax_session(
                     layer_idx=li,
                     top_cold_pages=eff_top_cold,
                     box_top_blocks=int(lm.get("box_top_blocks", 48)),
+                    refresh_interval=max(1, int(lm.get("refresh_interval", 1) if refresh_interval is None else refresh_interval)),
                     sector_align=bool(lm.get("sector_align", False)),
                     encrypt_l4=sc is not None,
                     unlink_on_close=False,

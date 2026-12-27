@@ -10,9 +10,11 @@ import math
 import os
 from pathlib import Path
 
-import mlx.core as mx
 import numpy as np
 import pytest
+
+pytest.importorskip("mlx", reason="Apple Silicon MLX backend not available on this platform")
+import mlx.core as mx  # noqa: E402
 
 from palimpsest.mlx_x0 import qwen4_hkv
 from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache, exact_index_bounds, exact_index_encode
@@ -98,6 +100,8 @@ def test_exact_select_equals_bruteforce_random(tmp_path: Path, mode: str, k: int
     try:
         _append(c, keys)
         assert c._xq_n == c.n_blocks == n
+        if mode != "ram":
+            assert c.host_bytes() >= n * (DI + 4), "host_bytes() must account for resident INT8 exact_select index"
         surv = []
         for qi in range(6):
             q = (rng.standard_normal((4, DI)) + keys[rng.integers(n)].astype(np.float32)).astype(np.float32)
@@ -106,6 +110,7 @@ def test_exact_select_equals_bruteforce_random(tmp_path: Path, mode: str, k: int
         assert min(surv) >= k and max(surv) < n  # the screen prunes something
     finally:
         c.close()
+        assert c._xq_codes is None and c._xq_n == 0
 
 
 def test_exact_select_prefetch_and_snapshot(tmp_path: Path) -> None:

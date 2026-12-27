@@ -3398,3 +3398,115 @@ def test_audit7_full_prompt_generate_step_wrapper_exact_parity(tmp_path: Path):
         close_cache(mc_ref)
         close_cache(mc_wrap)
 
+
+@pytest.mark.parametrize("use_disk", [False, True])
+def test_issue30_gqa_l4_cumulative_causal_multifact_decode_seed(tmp_path: Path, use_disk: bool) -> None:
+    """Issue #30 regression (@enilsen16):
+    1. `GroupL4Archive.query_per_token_causal` returns a strictly causal cumulative union mask
+       (`mask[s]` includes retrievals from `0..s` and NEVER leaks from `s+1..S-1`).
+    2. When a multi-fact query chunk ends with a neutral trailing token (e.g. `\\n`), `mask[-1]`
+       and `LayerState._l4_cache_pos_sets` retain ALL earlier query-token facts for subsequent
+       `C == 1` FlashDecode steps across `refresh_interval`.
+    """
+    from horizonkv.gqa_cache import HorizonGQACache
+    from palimpsest.mlx_x0.l4_archive import GroupL4Archive, L4Config
+
+    D = 32
+    rng = np.random.default_rng(3030)
+    n_cold = 96  # 6 full B=16 blocks
+    k_f = rng.standard_normal((n_cold, D)).astype(np.float32) * 0.2
+    v_f = rng.standard_normal((n_cold, D)).astype(np.float32) * 0.2
+
+    # Plant 3 orthogonal facts at distant positions (blocks 0, 2, 4)
+    f0 = np.zeros(D, dtype=np.float32); f0[0:4] = 8.0
+    f1 = np.zeros(D, dtype=np.float32); f1[8:12] = 8.0
+    f2 = np.zeros(D, dtype=np.float32); f2[16:20] = 8.0
+    f_neutral = np.zeros(D, dtype=np.float32); f_neutral[24:28] = 8.0
+    pos_facts = [5, 37, 69]
+    k_f[pos_facts[0]] = f0
+    k_f[pos_facts[1]] = f1
+    k_f[pos_facts[2]] = f2
+    k_f[85] = f_neutral  # neutral distractor matched only by trailing token
+
+    ks = np.maximum(np.max(np.abs(k_f), axis=-1) / 127.0, 1e-6).astype(np.float16)
+    vs = np.maximum(np.max(np.abs(v_f), axis=-1) / 127.0, 1e-6).astype(np.float16)
+    ki = np.clip(np.rint(k_f / ks[:, None].astype(np.float32)), -127, 127).astype(np.int8)
+    vi = np.clip(np.rint(v_f / vs[:, None].astype(np.float32)), -127, 127).astype(np.int8)
+    pos_arr = (np.arange(n_cold, dtype=np.int32) + 10).astype(np.int32)
+    abs_facts = [p + 10 for p in pos_facts]
+
+    arch = GroupL4Archive(
+        d_h=D,
+        disk_path=(tmp_path / "issue30_g0") if use_disk else None,
+        box_block_size=16,
+        box_top_blocks=2,
+        unlink_on_close=True,
+    )
+    try:
+        arch.append_evicted(ki, vi, ks, vs, pos_arr)
+
+        # 4-token question: [Rose(f0), Henry(f1), Sarah(f2), "\n"(f_neutral)]
+        q_a = np.stack([f0, f1, f2, f_neutral], axis=0)[None, :, :]  # (N_REP=1, S=4, D)
+        res_a = arch.query_per_token_causal(q_a, k_per_q=1, expand_lo=0, expand_hi=0)
+        assert res_a is not None
+        _, _, _, _, pos_a, mask_a = res_a
+        assert mask_a.shape[0] == 4
+
+        # Token 0 sees ONLY fact 0 (never future facts 1 or 2)
+        seen_0 = set(pos_a[mask_a[0]].tolist())
+        assert abs_facts[0] in seen_0
+        assert abs_facts[1] not in seen_0 and abs_facts[2] not in seen_0
+
+        # Token 1 sees facts 0 and 1 (never future fact 2)
+        seen_1 = set(pos_a[mask_a[1]].tolist())
+        assert {abs_facts[0], abs_facts[1]}.issubset(seen_1)
+        assert abs_facts[2] not in seen_1
+
+        # Final trailing token ("\n") retains ALL THREE earlier-token facts + its own!
+        seen_last = set(pos_a[mask_a[-1]].tolist())
+        assert set(abs_facts).issubset(seen_last), (
+            f"Trailing query token lost earlier multi-fact retrievals: expected {abs_facts} in {seen_last}"
+        )
+
+        # Strict causality proof: mutate tokens 2..3 -> tokens 0..1 retrieved positions MUST be identical!
+        q_b = q_a.copy()
+        q_b[0, 2] = -f2
+        q_b[0, 3] = -f0
+        res_b = arch.query_per_token_causal(q_b, k_per_q=1, expand_lo=0, expand_hi=0)
+        assert res_b is not None
+        _, _, _, _, pos_b, mask_b = res_b
+        assert set(pos_a[mask_a[0]].tolist()) == set(pos_b[mask_b[0]].tolist())
+        assert set(pos_a[mask_a[1]].tolist()) == set(pos_b[mask_b[1]].tolist())
+
+        # End-to-end HorizonGQACache / X0LayerState check: _l4_cache_pos_sets after the 4-token question retains all 3 facts!
+        gqa_c = HorizonGQACache(
+            n_q=1,
+            n_kv=1,
+            head_dim=D,
+            layer_idx=0,
+            hot_window=8,
+            k_ep=[0],
+            l4_mask=[True],
+            disk_dir=(tmp_path / "issue30_st") if use_disk else None,
+            refresh_interval=16,
+        )
+        try:
+            st = gqa_c.layer_state
+            st.cfg.l4_cfg = L4Config(enabled=True, k_per_query=1, expand_lo=0, expand_hi=0, refresh_interval=16)
+            st.l4_archives[0].append_evicted(ki, vi, ks, vs, pos_arr)
+            st.t = 120
+            q_mx = mx.array(q_a, dtype=mx.float32)
+            k_mx = mx.zeros((1, 4, D), dtype=mx.float32)
+            v_mx = mx.zeros((1, 4, D), dtype=mx.float32)
+            out = st.forward_chunk(q_mx, k_mx, q_mx, k_mx, v_mx, query_l4=True, scale=D**-0.5)
+            mx.eval(out)
+            assert st._l4_cache is not None
+            assert set(abs_facts).issubset(st._l4_cache_pos_sets[0]), (
+                f"LayerState._l4_cache dropped earlier facts: {abs_facts} vs {st._l4_cache_pos_sets[0]}"
+            )
+        finally:
+            gqa_c.close()
+    finally:
+        arch.close()
+
+

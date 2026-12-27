@@ -1509,7 +1509,8 @@ class X0LayerState:
                 tail = mx.concatenate([prev[:, head_sz:, :], kn], axis=1)[:, -tail_sz:, :]
                 self._bank_raw_k = mx.concatenate([head, tail], axis=1)
 
-        # Cache query-prefill final-token L4 working set for subsequent C==1 FlashDecode steps;
+        # Cache the cumulative causal L4 working set from the query chunk (l4_chunk_masks[g][-1]
+        # is the strictly causal union over tokens 0..S-1) for subsequent C==1 FlashDecode steps;
         # invalidate any stale _l4_cache when a multi-token non-query chunk (C > 1, query_l4=False) runs.
         if (not can_flash) and query_l4 and self.has_l4:
             if any(p4 is not None for p4 in l4_chunk_pages):

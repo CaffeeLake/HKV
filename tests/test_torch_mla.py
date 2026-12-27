@@ -2831,7 +2831,7 @@ def test_load_session_rejects_mismatched_format_version(tmp_path: Path):
     envelope = json.loads(meta_path.read_text(encoding="utf-8"))
     assert envelope["format_version"] == 1  # sanity: what we write
 
-    for bad in (0, 2, 99, "1", None):
+    for bad in (0, 2, 99, "1", True, None):
         tampered = dict(envelope)
         if bad is None:
             tampered.pop("format_version", None)

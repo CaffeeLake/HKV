@@ -1269,3 +1269,59 @@ def test_attach_save_load_cache_stats_delta_softmax_universal(tmp_path: Path) ->
         horizonkv.close_cache(caches)
 
 
+def test_delta_softmax_attach_max_pages_and_refresh_interval(tmp_path: Path) -> None:
+    """Issue #20 follow-up (@pgg3): `horizonkv.attach()` forwards `max_pages` and `refresh_interval`,
+    caching cold L4 decode retrievals across `refresh_interval` steps and reducing disk reads."""
+    mx.random.seed(2026)
+    model = MockHybridDeltaSoftmaxModel(vocab_size=128, hidden_size=64)
+    # Give model a huge default max_pages_per_layer=512 so attach(max_pages=6) proves explicit override works!
+    model.args = types.SimpleNamespace(
+        dsoft=types.SimpleNamespace(block_size=16, evict_eps=0.01, max_pages_per_layer=512, sink_blocks=2, recent_blocks=2)
+    )
+    mx.eval(model.parameters())
+
+    horizonkv.attach(model, nvme_dir=tmp_path / "ds_ri", max_pages=6, refresh_interval=4, sector_align=True)
+    assert model._horizonkv_info["max_pages"] == 6
+    assert model._horizonkv_info["refresh_interval"] == 4
+
+    caches = model.make_cache()
+    reopened = None
+    try:
+        ds: HorizonDeltaSoftmaxL4Cache = caches[1]
+        assert ds.max_pages == 6
+        assert ds.refresh_interval == 4
+
+        rng = np.random.default_rng(321)
+        seq = rng.integers(20, 120, size=(1, 256), dtype=np.int32)
+        for s0 in range(0, 256, 64):
+            mx.eval(model(mx.array(seq[:, s0 : s0 + 64]), cache=caches))
+        assert ds.spilled_pages_l4 > 0 and ds.n_cold_pages > 0
+
+        # Step 1 after prefill refreshes cold working set; steps 2, 3, 4 MUST reuse cache (0 new disk reads)!
+        mx.eval(model(mx.array([[25]], dtype=mx.int32), cache=caches))
+        io_after_1 = ds.l4_io_stats()["l4_blocks_read"]
+        for tok in (26, 27, 28):
+            mx.eval(model(mx.array([[tok]], dtype=mx.int32), cache=caches))
+        io_after_4 = ds.l4_io_stats()["l4_blocks_read"]
+        assert io_after_4 == io_after_1, (
+            f"Expected 0 extra L4 reads during cached decode steps 2..4, got {io_after_1} -> {io_after_4}"
+        )
+
+        # Step 5 hits refresh_interval=4 boundary and triggers a fresh L4 read
+        mx.eval(model(mx.array([[29]], dtype=mx.int32), cache=caches))
+        io_after_5 = ds.l4_io_stats()["l4_blocks_read"]
+        assert io_after_5 > io_after_4, "Expected fresh L4 read on step 5 (refresh_interval=4 boundary)"
+
+        # Verify refresh_interval persists through save_session / load_session
+        sdir = tmp_path / "ds_ri_sess"
+        horizonkv.save_session(caches, sdir)
+        reopened = horizonkv.load_session(sdir)
+        assert reopened[1].refresh_interval == 4
+        assert reopened[1].max_pages == 6
+    finally:
+        if reopened is not None:
+            horizonkv.close_cache(reopened)
+        horizonkv.close_cache(caches)
+
+
+

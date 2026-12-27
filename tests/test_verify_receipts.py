@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -26,6 +27,28 @@ def _load_verifier():
 _VERIFIER = _load_verifier()
 
 
+def _stage_isolated_repo(root: Path, readme_text: str) -> None:
+    """Create a symlink-free isolated repo root for receipt/README mutation tests (Windows-safe, Issue #25)."""
+    shutil.copytree(REPO_ROOT / "reports", root / "reports")
+    (root / "README.md").write_text(readme_text, encoding="utf-8")
+    # Materialize lightweight stubs for every existing relative Markdown link target outside reports/
+    for target in re.findall(r"\]\(([^)]+)\)", readme_text):
+        if target.startswith(("http://", "https://", "#", "mailto:")):
+            continue
+        clean = target.split("#", 1)[0]
+        if not clean or clean == "README.md" or clean.startswith("reports/"):
+            continue
+        src = REPO_ROOT / clean
+        dst = root / clean
+        if dst.exists() or not src.exists():
+            continue
+        if src.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.touch()
+
+
 class TestVerifyReceipts(unittest.TestCase):
     def _verify_mutated_readme(self, old: str, new: str) -> list[str]:
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
@@ -34,19 +57,14 @@ class TestVerifyReceipts(unittest.TestCase):
         self.assertNotEqual(mutated, readme)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for entry in REPO_ROOT.iterdir():
-                if entry.name != "README.md":
-                    (root / entry.name).symlink_to(entry)
-            (root / "README.md").write_text(mutated, encoding="utf-8")
+            _stage_isolated_repo(root, mutated)
             return _VERIFIER.verify_all(root)
 
     def _verify_mutated_receipt(self, filename: str, mutator) -> list[str]:
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for entry in REPO_ROOT.iterdir():
-                if entry.name != "reports":
-                    (root / entry.name).symlink_to(entry)
-            shutil.copytree(REPO_ROOT / "reports", root / "reports")
+            _stage_isolated_repo(root, readme)
             target = root / "reports" / filename
             data = json.loads(target.read_text(encoding="utf-8"))
             mutator(data)
@@ -392,16 +410,12 @@ class TestVerifyReceipts(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for entry in REPO_ROOT.iterdir():
-                if entry.name not in ("README.md", "reports"):
-                    (root / entry.name).symlink_to(entry)
-            shutil.copytree(REPO_ROOT / "reports", root / "reports")
+            _stage_isolated_repo(root, exact_readme)
             target = root / "reports" / "phase10_v030_1m_receipt.json"
             data = json.loads(target.read_text(encoding="utf-8"))
             data["peak_gpu_gib"] = 32.199
             target.write_text(json.dumps(data), encoding="utf-8")
 
-            (root / "README.md").write_text(exact_readme, encoding="utf-8")
             self.assertEqual(_VERIFIER.verify_all(root), [])
 
             (root / "README.md").write_text(disp_readme, encoding="utf-8")

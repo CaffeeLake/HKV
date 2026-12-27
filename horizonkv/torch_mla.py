@@ -325,7 +325,7 @@ _SESSION_FORMAT_VERSION = 1
 def _require_session_format_version(envelope: dict[str, Any], sdir: Path) -> None:
     """Reject sessions whose `format_version` is missing or not the one we write."""
     fv = envelope.get("format_version")
-    if fv != _SESSION_FORMAT_VERSION:
+    if type(fv) is not int or fv != _SESSION_FORMAT_VERSION:
         raise ValueError(
             f"Refusing to load session in {sdir}: format_version {fv!r} "
             f"(this build writes {_SESSION_FORMAT_VERSION}). The session was written "
@@ -3168,13 +3168,14 @@ class TorchHorizonMLACache:
         qc_np: np.ndarray,
         qp_np: np.ndarray,
         ub: np.ndarray,
+        mid: np.ndarray,
         raw_boxes: bytes | memoryview | np.ndarray,
         cnt: int,
     ) -> np.ndarray:
-        """Compute analytical width-debiased upper bound `UB(q, b) - E_q[R(q, b)]` for Stage-1a Super-Boxes.
+        """Compute analytical width-debiased upper bound `UB - 0.5*Mid - 0.9*E_q[R]` for Stage-1a Super-Boxes.
 
-        Cancels uniform coordinate-box scale inflation across 128-token Super-Boxes while preserving
-        directional needle alignment with zero extra disk bytes.
+        Cancels uniform coordinate-box scale inflation and noisy 128-token midpoint variance while
+        retaining positive midpoint alignment (+0.5*Mid) and directional needle expansion with zero extra disk bytes.
         """
         if cnt <= 0:
             return ub
@@ -3188,7 +3189,7 @@ class TorchHorizonMLACache:
         l1_qc = np.abs(qc_np).sum(axis=1)
         l1_qp = np.abs(qp_np).sum(axis=1)
         exp_r = np.float32(0.5) * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
-        return ub - exp_r
+        return ub - np.float32(0.5) * mid - np.float32(0.9) * exp_r
 
     def _scan_index_topk(
         self,
@@ -3256,15 +3257,17 @@ class TorchHorizonMLACache:
                     + c_dp * (qp_norm[:, None] * pe_abs_all[b0:b1][None, :])
                 ).to(torch.float32)
                 ub = ub_c + ub_p + ub_margin
+                mid = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
+                    qp, (0.5 * (pe_min + pe_max)).T
+                ) * ps[None, :]
                 if use_deb:
                     assert l1_qc is not None and l1_qp is not None
                     hw_c = (c_max - c_min).mean(dim=1) * cs
                     hw_p = (pe_max - pe_min).mean(dim=1) * ps
-                    alt = ub - 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                    exp_r = 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                    alt = ub - 0.5 * mid - 0.9 * exp_r
                 else:
-                    alt = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
-                        qp, (0.5 * (pe_min + pe_max)).T
-                    ) * ps[None, :]
+                    alt = mid
                 ku_c, km_c = min(k_ub, cnt), min(k_mid, cnt)
                 if ku_c >= cnt:
                     vu, iu = ub, torch.arange(cnt, device=dev, dtype=torch.int32)[None, :].expand_as(ub)
@@ -3290,7 +3293,7 @@ class TorchHorizonMLACache:
                 cnt = b1 - b0
                 raw_slice = self._res_ram_buf[b0 * xsz : b1 * xsz]
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw_slice, cnt)
-                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw_slice, cnt) if use_deb else mid
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, mid, raw_slice, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, k_ub, offset=b0)
                 vm, im = self._topk_2d_np(alt, k_mid, offset=b0)
                 top_ub_v.append(vu)
@@ -3307,7 +3310,7 @@ class TorchHorizonMLACache:
                 raw = self._pread_sbox_range(b0, cnt) if kind == "sbox" else self._pread_box_range(b0, cnt)
                 nvme_bytes += cnt * disk_xsz
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw, cnt)
-                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw, cnt) if use_deb else mid
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, mid, raw, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, k_ub, offset=b0)
                 vm, im = self._topk_2d_np(alt, k_mid, offset=b0)
                 top_ub_v.append(vu)
@@ -3362,15 +3365,17 @@ class TorchHorizonMLACache:
                     + c_dp * (qp_norm[:, None] * pe_abs_norm[None, :])
                 ).to(torch.float32)
                 ub = ub_c + ub_p + ub_margin
+                mid = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
+                    qp, (0.5 * (pe_min + pe_max)).T
+                ) * ps[None, :]
                 if use_deb:
                     assert l1_qc is not None and l1_qp is not None
                     hw_c = (c_max - c_min).mean(dim=1) * cs
                     hw_p = (pe_max - pe_min).mean(dim=1) * ps
-                    alt = ub - 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                    exp_r = 0.5 * (l1_qc[:, None] * hw_c[None, :] + l1_qp[:, None] * hw_p[None, :])
+                    alt = ub - 0.5 * mid - 0.9 * exp_r
                 else:
-                    alt = torch.matmul(qc, (0.5 * (c_min + c_max)).T) * cs[None, :] + torch.matmul(
-                        qp, (0.5 * (pe_min + pe_max)).T
-                    ) * ps[None, :]
+                    alt = mid
 
                 ku_c, km_c = min(k_ub, cnt), min(k_mid, cnt)
                 if ku_c >= cnt:
@@ -3791,7 +3796,7 @@ class TorchHorizonMLACache:
                 cnt = b1 - b0
                 raw_slice = memoryview(arr[b0:b1]).cast("B")
                 ub, mid = self._score_boxes_raw_cpu(qc_np, qp_np, raw_slice, cnt)
-                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, raw_slice, cnt) if use_deb else mid
+                alt = self._width_debiased_ub_cpu(qc_np, qp_np, ub, mid, raw_slice, cnt) if use_deb else mid
                 vu, iu = self._topk_2d_np(ub, ku, offset=b0)
                 vm, im = self._topk_2d_np(alt, km, offset=b0)
                 tv_u.append(vu)

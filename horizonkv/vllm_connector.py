@@ -106,10 +106,15 @@ if _IS_WINDOWS:
     def _flock(fd: int, operation: int) -> None:
         """POSIX flock() equivalent on Windows using msvcrt.locking.
 
-        msvcrt.locking locks a byte range; we lock byte 0 for 1 byte to emulate
-        whole-file advisory locking. Semantics match flock() closely enough for
-        the reader-pin / registry-lock patterns used here.
+        msvcrt.locking locks relative to the current file offset, so we always seek to byte 0
+        before locking/unlocking 1 byte. For blocking locks (LOCK_EX / LOCK_SH), we retry with
+        bounded backoff on PermissionError/EDEADLK contention (Issue #25) because msvcrt.LK_LOCK
+        stops retrying after ~10 seconds or raises PermissionError under heavy thread contention.
         """
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
         if operation & LOCK_UN:
             try:
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
@@ -122,13 +127,20 @@ if _IS_WINDOWS:
             except OSError:
                 raise BlockingIOError
             return
-        if operation & LOCK_EX:
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            return
-        if operation & LOCK_SH:
-            # msvcrt has no shared lock; emulate with exclusive (conservative).
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            return
+        if operation & (LOCK_EX | LOCK_SH):
+            # msvcrt has no shared lock; emulate with exclusive + bounded retry/backoff.
+            deadline = time.monotonic() + 30.0
+            sleep_s = 0.005
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(sleep_s)
+                    sleep_s = min(sleep_s * 1.5, 0.05)
         raise ValueError(f"Unsupported lock operation: {operation}")
 
 else:
