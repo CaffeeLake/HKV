@@ -1,6 +1,7 @@
-"""Pure-CPU unit test suite for `horizonkv.vllm_connector` (vLLM v1 KVConnector).
+"""Unit test suite for `horizonkv.vllm_connector` (vLLM v1 KVConnector).
 
-STRICTLY CPU-ONLY (`device="cpu"`): never touches CUDA, MPS, or MLX/Metal GPU.
+CPU-only by default (`device="cpu"`), plus `test_vllm_connector_mps_multilayer_roundtrip`
+which exercises Apple Silicon MPS when `torch.backends.mps.is_available()` (falling back to CPU).
 """
 
 from __future__ import annotations
@@ -3033,3 +3034,540 @@ def test_23_p1_fp8_guard_and_p2_fixes(tmp_path: Path, monkeypatch):
         assert reloaded[0]._dec_age == orig_dec_age
     finally:
         reloaded.close()
+
+
+# ---------------------------------------------------------------------------
+# Test 24: vLLM 0.32.0 keyword vllm_config constructor + SBOX-8 / tier_policy config
+# ---------------------------------------------------------------------------
+
+
+def test_vllm_keyword_vllm_config_constructor_and_sbox_tier_config(tmp_path: Path, monkeypatch):
+    """Verify Issue #11 keyword constructor `HorizonKVConnector(vllm_config=..., role=..., kv_cache_config=...)`,
+    all positional/config/error forms, and propagation of `sbox_size`, `box_index_mode`, `tier_policy`,
+    and `host_ram_budget_mib` through `HorizonKVConnectorConfig` into `TorchHorizonMLASession`
+    (including `.mla.sbox` creation on save)."""
+    import horizonkv.vllm_connector as vc
+    from horizonkv.torch_mla import TorchHorizonMLASession
+
+    torch.manual_seed(2424)
+    nvme_dir = tmp_path / "nvme_issue11"
+    d_c, d_pe, num_layers = 64, 16, 2
+    sink, hot_window, box_B = 16, 64, 16
+    T = 512  # n_cold = 432 -> 27 blocks -> 3 SBOX-8 superboxes!
+
+    from types import SimpleNamespace
+
+    def _make_mock_vllm_cfg(extra_cfg: dict):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    kv_lora_rank=d_c,
+                    qk_rope_head_dim=d_pe,
+                    num_hidden_layers=num_layers,
+                ),
+                dtype=torch.float32,
+                model="deepseek-ai/DeepSeek-V3",
+            ),
+            cache_config=SimpleNamespace(block_size=16),
+            device_config=SimpleNamespace(device_type="cpu"),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config=dict(extra_cfg),
+            ),
+        )
+
+    mock_kcc = SimpleNamespace(num_layers=num_layers, num_blocks=64)
+
+    # 1. Verify ambiguous both-passed and neither-passed raise TypeError
+    plain_cfg = HorizonKVConnectorConfig(
+        nvme_dir=nvme_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=num_layers,
+        device="cpu",
+        dtype=torch.float32,
+    )
+    mock_cfg_parse = _make_mock_vllm_cfg(
+        {
+            "nvme_dir": str(nvme_dir),
+            "sink": sink,
+            "hot_window": hot_window,
+            "box_block_size": box_B,
+            "sbox_size": 8,
+            "box_index_mode": "ram",
+            "tier_policy": "ram_first",
+            "host_ram_budget_mib": 128.5,
+        }
+    )
+
+    with pytest.raises(TypeError, match="both `config` and `vllm_config`"):
+        HorizonKVConnector(plain_cfg, KVConnectorRole.WORKER, mock_kcc, vllm_config=mock_cfg_parse)
+    with pytest.raises(TypeError, match="requires `config` or `vllm_config`"):
+        HorizonKVConnector()
+
+    # 2. Verify validation of new v0.4.0/v0.5.0 config fields
+    with pytest.raises(ValueError, match="sbox_size"):
+        HorizonKVConnectorConfig(nvme_dir=nvme_dir, sbox_size=-1)
+    with pytest.raises(ValueError, match="box_index_mode"):
+        HorizonKVConnectorConfig(nvme_dir=nvme_dir, box_index_mode="invalid")
+    with pytest.raises(ValueError, match="tier_policy"):
+        HorizonKVConnectorConfig(nvme_dir=nvme_dir, tier_policy="invalid")
+    with pytest.raises(ValueError, match="host_ram_budget_mib"):
+        HorizonKVConnectorConfig(nvme_dir=nvme_dir, host_ram_budget_mib=-5.0)
+
+    # 3. Verify all constructor forms: keyword vllm_config, positional vllm_config, keyword config
+    with HorizonKVConnector(
+        vllm_config=mock_cfg_parse,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=mock_kcc,
+    ) as kw_conn:
+        assert isinstance(kw_conn, KVConnectorBase_V1)
+        assert kw_conn.role == KVConnectorRole.WORKER
+        assert kw_conn._vllm_config is mock_cfg_parse
+        assert kw_conn._kv_cache_config is mock_kcc
+        assert kw_conn.config.sbox_size == 8
+        assert kw_conn.config.box_index_mode == "ram"
+        assert kw_conn.config.tier_policy == "ram_first"
+        assert kw_conn.config.host_ram_budget_mib == pytest.approx(128.5)
+
+    with HorizonKVConnector(mock_cfg_parse, KVConnectorRole.SCHEDULER, mock_kcc) as pos_conn:
+        assert pos_conn.role == KVConnectorRole.SCHEDULER
+        assert pos_conn.config.sbox_size == 8
+        assert pos_conn.config.box_index_mode == "ram"
+        assert pos_conn.config.tier_policy == "ram_first"
+        assert pos_conn.config.host_ram_budget_mib == pytest.approx(128.5)
+
+    with HorizonKVConnector(config=plain_cfg, role=KVConnectorRole.WORKER) as cfg_kw_conn:
+        assert cfg_kw_conn.config is plain_cfg
+        assert cfg_kw_conn.config.sbox_size == 8
+        assert cfg_kw_conn.config.box_index_mode == "disk"
+        assert cfg_kw_conn.config.tier_policy == "nvme"
+        assert cfg_kw_conn.config.host_ram_budget_mib is None
+
+    # 4. Save via keyword-constructed connector and verify .mla.sbox creation + disk_bytes accounting
+    save_vllm_cfg = _make_mock_vllm_cfg(
+        {
+            "nvme_dir": str(nvme_dir),
+            "sink": sink,
+            "hot_window": hot_window,
+            "box_block_size": box_B,
+            "sbox_size": 8,
+            "box_index_mode": "disk",
+            "tier_policy": "nvme",
+            "host_ram_budget_mib": 64.0,
+            "mode": "full_restore",
+        }
+    )
+    token_ids = [41000 + i for i in range(T)]
+    c_layers = [torch.randn((T, d_c), dtype=torch.float32) for _ in range(num_layers)]
+    pe_layers = [torch.randn((T, d_pe), dtype=torch.float32) for _ in range(num_layers)]
+
+    with HorizonKVConnector(
+        vllm_config=save_vllm_cfg,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=mock_kcc,
+    ) as writer:
+        tel = _save_multilayer_prefix(
+            writer,
+            request_id="req-issue11-save",
+            token_ids=token_ids,
+            c_per_layer=c_layers,
+            pe_per_layer=pe_layers,
+            chunk_size=256,
+        )
+        assert tel["sessions_saved"] == 1
+        assert tel["host_bytes"] == 0
+        sdir = Path(tel["sessions"]["req-issue11-save"]["session_dir"])
+        for li in range(num_layers):
+            assert (sdir / f"layer_{li:03d}.mla.blk").is_file()
+            assert (sdir / f"layer_{li:03d}.mla.box").is_file()
+            sbox_path = sdir / f"layer_{li:03d}.mla.sbox"
+            assert sbox_path.is_file(), f"Expected .mla.sbox file for layer {li} with sbox_size=8"
+            assert sbox_path.stat().st_size > 0
+        assert writer.disk_bytes() == tel["nvme_bytes"]
+        assert writer.disk_bytes() > 0
+
+    # 5. Cold load via keyword-constructed connector with non-default box_index_mode="ram"
+    load_vllm_cfg = _make_mock_vllm_cfg(
+        {
+            "nvme_dir": str(nvme_dir),
+            "sink": sink,
+            "hot_window": hot_window,
+            "box_block_size": box_B,
+            "sbox_size": 8,
+            "box_index_mode": "ram",
+            "tier_policy": "nvme",
+            "host_ram_budget_mib": 64.0,
+            "mode": "dc_box_demand",
+            "allow_external_demand_attention": True,
+        }
+    )
+    with HorizonKVConnector(
+        vllm_config=load_vllm_cfg,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=mock_kcc,
+    ) as reader:
+        matched, load_async = reader.get_num_new_matched_tokens(
+            "req-issue11-load", token_ids + [99999], num_computed_tokens=0
+        )
+        assert matched == T
+        assert load_async is False
+        reader.update_state_after_alloc("req-issue11-load", None, matched)
+        reader.bind_connector_metadata(reader.build_connector_meta())
+        reader.start_load_kv()
+        loaded_sess = reader._loaded_sessions["req-issue11-load"]
+        if hasattr(loaded_sess, "tier_policy"):
+            assert loaded_sess.tier_policy == "nvme"
+        if hasattr(loaded_sess, "host_ram_budget_mib"):
+            assert loaded_sess.host_ram_budget_mib == pytest.approx(64.0)
+        for li in range(num_layers):
+            layer = loaded_sess[li]
+            assert layer.sbox_size == 8
+            assert layer.n_sboxes == (432 // 16) // 8  # 27 // 8 == 3
+            assert layer.box_index_mode == "ram"
+            if hasattr(layer, "tier_policy"):
+                assert layer.tier_policy == "nvme"
+            if hasattr(layer, "host_ram_budget_mib"):
+                assert layer.host_ram_budget_mib == pytest.approx(64.0 / num_layers)
+
+    # 6. Verify all 4 v0.4.0/v0.5.0 kwargs are forwarded to TorchHorizonMLASession save & load_session
+    #    whenever TorchHorizonMLASession exposes those parameters.
+    recorded_save: list[dict] = []
+    recorded_load: list[dict] = []
+    real_cls = TorchHorizonMLASession
+
+    class _SpySession:
+        def __new__(
+            cls,
+            *args,
+            sbox_size: int = 8,
+            box_index_mode: str = "disk",
+            tier_policy: str = "nvme",
+            host_ram_budget_mib: float | None = None,
+            **kwargs,
+        ):
+            recorded_save.append(
+                {
+                    "sbox_size": sbox_size,
+                    "box_index_mode": box_index_mode,
+                    "tier_policy": tier_policy,
+                    "host_ram_budget_mib": host_ram_budget_mib,
+                }
+            )
+            fwd = vc._filter_supported_kwargs(
+                real_cls,
+                {
+                    "sbox_size": sbox_size,
+                    "box_index_mode": box_index_mode,
+                    "tier_policy": tier_policy,
+                    "host_ram_budget_mib": host_ram_budget_mib,
+                },
+            )
+            return real_cls(*args, **fwd, **kwargs)
+
+        @classmethod
+        def load_session(
+            cls,
+            session_dir,
+            *,
+            sbox_size: int | None = None,
+            box_index_mode: str | None = None,
+            tier_policy: str | None = None,
+            host_ram_budget_mib: float | None = None,
+            **kwargs,
+        ):
+            recorded_load.append(
+                {
+                    "sbox_size": sbox_size,
+                    "box_index_mode": box_index_mode,
+                    "tier_policy": tier_policy,
+                    "host_ram_budget_mib": host_ram_budget_mib,
+                }
+            )
+            fwd = vc._filter_supported_kwargs(
+                real_cls.load_session,
+                {
+                    "sbox_size": sbox_size,
+                    "box_index_mode": box_index_mode,
+                    "tier_policy": tier_policy,
+                    "host_ram_budget_mib": host_ram_budget_mib,
+                },
+            )
+            return real_cls.load_session(session_dir, **fwd, **kwargs)
+
+    spy_dir = tmp_path / "nvme_spy_forward"
+    spy_vllm_cfg = _make_mock_vllm_cfg(
+        {
+            "nvme_dir": str(spy_dir),
+            "sink": sink,
+            "hot_window": hot_window,
+            "box_block_size": box_B,
+            "sbox_size": 4,
+            "box_index_mode": "ram",
+            "tier_policy": "ram_first",
+            "host_ram_budget_mib": 512.0,
+            "mode": "dc_box_demand",
+            "allow_external_demand_attention": True,
+        }
+    )
+    monkeypatch.setattr(vc, "TorchHorizonMLASession", _SpySession)
+    with HorizonKVConnector(
+        vllm_config=spy_vllm_cfg,
+        role=KVConnectorRole.WORKER,
+        kv_cache_config=mock_kcc,
+    ) as spy_conn:
+        _save_multilayer_prefix(
+            spy_conn,
+            request_id="req-spy",
+            token_ids=token_ids,
+            c_per_layer=c_layers,
+            pe_per_layer=pe_layers,
+        )
+        m, _ = spy_conn.get_num_new_matched_tokens("req-spy-load", token_ids + [99999], 0)
+        assert m == T
+        spy_conn.update_state_after_alloc("req-spy-load", None, m)
+        spy_conn.bind_connector_metadata(spy_conn.build_connector_meta())
+        spy_conn.start_load_kv()
+
+    assert recorded_save == [
+        {
+            "sbox_size": 4,
+            "box_index_mode": "ram",
+            "tier_policy": "ram_first",
+            "host_ram_budget_mib": 512.0,
+        }
+    ]
+    assert recorded_load == [
+        {
+            "sbox_size": 4,
+            "box_index_mode": "ram",
+            "tier_policy": "ram_first",
+            "host_ram_budget_mib": 512.0,
+        }
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Test 25: Multi-layer MPS (or CPU fallback) full_restore + dc_box_demand roundtrip
+# ---------------------------------------------------------------------------
+
+
+def test_vllm_connector_mps_multilayer_roundtrip(tmp_path: Path):
+    """Full multi-layer save -> cold reload -> `full_restore` paged KV scatter + `dc_box_demand`
+    on Apple Silicon MPS (when available, else CPU), verifying tensor device placement
+    and exact numerical parity."""
+    target_device = "mps" if torch.backends.mps.is_available() else "cpu"
+    dev = torch.device(target_device)
+
+    torch.manual_seed(2525)
+    nvme_dir = tmp_path / f"nvme_roundtrip_{target_device}"
+    d_c, d_pe, num_layers = 64, 16, 4
+    sink, hot_window, box_B, block_size = 16, 64, 16, 16
+    T = 512  # 16 sink + 432 cold (27 B=16 blocks -> 3 SBOX-8 superboxes) + 64 hot
+    H = 4
+    num_req_blocks = T // block_size  # 32 blocks
+    total_pool_blocks = 48
+
+    # Plant 1 high-SNR cold needle per layer, including cross-block boundaries
+    needle_positions = [
+        sink + 3 * box_B + 15,   # crosses block 3 -> 4
+        sink + 9 * box_B + 0,    # crosses block 8 <- 9
+        sink + 15 * box_B + 14,  # crosses block 15 -> 16
+        sink + 21 * box_B + 7,   # interior of block 21
+    ]
+
+    c_orig: list[torch.Tensor] = []
+    pe_orig: list[torch.Tensor] = []
+    needle_c_list: list[torch.Tensor] = []
+    needle_pe_list: list[torch.Tensor] = []
+
+    for li in range(num_layers):
+        nc = F.normalize(torch.randn((d_c,), dtype=torch.float32), dim=-1) * math.sqrt(d_c)
+        npe = F.normalize(torch.randn((d_pe,), dtype=torch.float32), dim=-1) * math.sqrt(d_pe)
+        c_t = torch.randn((T, d_c), dtype=torch.float32) * 0.5
+        pe_t = torch.randn((T, d_pe), dtype=torch.float32) * 0.5
+        pos = needle_positions[li]
+        c_t[pos] = nc * 2.5
+        pe_t[pos] = npe * 2.5
+        c_orig.append(c_t.to(dev))
+        pe_orig.append(pe_t.to(dev))
+        needle_c_list.append(nc.to(dev))
+        needle_pe_list.append(npe.to(dev))
+
+    token_ids = [51000 + i for i in range(T)]
+    names = _layer_names(num_layers)
+
+    from types import SimpleNamespace
+
+    def _make_vllm_cfg(mode: str, allow_demand: bool = False):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    kv_lora_rank=d_c,
+                    qk_rope_head_dim=d_pe,
+                    num_hidden_layers=num_layers,
+                ),
+                dtype=torch.float32,
+                model="deepseek-ai/DeepSeek-V3",
+            ),
+            cache_config=SimpleNamespace(block_size=block_size),
+            device_config=SimpleNamespace(device_type=target_device),
+            kv_transfer_config=SimpleNamespace(
+                kv_connector_extra_config={
+                    "nvme_dir": str(nvme_dir),
+                    "sink": sink,
+                    "hot_window": hot_window,
+                    "box_block_size": box_B,
+                    "sbox_size": 8,
+                    "box_index_mode": "disk",
+                    "tier_policy": "nvme",
+                    "box_top_blocks": 8,
+                    "top_tokens": 32,
+                    "k_per_query": 4,
+                    "max_cand_blocks": 12,
+                    "max_l4_tokens": 96,
+                    "mode": mode,
+                    "allow_external_demand_attention": allow_demand,
+                    "device": target_device,
+                    "dtype": "float32",
+                }
+            ),
+        )
+
+    # 1. Save all 4 layers from target_device tensors via keyword vllm_config constructor
+    with HorizonKVConnector(
+        vllm_config=_make_vllm_cfg("full_restore"),
+        role=KVConnectorRole.WORKER,
+    ) as writer:
+        tel = _save_multilayer_prefix(
+            writer,
+            request_id="req-mps-save",
+            token_ids=token_ids,
+            c_per_layer=c_orig,
+            pe_per_layer=pe_orig,
+            chunk_size=256,
+        )
+        assert tel["sessions_saved"] == 1
+        assert tel["host_bytes"] == 0
+        sdir = Path(tel["sessions"]["req-mps-save"]["session_dir"])
+        for li in range(num_layers):
+            assert (sdir / f"layer_{li:03d}.mla.blk").is_file()
+            assert (sdir / f"layer_{li:03d}.mla.box").is_file()
+            assert (sdir / f"layer_{li:03d}.mla.sbox").is_file()
+
+    # 2. Cold reload #1: full_restore paged KV scatter directly onto target_device
+    perm = torch.randperm(total_pool_blocks).tolist()
+    alloc_block_ids = perm[:num_req_blocks]
+    free_block_ids = perm[num_req_blocks:]
+    kv_caches = {
+        lname: torch.zeros((total_pool_blocks, block_size, d_c + d_pe), device=dev, dtype=torch.float32)
+        for lname in names
+    }
+
+    with HorizonKVConnector(
+        vllm_config=_make_vllm_cfg("full_restore"),
+        role=KVConnectorRole.WORKER,
+    ) as restorer:
+        matched, load_async = restorer.get_num_new_matched_tokens(
+            "req-mps-full", token_ids + [99999], num_computed_tokens=0
+        )
+        assert matched == T
+        assert load_async is False
+        restorer.update_state_after_alloc("req-mps-full", blocks=alloc_block_ids, num_external_tokens=matched)
+        restorer.bind_connector_metadata(restorer.build_connector_meta())
+        load_summary = restorer.start_load_kv(
+            forward_context={"kv_caches": kv_caches},
+            return_restored_tensors=True,
+        )
+        assert load_summary["requests_loaded"] == 1
+        assert load_summary["host_bytes"] == 0
+
+        for li, lname in enumerate(names):
+            c_out, pe_out, positions, stats = restorer.wait_for_layer_load(lname)
+            assert stats["mode"] == "full_restore"
+            assert stats["tokens_restored"] == T
+            assert stats["blocks_scattered"] == num_req_blocks
+            assert c_out.device.type == target_device
+            assert pe_out.device.type == target_device
+            assert positions.device.type == target_device
+            assert kv_caches[lname].device.type == target_device
+
+            # Free blocks untouched
+            assert float(kv_caches[lname][free_block_ids].abs().max().item()) == 0.0
+
+            scattered = kv_caches[lname][alloc_block_ids].reshape(T, d_c + d_pe)
+            c_paged = scattered[:, :d_c]
+            pe_paged = scattered[:, d_c:]
+            assert torch.equal(c_paged, c_out)
+            assert torch.equal(pe_paged, pe_out)
+
+            # Exact parity on unquantized L0 sinks & L1_hot
+            assert float((c_paged[:sink] - c_orig[li][:sink]).abs().max().item()) < 1e-5
+            assert float((c_paged[-hot_window:] - c_orig[li][-hot_window:]).abs().max().item()) < 1e-5
+
+            # Exact int8 dequant parity (cos > 0.999) on cold archive & full sequence
+            cold_slice = slice(sink, T - hot_window)
+            cos_cold = float(
+                F.cosine_similarity(
+                    c_paged[cold_slice].reshape(1, -1),
+                    c_orig[li][cold_slice].reshape(1, -1),
+                ).item()
+            )
+            cos_full = float(
+                F.cosine_similarity(
+                    scattered.reshape(1, -1),
+                    torch.cat([c_orig[li], pe_orig[li]], dim=-1).reshape(1, -1),
+                ).item()
+            )
+            assert cos_cold > 0.999, f"Layer {li} cold cos={cos_cold:.6f}"
+            assert cos_full > 0.999, f"Layer {li} full cos={cos_full:.6f}"
+
+    # 3. Cold reload #2: dc_box_demand sparse retrieval on target_device
+    attn_scale = 4.0 / math.sqrt(float(d_c + d_pe))
+    with HorizonKVConnector(
+        vllm_config=_make_vllm_cfg("dc_box_demand", allow_demand=True),
+        role=KVConnectorRole.WORKER,
+    ) as worker:
+        matched, _ = worker.get_num_new_matched_tokens(
+            "req-mps-demand", token_ids + [99999], num_computed_tokens=0
+        )
+        assert matched == T
+        worker.update_state_after_alloc("req-mps-demand", blocks=None, num_external_tokens=matched)
+        worker.bind_connector_metadata(worker.build_connector_meta())
+        demand_summary = worker.start_load_kv(forward_context=None)
+        assert demand_summary["requests_loaded"] == 1
+        assert demand_summary["host_bytes"] == 0
+
+        for li, lname in enumerate(names):
+            q_abs = (F.normalize(torch.randn((H, 1, d_c), dtype=torch.float32), dim=-1) * math.sqrt(d_c)).to(dev)
+            q_pe = (F.normalize(torch.randn((H, 1, d_pe), dtype=torch.float32), dim=-1) * math.sqrt(d_pe)).to(dev)
+            q_abs[0, 0] = needle_c_list[li]
+            q_pe[0, 0] = needle_pe_list[li]
+
+            c_kv, k_pe, positions, stats = worker.wait_for_layer_load(
+                lname,
+                q_nope_abs=q_abs,
+                q_pe=q_pe,
+            )
+            assert stats["mode"] == "dc_box_demand"
+            assert stats["host_bytes"] == 0
+            assert stats["prune_ratio"] > 0.0
+            assert c_kv.device.type == target_device
+            assert k_pe.device.type == target_device
+            assert positions.device.type == target_device
+
+            pos = needle_positions[li]
+            pos_set = set(positions.detach().cpu().tolist())
+            assert set(range(pos - 1, pos + 5)).issubset(pos_set), (
+                f"Layer {li} missing cross-block needle span around {pos}"
+            )
+
+            out_dc = torch_mla_absorbed_attention(q_abs, q_pe, c_kv, k_pe, scale=attn_scale)
+            out_ref = torch_mla_absorbed_attention(q_abs, q_pe, c_orig[li], pe_orig[li], scale=attn_scale)
+            assert out_dc.device.type == target_device
+            cos_ref = float(
+                F.cosine_similarity(
+                    out_dc[0, 0].float().unsqueeze(0),
+                    out_ref[0, 0].float().unsqueeze(0),
+                ).item()
+            )
+            assert cos_ref > 0.999, f"Layer {li} MPS/CPU dc_box vs dense cos={cos_ref:.6f}"

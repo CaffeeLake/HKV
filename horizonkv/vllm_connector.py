@@ -360,13 +360,17 @@ def _npz_array_to_tensor(arr: np.ndarray, dtype_name: str) -> torch.Tensor:
 
 
 def _dir_nvme_bytes(session_dir: Path) -> int:
-    """Measure exact `.mla.blk` + `.mla.box` bytes on disk inside `session_dir`."""
+    """Measure exact `.mla.blk` + `.mla.box` + `.mla.sbox` bytes on disk inside `session_dir`."""
     if not session_dir.exists():
         return 0
     total = 0
     try:
         for p in session_dir.iterdir():
-            if p.is_file() and (p.name.endswith(".mla.blk") or p.name.endswith(".mla.box")):
+            if p.is_file() and (
+                p.name.endswith(".mla.blk")
+                or p.name.endswith(".mla.box")
+                or p.name.endswith(".mla.sbox")
+            ):
                 try:
                     total += int(p.stat().st_size)
                 except OSError:
@@ -374,6 +378,29 @@ def _dir_nvme_bytes(session_dir: Path) -> int:
     except OSError:
         pass
     return total
+
+
+def _filter_supported_kwargs(fn: Any, candidate_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter `candidate_kwargs` to parameters accepted by `fn` via `inspect.signature`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return {}
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
+
+
+def _effective_box_scan_device(device: str | torch.device, box_scan_device: str) -> str:
+    """Resolve `box_scan_device='auto'` to `'cpu'` on MPS (Apple Silicon avoids unsupported MPS float64 and uses Zig SIMD)."""
+    if str(box_scan_device).strip().lower() == "auto":
+        try:
+            if torch.device(device).type == "mps":
+                return "cpu"
+        except Exception:
+            pass
+    return str(box_scan_device)
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +757,10 @@ class HorizonKVConnectorConfig:
     prefix_chunk_size: int = 16
     async_load: bool = False
     evict_box_page_cache: bool = True
+    sbox_size: int = 8
+    box_index_mode: str = "disk"
+    tier_policy: str = "nvme"
+    host_ram_budget_mib: Optional[float] = None
     return_restored_tensors: bool = False
     model_id: str = ""
     tp_rank: int = 0
@@ -757,6 +788,25 @@ class HorizonKVConnectorConfig:
         self.vllm_block_size = int(self.vllm_block_size)
         self.prefix_chunk_size = int(self.prefix_chunk_size)
         self.evict_box_page_cache = bool(self.evict_box_page_cache)
+        self.sbox_size = int(self.sbox_size)
+        if self.sbox_size < 0:
+            raise ValueError(f"sbox_size must be non-negative, got {self.sbox_size}")
+        self.box_index_mode = str(self.box_index_mode).strip().lower()
+        if self.box_index_mode not in ("disk", "ram", "gpu", "auto"):
+            raise ValueError(
+                f"box_index_mode must be 'disk', 'ram', 'gpu', or 'auto', got {self.box_index_mode!r}"
+            )
+        self.tier_policy = str(self.tier_policy).strip().lower()
+        if self.tier_policy not in ("nvme", "ram_first", "auto"):
+            raise ValueError(
+                f"tier_policy must be 'nvme', 'ram_first', or 'auto', got {self.tier_policy!r}"
+            )
+        if self.host_ram_budget_mib is not None:
+            self.host_ram_budget_mib = float(self.host_ram_budget_mib)
+            if not np.isfinite(self.host_ram_budget_mib) or self.host_ram_budget_mib < 0.0:
+                raise ValueError(
+                    f"host_ram_budget_mib must be finite and non-negative when set, got {self.host_ram_budget_mib}"
+                )
         self.return_restored_tensors = bool(self.return_restored_tensors)
         self.model_id = str(self.model_id)
         self.tp_rank = int(self.tp_rank)
@@ -854,6 +904,14 @@ class HorizonKVConnectorConfig:
             pp_rank = int(raw_pp or 0)
         lora_id = str(extra.pop("lora_id", ""))
         mm_hash = str(extra.pop("mm_hash", ""))
+        sbox_size = int(extra.pop("sbox_size", 8))
+        box_index_mode = str(extra.pop("box_index_mode", "disk")).strip().lower()
+        tier_policy = str(extra.pop("tier_policy", "nvme")).strip().lower()
+        raw_ram_budget = extra.pop("host_ram_budget_mib", None)
+        if raw_ram_budget is None or raw_ram_budget == "":
+            host_ram_budget_mib: Optional[float] = None
+        else:
+            host_ram_budget_mib = float(raw_ram_budget)
 
         known = {
             f.name
@@ -873,6 +931,10 @@ class HorizonKVConnectorConfig:
             pp_rank=pp_rank,
             lora_id=lora_id,
             mm_hash=mm_hash,
+            sbox_size=sbox_size,
+            box_index_mode=box_index_mode,
+            tier_policy=tier_policy,
+            host_ram_budget_mib=host_ram_budget_mib,
             **filtered_extra,
         )
 
@@ -1142,6 +1204,12 @@ class SessionRegistry:
                 if not blk.is_file() or not box.is_file():
                     return False
                 if blk.stat().st_size == 0 or box.stat().st_size == 0:
+                    return False
+            n_sboxes = int(lm.get("n_sboxes", 0))
+            sbox_rel = lm.get("sbox_file")
+            if n_sboxes > 0 and sbox_rel:
+                sbox = sdir / sbox_rel
+                if not sbox.is_file() or sbox.stat().st_size == 0:
                     return False
         return True
 
@@ -1704,23 +1772,52 @@ def _load_torch_mla_session_from_dir(
     box_scan_device: str,
     score_device: str,
     evict_box_page_cache: Optional[bool] = None,
+    sbox_size: Optional[int] = None,
+    box_index_mode: Optional[str] = None,
+    tier_policy: Optional[str] = None,
+    host_ram_budget_mib: Optional[float] = None,
 ) -> TorchHorizonMLASession:
     """Open a persisted NVMe `TorchHorizonMLASession` at `0 B` Host RAM (no cold reads)."""
     sdir = Path(session_dir)
+    eff_box_scan_device = _effective_box_scan_device(device, box_scan_device)
+    tier_candidates: dict[str, Any] = {
+        "host_ram_budget_mib": host_ram_budget_mib,
+    }
+    if sbox_size is not None:
+        tier_candidates["sbox_size"] = int(sbox_size)
+    if box_index_mode is not None:
+        tier_candidates["box_index_mode"] = str(box_index_mode)
+    if tier_policy is not None:
+        tier_candidates["tier_policy"] = str(tier_policy)
+
     if (sdir / "session_meta.json").exists() and (sdir / "hot_state.pt").exists():
+        load_extra = _filter_supported_kwargs(
+            TorchHorizonMLASession.load_session,
+            tier_candidates,
+        )
         sess = TorchHorizonMLASession.load_session(
             sdir,
             device=device,
             dtype=dtype,
-            box_scan_device=box_scan_device,
+            box_scan_device=eff_box_scan_device,
             score_device=score_device,
             evict_box_page_cache=evict_box_page_cache,
             unlink_on_close=False,
+            **load_extra,
         )
     elif (sdir / "meta.json").exists() and (sdir / "state.npz").exists():
         meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8"))
         layer_metas: list[dict[str, Any]] = meta["layers"]
         layers: list[TorchHorizonMLACache] = []
+        per_layer_tier_candidates = dict(tier_candidates)
+        if host_ram_budget_mib is not None:
+            per_layer_tier_candidates["host_ram_budget_mib"] = float(host_ram_budget_mib) / max(
+                1, len(layer_metas)
+            )
+        layer_extra = _filter_supported_kwargs(
+            TorchHorizonMLACache._from_exported_layer,
+            per_layer_tier_candidates,
+        )
         with np.load(sdir / "state.npz") as npz:
             for li, lmeta in enumerate(layer_metas):
                 dtypes_map = lmeta.get("npz_dtypes", {})
@@ -1752,13 +1849,18 @@ def _load_torch_mla_session_from_dir(
                         hot_tensors,
                         device=device,
                         dtype=dtype,
-                        box_scan_device=box_scan_device,
+                        box_scan_device=eff_box_scan_device,
                         score_device=score_device,
                         evict_box_page_cache=evict_box_page_cache,
                         unlink_on_close=False,
+                        **layer_extra,
                     )
                 )
         first = layer_metas[0]
+        sess_extra = _filter_supported_kwargs(
+            TorchHorizonMLASession,
+            tier_candidates,
+        )
         sess = TorchHorizonMLASession(
             num_layers=len(layers),
             kv_lora_rank=int(first["kv_lora_rank"]),
@@ -1768,6 +1870,7 @@ def _load_torch_mla_session_from_dir(
             disk_dir=sdir,
             unlink_on_close=False,
             _layers=layers,
+            **sess_extra,
         )
     else:
         raise FileNotFoundError(
@@ -1780,6 +1883,9 @@ def _load_torch_mla_session_from_dir(
             _fadvise_dontneed(layer._blk_fd, 0, 0)
         if layer._box_fd >= 0 and layer.evict_box_page_cache:
             _fadvise_dontneed(layer._box_fd, 0, 0)
+        sbox_fd = getattr(layer, "_sbox_fd", -1)
+        if sbox_fd >= 0 and layer.evict_box_page_cache:
+            _fadvise_dontneed(sbox_fd, 0, 0)
     return sess
 
 
@@ -1830,6 +1936,8 @@ def _save_torch_mla_session_atomic(
 
         blk_path = sdir / lmeta["blk_file"]
         box_path = sdir / lmeta["box_file"]
+        sbox_rel = lmeta.get("sbox_file")
+        sbox_path = (sdir / sbox_rel) if sbox_rel else None
         layer_index_entries.append(
             {
                 "layer_idx": li,
@@ -1838,11 +1946,15 @@ def _save_torch_mla_session_atomic(
                 "hot_len": int(layer.hot_len),
                 "n_cold": int(layer.n_cold),
                 "n_blocks": int(layer.n_blocks),
+                "n_sboxes": int(getattr(layer, "n_sboxes", 0)),
+                "sbox_size": int(lmeta.get("sbox_size", getattr(layer, "sbox_size", 0))),
                 "tail_n": int(layer._tail_n),
                 "blk_file": lmeta["blk_file"],
                 "box_file": lmeta["box_file"],
+                "sbox_file": sbox_rel,
                 "blk_bytes": int(blk_path.stat().st_size) if blk_path.exists() else 0,
                 "box_bytes": int(box_path.stat().st_size) if box_path.exists() else 0,
+                "sbox_bytes": int(sbox_path.stat().st_size) if (sbox_path is not None and sbox_path.exists()) else 0,
             }
         )
 
@@ -1875,6 +1987,8 @@ def _save_torch_mla_session_atomic(
         "kv_lora_rank": int(first_meta.get("kv_lora_rank", 0)),
         "qk_rope_head_dim": int(first_meta.get("qk_rope_head_dim", 0)),
         "box_block_size": int(first_meta.get("box_block_size", 16)),
+        "sbox_size": int(first_meta.get("sbox_size", 0)),
+        "box_index_mode": str(first_meta.get("box_index_mode", "disk")),
         "sink": int(first_meta.get("sink", 16)),
         "hot_window": int(first_meta.get("hot_window", 512)),
         "dtype": str(first_meta.get("dtype", "bfloat16")),
@@ -1913,24 +2027,36 @@ def _save_torch_mla_session_atomic(
 class HorizonKVConnector(KVConnectorBase_V1):
     """vLLM v1 KVConnector backed by HorizonKV's persistent NVMe DC-Box MLA engine.
 
-    Supports both:
+    Supports:
       - Standalone instantiation: `HorizonKVConnector(HorizonKVConnectorConfig(...))`
-      - Native vLLM v1 instantiation: `HorizonKVConnector(vllm_config, role, kv_cache_config)`
+      - Positional vLLM v1 instantiation: `HorizonKVConnector(vllm_config, role, kv_cache_config)`
+      - Keyword vLLM 0.32.0+ instantiation: `HorizonKVConnector(vllm_config=..., role=..., kv_cache_config=...)`
     """
 
     def __init__(
         self,
-        config: HorizonKVConnectorConfig | Any,
+        config: HorizonKVConnectorConfig | Any = None,
         role: KVConnectorRole = KVConnectorRole.WORKER,
         kv_cache_config: Any = None,
+        *,
+        vllm_config: Any = None,
     ) -> None:
-        if isinstance(config, HorizonKVConnectorConfig):
-            self.config = config
+        if config is not None and vllm_config is not None:
+            raise TypeError(
+                "HorizonKVConnector received both `config` and `vllm_config`; "
+                "pass either `config` or `vllm_config`, not both."
+            )
+        if config is None and vllm_config is None:
+            raise TypeError("HorizonKVConnector requires `config` or `vllm_config`.")
+
+        effective_cfg = vllm_config if config is None else config
+        if isinstance(effective_cfg, HorizonKVConnectorConfig):
+            self.config = effective_cfg
             vllm_cfg = None
         else:
-            vllm_cfg = config
+            vllm_cfg = effective_cfg
             self.config = HorizonKVConnectorConfig.from_vllm_config(
-                config, kv_cache_config=kv_cache_config
+                effective_cfg, kv_cache_config=kv_cache_config
             )
 
         self._validate_load_mode(self.config.mode)
@@ -1997,7 +2123,10 @@ class HorizonKVConnector(KVConnectorBase_V1):
             sig = inspect.signature(super().__init__)
             params = list(sig.parameters.values())
             if len(params) >= 3:
-                super().__init__(vllm_config, role, kv_cache_config)
+                if params[2].kind == inspect.Parameter.KEYWORD_ONLY:
+                    super().__init__(vllm_config, role, kv_cache_config=kv_cache_config)
+                else:
+                    super().__init__(vllm_config, role, kv_cache_config)
             else:
                 super().__init__(vllm_config, role)
         except Exception:
@@ -2635,6 +2764,10 @@ class HorizonKVConnector(KVConnectorBase_V1):
                             box_scan_device=self.config.box_scan_device,
                             score_device=self.config.score_device,
                             evict_box_page_cache=self.config.evict_box_page_cache,
+                            sbox_size=self.config.sbox_size,
+                            box_index_mode=self.config.box_index_mode,
+                            tier_policy=self.config.tier_policy,
+                            host_ram_budget_mib=self.config.host_ram_budget_mib,
                         )
                         break
                     except FileNotFoundError:
@@ -3531,6 +3664,15 @@ class HorizonKVConnector(KVConnectorBase_V1):
             ).resolve()
             spec.session_dir = str(sdir)
         sdir.mkdir(parents=True, exist_ok=True)
+        tier_kwargs = _filter_supported_kwargs(
+            TorchHorizonMLASession,
+            {
+                "sbox_size": self.config.sbox_size,
+                "box_index_mode": self.config.box_index_mode,
+                "tier_policy": self.config.tier_policy,
+                "host_ram_budget_mib": self.config.host_ram_budget_mib,
+            },
+        )
         sess = TorchHorizonMLASession(
             num_layers=self.config.num_layers,
             kv_lora_rank=self.config.kv_lora_rank,
@@ -3549,10 +3691,11 @@ class HorizonKVConnector(KVConnectorBase_V1):
             max_l4_tokens=self.config.max_l4_tokens,
             max_cand_blocks=self.config.max_cand_blocks,
             refresh_interval=self.config.refresh_interval,
-            box_scan_device=self.config.box_scan_device,
+            box_scan_device=_effective_box_scan_device(self.config.device, self.config.box_scan_device),
             score_device=self.config.score_device,
             evict_box_page_cache=self.config.evict_box_page_cache,
             unlink_on_close=False,
+            **tier_kwargs,
         )
         active = _ActiveSaveSession(
             spec=spec,
