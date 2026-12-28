@@ -544,8 +544,9 @@ def prefill(
         - `"auto"`: automatically runs zero-drift layerwise Flash L4 prefill on fresh GQA or
           MLA caches when `T > hot_window`, and chunked streaming otherwise (including Qwen4,
           where `S > 1` is already exact causal, short prompts, and multi-turn continuations).
-        - `"layerwise"`: forces zero-drift layerwise Flash L4 prefill on GQA / MLA caches
-          (requires fresh empty caches). Qwen4/other caches run exact causal chunked forward.
+        - `"layerwise"`: forces zero-drift layerwise Flash L4 prefill on fresh empty GQA, MLA,
+          or Qwen4 caches (eliminates O(T^2) L4 read amplification on Qwen4). Other caches run
+          exact causal chunked forward.
         - `"streaming"`: always runs chunked `model(ids[:, s0:s1], cache=caches)`.
     q_chunk : int
         Query / forward tile size (default: 1024).
@@ -588,6 +589,14 @@ def prefill(
         hot_window = min(int(c.hot_window) for c in mla_caches)
         if mode == "layerwise" or (mode == "auto" and _caches_are_fresh(caches) and T > hot_window):
             return prefill_mla_layerwise_l4(model, ids, caches, q_chunk=q_chunk)
+
+    try:
+        from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache, prefill_qwen4_layerwise_l4
+        qwen4_caches = [c for c in caches if isinstance(c, HorizonQwen4LayerCache)]
+    except Exception:
+        qwen4_caches = []
+    if qwen4_caches and mode == "layerwise":
+        return prefill_qwen4_layerwise_l4(model, ids, caches, q_chunk=q_chunk)
 
     # Streaming fallback (short prompts, multi-turn continuations, Qwen4 exact-causal S>1, or mode="streaming")
     logits: Optional[mx.array] = None
