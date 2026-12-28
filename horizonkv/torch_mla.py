@@ -846,6 +846,21 @@ def _quant_int8_rows_torch(
     return q.cpu().numpy(), scale.squeeze(-1).cpu().numpy()
 
 
+def _quant_int8_rows_np(x_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-token symmetric int8 quantization on CPU NumPy: (M, D) -> (int8 (M, D), fp16 (M,))."""
+    amax = np.abs(x_f32).max(axis=-1, keepdims=True)
+    scale = np.clip(amax / 127.0, _FP16_MIN_POS_F, _FP16_MAX_F).astype(np.float16)
+    q = np.clip(np.round(x_f32 / scale.astype(np.float32)), -127.0, 127.0).astype(np.int8)
+    return q, scale.reshape(-1)
+
+
+def _normalize_cold_quant(cold_quant: str) -> str:
+    cq = str(cold_quant).strip().lower()
+    if cq not in ("int8", "wht4", "wht3"):
+        raise ValueError(f"Unsupported cold_quant={cold_quant!r}; expected 'int8', 'wht4', or 'wht3'.")
+    return cq
+
+
 _VALID_TIER_POLICIES = ("nvme", "ram_first", "auto")
 _VALID_BOX_INDEX_MODES = ("disk", "ram", "gpu", "auto")
 
@@ -993,6 +1008,7 @@ def torch_mla_absorbed_attention(
     scale: float,
     mask: Optional[str | torch.Tensor] = None,
     per_query_mask: Optional[torch.Tensor] = None,
+    latent_residual: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Exact absorbed-space MLA attention in PyTorch:
 
@@ -1122,11 +1138,48 @@ def torch_mla_absorbed_attention(
             else:
                 sc = sc + pqt.to(torch.float32)
 
-        probs = F.softmax(sc, dim=-1, dtype=torch.float32)
-        all_masked = ~torch.isfinite(sc).any(dim=-1, keepdim=True)
-        if all_masked.any():
-            probs = torch.where(all_masked, torch.zeros_like(probs), probs)
-        return torch.matmul(probs, cf_sl).to(orig_dtype)
+        if latent_residual is None:
+            probs = F.softmax(sc, dim=-1, dtype=torch.float32)
+            all_masked = ~torch.isfinite(sc).any(dim=-1, keepdim=True)
+            if all_masked.any():
+                probs = torch.where(all_masked, torch.zeros_like(probs), probs)
+            return torch.matmul(probs, cf_sl).to(orig_dtype)
+
+        res_c_raw, res_lz_raw = latent_residual
+        r_c = res_c_raw.to(device=q_c.device, dtype=torch.float32)
+        r_lz = res_lz_raw.to(device=q_c.device, dtype=torch.float32)
+        if r_c.ndim == 2:
+            r_c = r_c[None, :, None, :]
+        elif r_c.ndim == 3:
+            r_c = r_c[None, :, :, :]
+        if r_c.shape[-2] == L and q_len != L:
+            r_c = r_c[:, :, s0:s1, :]
+        if r_lz.ndim == 1:
+            r_lz = r_lz[None, :, None, None]
+        elif r_lz.ndim == 2:
+            r_lz = r_lz[None, :, :, None]
+        elif r_lz.ndim == 3:
+            r_lz = r_lz[None, :, :, :]
+        if r_lz.shape[-2] == L and q_len != L:
+            r_lz = r_lz[:, :, s0:s1, :]
+
+        any_valid = torch.isfinite(sc).any(dim=-1, keepdim=True)
+        safe_sc = torch.where(any_valid, sc, torch.zeros_like(sc))
+        m_e = safe_sc.max(dim=-1, keepdim=True).values
+        exp_e = torch.where(any_valid, torch.exp(safe_sc - m_e), torch.zeros_like(safe_sc))
+        z_e = exp_e.sum(dim=-1, keepdim=True)
+        num_e = torch.matmul(exp_e, cf_sl)
+
+        valid_res = torch.isfinite(r_lz) & any_valid
+        safe_lz = torch.where(valid_res, r_lz, m_e)
+        m_both = torch.maximum(m_e, safe_lz)
+        scale_e = torch.exp(m_e - m_both)
+        w_e = z_e * scale_e
+        w_r = torch.where(valid_res, torch.exp(safe_lz - m_both), torch.zeros_like(m_both))
+        den = torch.clamp(w_e + w_r, min=1e-30)
+        out_f32 = (num_e * scale_e + r_c * w_r) / den
+        out_f32 = torch.where(any_valid, out_f32, torch.zeros_like(out_f32))
+        return out_f32.to(orig_dtype)
 
     # Bound transient score matrix to O(H * 128 * T) even on the very first large prefill call!
     q_tile = 128
@@ -1188,6 +1241,8 @@ class TorchHorizonMLACache:
         unlink_on_close: bool = True,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        value_residual: bool = False,
+        cold_quant: str = "int8",
         _session_cipher: Optional[Any] = None,
         _layer_cipher: Optional[Any] = None,
         _open_existing: bool = False,
@@ -1266,6 +1321,19 @@ class TorchHorizonMLACache:
         self._dec_pe: Optional[torch.Tensor] = None
         self._dec_pos: Optional[torch.Tensor] = None
         self._dec_age: int = 0
+        self.value_residual: bool = bool(value_residual)
+        self.cold_quant: str = _normalize_cold_quant(cold_quant)
+        self._wht_bits: int = 4 if self.cold_quant == "wht4" else (3 if self.cold_quant == "wht3" else 0)
+        self._rc_wht: int = 0
+        self._rp_wht: int = 0
+        self._mu_c: Optional[np.ndarray] = None
+        self._mu_pe: Optional[np.ndarray] = None
+        self._dec_res_c: Optional[torch.Tensor] = None
+        self._dec_res_pe: Optional[torch.Tensor] = None
+        self._dec_res_log_z: Optional[torch.Tensor] = None
+        self._dec_res_log_neff: Optional[torch.Tensor] = None
+        self._dec_res_fresh: bool = False
+        self._last_sel_cold_idx: Optional[np.ndarray] = None
 
         # Double-buffered async background NVMe prefetch state & telemetry
         self._pending_prefetch: Optional[concurrent.futures.Future] = None
@@ -1292,6 +1360,21 @@ class TorchHorizonMLACache:
             ],
             align=False,
         )
+        if self._wht_bits > 0:
+            from horizonkv.wht_quant import wht_any_record_bytes
+
+            self._rc_wht = wht_any_record_bytes(dc, self._wht_bits)
+            self._rp_wht = wht_any_record_bytes(dpe, self._wht_bits)
+            self._disk_blk_dtype = np.dtype(
+                [
+                    ("c_wht", np.uint8, (B, self._rc_wht)),
+                    ("pe_wht", np.uint8, (B, self._rp_wht)),
+                    ("pos", np.int32, (B,)),
+                ],
+                align=False,
+            )
+        else:
+            self._disk_blk_dtype = self._blk_dtype
         self._box_dtype = np.dtype(
             [
                 ("c_min", np.int8, (dc,)),
@@ -1303,7 +1386,7 @@ class TorchHorizonMLACache:
             ],
             align=False,
         )
-        self._blk_bytes: int = int(self._blk_dtype.itemsize)
+        self._blk_bytes: int = int(self._disk_blk_dtype.itemsize)
         self._box_bytes: int = int(self._box_dtype.itemsize)
 
         # Optional hardware-accelerated per-session AES-256-GCM AEAD L4 encryption
@@ -1952,6 +2035,8 @@ class TorchHorizonMLACache:
             "refresh_phase": self.refresh_phase,
             "async_prefetch": self.async_prefetch,
             "encrypt_l4": self.encrypt_l4,
+            "cold_quant": self.cold_quant,
+            "value_residual": self.value_residual,
             "refresh_count": self._refresh_count,
             "sync_refresh_count": self._sync_refresh_count,
             "async_prefetch_submits": self._async_prefetch_submits,
@@ -2163,6 +2248,111 @@ class TorchHorizonMLACache:
         self._sbox_tail_n = rem
         return written
 
+    def _pack_blocks_and_boxes(
+        self,
+        c_s: np.ndarray,    # (cnt, B, d_c) int8
+        pe_s: np.ndarray,   # (cnt, B, d_pe) int8
+        cs_s: np.ndarray,   # (cnt, B) float16
+        ps_s: np.ndarray,   # (cnt, B) float16
+        pos_s: np.ndarray,  # (cnt, B) int32
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pack `(cnt, B)` int8 rows into `self._disk_blk_dtype` (int8 or WHT-4/3) + sound `_box_dtype`."""
+        cnt = int(c_s.shape[0])
+        B = self.box_block_size
+        if self._wht_bits == 0:
+            blks = np.empty((cnt,), dtype=self._blk_dtype)
+            blks["c"] = c_s
+            blks["pe"] = pe_s
+            blks["cs"] = cs_s
+            blks["ps"] = ps_s
+            blks["pos"] = pos_s
+            c_min, c_max, c_scale = _compute_box_bounds(c_s, cs_s)
+            pe_min, pe_max, pe_scale = _compute_box_bounds(pe_s, ps_s)
+        else:
+            from horizonkv.wht_quant import wht_dequantize_any, wht_quantize_any
+
+            c_f32 = (c_s.astype(np.float32) * cs_s.astype(np.float32)[:, :, None]).reshape(cnt * B, self.d_c)
+            pe_f32 = (pe_s.astype(np.float32) * ps_s.astype(np.float32)[:, :, None]).reshape(cnt * B, self.d_pe)
+            if self._mu_c is None:
+                n_cal = min(cnt * B, 64)
+                self._mu_c = c_f32[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+                self._mu_pe = pe_f32[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+            c_wht = wht_quantize_any(c_f32 - self._mu_c[None, :], bits=self._wht_bits)
+            pe_wht = wht_quantize_any(pe_f32 - self._mu_pe[None, :], bits=self._wht_bits)
+
+            blks = np.empty((cnt,), dtype=self._disk_blk_dtype)
+            blks["c_wht"] = c_wht.reshape(cnt, B, self._rc_wht)
+            blks["pe_wht"] = pe_wht.reshape(cnt, B, self._rp_wht)
+            blks["pos"] = pos_s
+
+            c_rec = wht_dequantize_any(c_wht, dim=self.d_c, bits=self._wht_bits) + self._mu_c[None, :]
+            pe_rec = wht_dequantize_any(pe_wht, dim=self.d_pe, bits=self._wht_bits) + self._mu_pe[None, :]
+            c64 = c_rec.astype(np.float64).reshape(cnt, B, self.d_c)
+            p64 = pe_rec.astype(np.float64).reshape(cnt, B, self.d_pe)
+            c_min, c_max, c_scale = _pack_minmax_bounds(c64.min(axis=1), c64.max(axis=1))
+            pe_min, pe_max, pe_scale = _pack_minmax_bounds(p64.min(axis=1), p64.max(axis=1))
+
+        boxes = np.empty((cnt,), dtype=self._box_dtype)
+        boxes["c_min"] = c_min
+        boxes["c_max"] = c_max
+        boxes["pe_min"] = pe_min
+        boxes["pe_max"] = pe_max
+        boxes["c_scale"] = c_scale
+        boxes["pe_scale"] = pe_scale
+        return blks, boxes
+
+    def _decode_disk_blocks_raw(self, raw: bytes, cnt: int) -> np.ndarray:
+        """Decode `cnt` raw `_disk_blk_dtype` records into in-memory `self._blk_dtype`."""
+        if self._wht_bits == 0:
+            return np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+        from horizonkv.wht_quant import wht_dequantize_any
+
+        B = self.box_block_size
+        warr = np.frombuffer(raw, dtype=self._disk_blk_dtype, count=cnt)
+        c_rec = wht_dequantize_any(warr["c_wht"].reshape(cnt * B, self._rc_wht), dim=self.d_c, bits=self._wht_bits)
+        pe_rec = wht_dequantize_any(warr["pe_wht"].reshape(cnt * B, self._rp_wht), dim=self.d_pe, bits=self._wht_bits)
+        if self._mu_c is not None:
+            c_rec = c_rec + self._mu_c[None, :]
+        if self._mu_pe is not None:
+            pe_rec = pe_rec + self._mu_pe[None, :]
+        c_i8, cs_f16 = _quant_int8_rows_np(c_rec)
+        pe_i8, ps_f16 = _quant_int8_rows_np(pe_rec)
+        out = np.empty((cnt,), dtype=self._blk_dtype)
+        out["c"] = c_i8.reshape(cnt, B, self.d_c)
+        out["pe"] = pe_i8.reshape(cnt, B, self.d_pe)
+        out["cs"] = cs_f16.reshape(cnt, B)
+        out["ps"] = ps_f16.reshape(cnt, B)
+        out["pos"] = warr["pos"]
+        return out
+
+    def _pread_blk_range_raw_disk(self, b0: int, cnt: int) -> bytes:
+        """Read (and decrypt) contiguous plaintext `_disk_blk_dtype` range `[b0, b0 + cnt)` across base + delta."""
+        if cnt <= 0:
+            return b""
+        bsz = self._disk_blk_bytes
+        if not self._base_readonly or self._delta_blk_fd < 0 or (b0 + cnt) <= self._base_n_blocks:
+            raw = self._fd_pread(self._blk_fd, cnt * bsz, b0 * bsz, drop_cache=True)
+            if self._layer_cipher is not None:
+                return self._layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
+            return raw
+        if b0 >= self._base_n_blocks:
+            local_b0 = b0 - self._base_n_blocks
+            raw = self._fd_pread(self._delta_blk_fd, cnt * bsz, local_b0 * bsz, drop_cache=True)
+            if self._delta_layer_cipher is not None:
+                return self._delta_layer_cipher.decrypt_records("blk", b0, raw, self._blk_bytes)
+            return raw
+        n_base = self._base_n_blocks - b0
+        n_delta = cnt - n_base
+        raw_base = self._fd_pread(self._blk_fd, n_base * bsz, b0 * bsz, drop_cache=True)
+        raw_delta = self._fd_pread(self._delta_blk_fd, n_delta * bsz, 0, drop_cache=True)
+        if self._layer_cipher is not None:
+            raw_base = self._layer_cipher.decrypt_records("blk", b0, raw_base, self._blk_bytes)
+        if self._delta_layer_cipher is not None:
+            raw_delta = self._delta_layer_cipher.decrypt_records(
+                "blk", self._base_n_blocks, raw_delta, self._blk_bytes
+            )
+        return raw_base + raw_delta
+
     def _write_blocks_disk(
         self,
         c_b: np.ndarray,    # (nb, B, d_c) int8
@@ -2179,29 +2369,9 @@ class TorchHorizonMLACache:
         for s0 in range(0, nb, sub_batch):
             s1 = min(s0 + sub_batch, nb)
             cnt = s1 - s0
-            c_s = c_b[s0:s1]
-            pe_s = pe_b[s0:s1]
-            cs_s = cs_b[s0:s1]
-            ps_s = ps_b[s0:s1]
-            pos_s = pos_b[s0:s1]
-
-            blks = np.empty((cnt,), dtype=self._blk_dtype)
-            blks["c"] = c_s
-            blks["pe"] = pe_s
-            blks["cs"] = cs_s
-            blks["ps"] = ps_s
-            blks["pos"] = pos_s
-
-            c_min, c_max, c_scale = _compute_box_bounds(c_s, cs_s)
-            pe_min, pe_max, pe_scale = _compute_box_bounds(pe_s, ps_s)
-
-            boxes = np.empty((cnt,), dtype=self._box_dtype)
-            boxes["c_min"] = c_min
-            boxes["c_max"] = c_max
-            boxes["pe_min"] = pe_min
-            boxes["pe_max"] = pe_max
-            boxes["c_scale"] = c_scale
-            boxes["pe_scale"] = pe_scale
+            blks, boxes = self._pack_blocks_and_boxes(
+                c_b[s0:s1], pe_b[s0:s1], cs_b[s0:s1], ps_b[s0:s1], pos_b[s0:s1]
+            )
 
             if self._base_readonly:
                 self._ensure_delta_files()
@@ -2492,13 +2662,12 @@ class TorchHorizonMLACache:
             runs.append((s0, s1, cnt, off, global_offset + local_b0))
             total_bytes += cnt * bsz
 
-        blk_dtype = self._blk_dtype
         if len(runs) <= 2:
             for s0, s1, cnt, off, glob_b0 in runs:
                 raw = self._fd_pread(fd, cnt * bsz, off, drop_cache=True, parallel=True)
                 if lcipher is not None:
                     raw = lcipher.decrypt_records("blk", glob_b0, raw, plain_bsz)
-                out[s0:s1] = np.frombuffer(raw, dtype=blk_dtype, count=cnt)
+                out[s0:s1] = self._decode_disk_blocks_raw(raw, cnt)
         else:
             pool = _get_nvme_pool()
 
@@ -2507,7 +2676,7 @@ class TorchHorizonMLACache:
                 raw = self._fd_pread(fd, cnt * bsz, off, drop_cache=True, parallel=False)
                 if lcipher is not None:
                     raw = lcipher.decrypt_records("blk", glob_b0, raw, plain_bsz)
-                return s0, s1, np.frombuffer(raw, dtype=blk_dtype, count=cnt)
+                return s0, s1, self._decode_disk_blocks_raw(raw, cnt)
 
             futs = [pool.submit(_fetch_run, run) for run in runs]
             # Wait for ALL workers before propagating any exception so fd is never closed mid-pread
@@ -2834,6 +3003,11 @@ class TorchHorizonMLACache:
             self._dec_pe = None
             self._dec_pos = None
             self._dec_age = 0
+            self._dec_res_c = None
+            self._dec_res_pe = None
+            self._dec_res_log_z = None
+            self._dec_res_log_neff = None
+            self._dec_res_fresh = False
 
         start_pos = self.offset
         pos_all = torch.arange(start_pos, start_pos + L, device=self.device, dtype=torch.int32)
@@ -2993,6 +3167,11 @@ class TorchHorizonMLACache:
         self._dec_pe = None
         self._dec_pos = None
         self._dec_age = 0
+        self._dec_res_c = None
+        self._dec_res_pe = None
+        self._dec_res_log_z = None
+        self._dec_res_log_neff = None
+        self._dec_res_fresh = False
 
         n = max(0, min(int(n), self.offset))
         if n == self.offset:
@@ -3003,6 +3182,8 @@ class TorchHorizonMLACache:
             self.n_sink = 0
             self.hot_len = 0
             self.hot_head = 0
+            self._mu_c = None
+            self._mu_pe = None
             self.sink_c.zero_()
             self.sink_pe.zero_()
             self.sink_pos.fill_(-1)
@@ -4174,7 +4355,9 @@ class TorchHorizonMLACache:
         # Fast path when entire cold archive fits under budget (and no padded tokens to skip)
         eff_fast_budget = min(ttok if ttok > 0 else kpq, self.max_l4_tokens)
         if kpm_np is None and n <= eff_fast_budget:
-            c_out, pe_out, pos_out, blk_bytes = self._gather_cold_indices(np.arange(n, dtype=np.int32))
+            all_idx = np.arange(n, dtype=np.int32)
+            c_out, pe_out, pos_out, blk_bytes = self._gather_cold_indices(all_idx)
+            self._last_sel_cold_idx = all_idx
             dt_ms = (time.perf_counter() - t0) * 1000.0
             sel_payload_b = int(n * (self._pcie_tok_int8_bytes + 4))
             sel_dt_b = int(n * (self.d_c + self.d_pe) * self.sink_c.element_size())
@@ -4503,6 +4686,7 @@ class TorchHorizonMLACache:
             )
 
         c_out, pe_out, pos_out, extra_blk_bytes = self._gather_cold_indices(sel, cached_blks=blk_cache)
+        self._last_sel_cold_idx = sel
         verify_ms = (time.perf_counter() - t_v0) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -5125,8 +5309,10 @@ class TorchHorizonMLACache:
                 and self._dec_age < self.refresh_interval
             ):
                 self._dec_age += 1
+                self._dec_res_fresh = False
                 c_l4, pe_l4, pos_l4 = self._dec_c, self._dec_pe, self._dec_pos
             else:
+                self._dec_res_fresh = True
                 is_first_warm = self._dec_c is None
                 consumed_prefetch = False
                 if (
@@ -5177,6 +5363,7 @@ class TorchHorizonMLACache:
                         c_l4 = torch.cat([c_l4, c_new], dim=0) if c_l4.shape[0] > 0 else c_new
                         pe_l4 = torch.cat([pe_l4, pe_new], dim=0) if pe_l4.shape[0] > 0 else pe_new
                         pos_l4 = torch.cat([pos_l4, pos_new], dim=0) if pos_l4.shape[0] > 0 else pos_new
+                    self._last_sel_cold_idx = (pos_l4.detach().to(device="cpu", dtype=torch.int32).numpy() - self.sink)
                     pref_stats_copy = dict(pref_stats)
                     pref_stats_copy["async_prefetch_wait_ms"] = wait_ms
                     pref_stats_copy["n_cold"] = self._n_cold
@@ -5239,6 +5426,11 @@ class TorchHorizonMLACache:
             self._dec_pe = None
             self._dec_pos = None
             self._dec_age = 0
+            self._dec_res_c = None
+            self._dec_res_pe = None
+            self._dec_res_log_z = None
+            self._dec_res_log_neff = None
+            self._dec_res_fresh = False
 
         # 3. L1_hot chronological ring
         if self.hot_len > 0:
@@ -5288,6 +5480,162 @@ class TorchHorizonMLACache:
         if return_mask:
             ret_list.append(active_pq_mask)
         return tuple(ret_list)
+
+    @torch.no_grad()
+    def compute_pruned_latent_residual(
+        self,
+        q_nope_abs: torch.Tensor,  # (B, H, 1, d_c) or (H, 1, d_c) or (H, d_c)
+        q_pe: torch.Tensor,        # (B, H, 1, d_pe) or (H, 1, d_pe) or (H, d_pe)
+        scale: float,
+        fetched_cold_idx: Optional[np.ndarray] = None,
+        *,
+        chunk_blocks: int = 16384,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Compute Zero-Drop Latent Moment Residual `(c_res, pe_res, log_z_res, log_n_eff)` from pruned cold blocks.
+
+        Uses 0 B extra storage in absorbed MLA: every pruned block's latent midpoint
+        `0.5 * (c_min + c_max) * c_scale` and rotary midpoint `0.5 * (pe_min + pe_max) * pe_scale`
+        already reside in `.mla.box` (or RAM cold blocks). Excludes any block containing at least
+        one fetched token (zero double-counting and zero outlier-midpoint pull).
+        """
+        B = self.box_block_size
+        nb = self._n_blocks if self.is_disk else (self._n_cold // B)
+        if nb <= 0:
+            return None
+
+        sel = self._last_sel_cold_idx if fetched_cold_idx is None else fetched_cold_idx
+        is_fetched_blk = np.zeros((nb,), dtype=bool)
+        if sel is not None and sel.size > 0:
+            b_hit = sel // B
+            b_hit = b_hit[(b_hit >= 0) & (b_hit < nb)]
+            if b_hit.size > 0:
+                is_fetched_blk[b_hit] = True
+        n_pruned_blks = int((~is_fetched_blk).sum())
+        if n_pruned_blks <= 0:
+            return None
+
+        qc = q_nope_abs.detach().to(device="cpu", dtype=torch.float32).numpy().reshape(-1, self.d_c)
+        qp = q_pe.detach().to(device="cpu", dtype=torch.float32).numpy().reshape(-1, self.d_pe)
+        H = int(qc.shape[0])
+        sc = float(scale)
+
+        m_run = np.full((H,), -np.inf, dtype=np.float64)
+        z_run = np.zeros((H,), dtype=np.float64)
+        num_c = np.zeros((H, self.d_c), dtype=np.float64)
+        num_pe = np.zeros((H, self.d_pe), dtype=np.float64)
+
+        def _accum_chunk(c_mid_f32: np.ndarray, pe_mid_f32: np.ndarray) -> None:
+            nonlocal m_run, z_run, num_c, num_pe
+            if c_mid_f32.shape[0] == 0:
+                return
+            s_mat = (qc @ c_mid_f32.T + qp @ pe_mid_f32.T).astype(np.float64) * sc
+            m_c = s_mat.max(axis=1)
+            m_new = np.maximum(m_run, m_c)
+            alpha = np.where(np.isfinite(m_run), np.exp(np.clip(m_run - m_new, -700.0, 0.0)), 0.0)
+            w = float(B) * np.exp(np.clip(s_mat - m_new[:, None], -700.0, 0.0))
+            z_run = z_run * alpha + w.sum(axis=1)
+            num_c = num_c * alpha[:, None] + w @ c_mid_f32.astype(np.float64)
+            num_pe = num_pe * alpha[:, None] + w @ pe_mid_f32.astype(np.float64)
+            m_run = m_new
+
+        if self.is_disk:
+            if (
+                self.box_index_mode == "ram"
+                and self._res_index_kind == "box"
+                and self._res_ram_buf is not None
+                and self._res_index_count >= nb
+            ):
+                bx_all = np.frombuffer(self._res_ram_buf, dtype=self._box_dtype, count=nb)
+                keep = ~is_fetched_blk
+                if np.any(keep):
+                    bx = bx_all[keep]
+                    c_mid = 0.5 * (bx["c_min"].astype(np.float32) + bx["c_max"].astype(np.float32)) * bx["c_scale"].astype(np.float32)[:, None]
+                    pe_mid = 0.5 * (bx["pe_min"].astype(np.float32) + bx["pe_max"].astype(np.float32)) * bx["pe_scale"].astype(np.float32)[:, None]
+                    _accum_chunk(c_mid, pe_mid)
+            else:
+                for b0 in range(0, nb, chunk_blocks):
+                    b1 = min(b0 + chunk_blocks, nb)
+                    keep = ~is_fetched_blk[b0:b1]
+                    if not np.any(keep):
+                        continue
+                    raw = self._pread_box_range(b0, b1 - b0)
+                    bx = np.frombuffer(raw, dtype=self._box_dtype, count=b1 - b0)[keep]
+                    c_mid = 0.5 * (bx["c_min"].astype(np.float32) + bx["c_max"].astype(np.float32)) * bx["c_scale"].astype(np.float32)[:, None]
+                    pe_mid = 0.5 * (bx["pe_min"].astype(np.float32) + bx["pe_max"].astype(np.float32)) * bx["pe_scale"].astype(np.float32)[:, None]
+                    _accum_chunk(c_mid, pe_mid)
+        else:
+            for b0 in range(0, nb, 2048):
+                b1 = min(b0 + 2048, nb)
+                keep = ~is_fetched_blk[b0:b1]
+                if not np.any(keep):
+                    continue
+                cnt = b1 - b0
+                t0, t1 = b0 * B, b1 * B
+                cf = self._ram_c[t0:t1].astype(np.float32) * self._ram_cs[t0:t1].astype(np.float32)[:, None]
+                pf = self._ram_pe[t0:t1].astype(np.float32) * self._ram_ps[t0:t1].astype(np.float32)[:, None]
+                c_mid = cf.reshape(cnt, B, self.d_c)[keep].mean(axis=1)
+                pe_mid = pf.reshape(cnt, B, self.d_pe)[keep].mean(axis=1)
+                _accum_chunk(c_mid, pe_mid)
+
+        valid = z_run > 0.0
+        if not np.any(valid):
+            return None
+        safe_z = np.where(valid, z_run, 1.0)
+        c_res_np = np.where(valid[:, None], num_c / safe_z[:, None], 0.0).astype(np.float32)
+        pe_res_np = np.where(valid[:, None], num_pe / safe_z[:, None], 0.0).astype(np.float32)
+        log_z_np = np.where(valid, m_run + np.log(safe_z), -np.inf).astype(np.float32)
+
+        s_res = (
+            np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1)
+            + np.sum(qp.astype(np.float64) * pe_res_np.astype(np.float64), axis=-1)
+        ) * sc
+        lo_n = math.log(float(B))
+        hi_n = math.log(float(B * n_pruned_blks))
+        log_neff_np = np.where(valid, np.clip(log_z_np.astype(np.float64) - s_res, lo_n, hi_n), -np.inf).astype(
+            np.float32
+        )
+        return (
+            torch.from_numpy(c_res_np).to(device=self.device, dtype=torch.float32),
+            torch.from_numpy(pe_res_np).to(device=self.device, dtype=torch.float32),
+            torch.from_numpy(log_z_np).to(device=self.device, dtype=torch.float32),
+            torch.from_numpy(log_neff_np).to(device=self.device, dtype=torch.float32),
+        )
+
+    @torch.no_grad()
+    def get_active_latent_residual(
+        self,
+        q_nope_abs: torch.Tensor,
+        q_pe: torch.Tensor,
+        scale: float,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, Gibbs-calibrated between refreshes)."""
+        if not self.value_residual or self._n_cold <= 0:
+            return None
+        if self._dec_res_fresh or self._dec_res_c is None:
+            res = self.compute_pruned_latent_residual(q_nope_abs, q_pe, scale=scale)
+            if res is None:
+                self._dec_res_c = None
+                self._dec_res_pe = None
+                self._dec_res_log_z = None
+                self._dec_res_log_neff = None
+                self._dec_res_fresh = False
+                return None
+            c_res, pe_res, log_z, log_neff = res
+            if self.refresh_interval > 1:
+                self._dec_res_c = c_res
+                self._dec_res_pe = pe_res
+                self._dec_res_log_z = log_z
+                self._dec_res_log_neff = log_neff
+            self._dec_res_fresh = False
+            return c_res, log_z
+
+        if self._dec_res_c is None or self._dec_res_pe is None or self._dec_res_log_neff is None:
+            return None
+        qc = q_nope_abs.detach().to(device=self.device, dtype=torch.float32).reshape(-1, self.d_c)
+        qp = q_pe.detach().to(device=self.device, dtype=torch.float32).reshape(-1, self.d_pe)
+        s_t = (torch.sum(qc * self._dec_res_c, dim=-1) + torch.sum(qp * self._dec_res_pe, dim=-1)) * float(scale)
+        log_z_t = self._dec_res_log_neff + s_t
+        return self._dec_res_c, log_z_t
 
     def all_tier_positions(self) -> dict[str, set[int]]:
         """Inspect exact position sets across `L0`, `L1_hot`, and `L4` (for testing disjointness)."""
@@ -5481,10 +5829,10 @@ class TorchHorizonMLACache:
                     for b0 in range(0, self._n_blocks, sub):
                         b1 = min(b0 + sub, self._n_blocks)
                         cnt = b1 - b0
-                        blk_arr, _ = self._read_blocks_disk(np.arange(b0, b1, dtype=np.int32))
+                        blk_plain = self._pread_blk_range_raw_disk(b0, cnt)
                         box_plain = self._pread_box_range(b0, cnt)
                         blk_enc = dst_layer_cipher.encrypt_records(
-                            "blk", b0, memoryview(blk_arr).tobytes(), self._blk_bytes
+                            "blk", b0, blk_plain, self._blk_bytes
                         )
                         box_enc = dst_layer_cipher.encrypt_records(
                             "box", b0, box_plain, self._box_bytes
@@ -5648,22 +5996,7 @@ class TorchHorizonMLACache:
                         ps_s = self._ram_ps[t0:t1].reshape(cnt, B)
                         pos_s = self._ram_pos[t0:t1].reshape(cnt, B)
 
-                        blks = np.empty((cnt,), dtype=self._blk_dtype)
-                        blks["c"] = c_s
-                        blks["pe"] = pe_s
-                        blks["cs"] = cs_s
-                        blks["ps"] = ps_s
-                        blks["pos"] = pos_s
-
-                        c_min, c_max, c_sc = _compute_box_bounds(c_s, cs_s)
-                        pe_min, pe_max, pe_sc = _compute_box_bounds(pe_s, ps_s)
-                        boxes = np.empty((cnt,), dtype=self._box_dtype)
-                        boxes["c_min"] = c_min
-                        boxes["c_max"] = c_max
-                        boxes["pe_min"] = pe_min
-                        boxes["pe_max"] = pe_max
-                        boxes["c_scale"] = c_sc
-                        boxes["pe_scale"] = pe_sc
+                        blks, boxes = self._pack_blocks_and_boxes(c_s, pe_s, cs_s, ps_s, pos_s)
 
                         if dst_layer_cipher is not None:
                             blk_payload: bytes | memoryview = dst_layer_cipher.encrypt_records(
@@ -5773,6 +6106,9 @@ class TorchHorizonMLACache:
                 else torch.empty((0,), dtype=torch.int32)
             ),
         }
+        if self._mu_c is not None and self._mu_pe is not None:
+            hot_tensors["wht_mu_c"] = torch.from_numpy(self._mu_c.astype(np.float32).copy())
+            hot_tensors["wht_mu_pe"] = torch.from_numpy(self._mu_pe.astype(np.float32).copy())
         meta = {
             "kv_lora_rank": self.d_c,
             "qk_rope_head_dim": self.d_pe,
@@ -5796,6 +6132,8 @@ class TorchHorizonMLACache:
             "sbox_size": self.sbox_size if emit_sbox else 0,
             "box_index_mode": self.box_index_mode,
             "sbox_top_superboxes": self.sbox_top_superboxes,
+            "cold_quant": self.cold_quant,
+            "value_residual": bool(self.value_residual),
             "has_dec_working_set": has_dec,
             "dec_age": int(self._dec_age) if has_dec else 0,
             "offset": self.offset,
@@ -5953,6 +6291,8 @@ class TorchHorizonMLACache:
             host_ram_budget_mib=norm_budget,
             use_o_direct=norm_o_direct,
             unlink_on_close=unlink_on_close,
+            value_residual=bool(meta.get("value_residual", False)),
+            cold_quant=str(meta.get("cold_quant", "int8")),
             _open_existing=True,
             _session_cipher=_session_cipher,
             _layer_cipher=_layer_cipher,
@@ -6066,6 +6406,10 @@ class TorchHorizonMLACache:
         obj._n_blocks = n_blocks
         obj._tail_n = tail_n
         obj._n_cold = n_cold
+
+        if "wht_mu_c" in hot_tensors and "wht_mu_pe" in hot_tensors:
+            obj._mu_c = hot_tensors["wht_mu_c"].detach().cpu().to(torch.float32).numpy().copy()
+            obj._mu_pe = hot_tensors["wht_mu_pe"].detach().cpu().to(torch.float32).numpy().copy()
 
         if should_hydrate_ram:
             try:
@@ -6445,6 +6789,8 @@ class TorchHorizonMLASession:
         unlink_on_close: bool = True,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        value_residual: bool = False,
+        cold_quant: str = "int8",
         _layers: Optional[list[TorchHorizonMLACache]] = None,
     ):
         self.tier_policy: str = _normalize_tier_policy(tier_policy)
@@ -6505,6 +6851,8 @@ class TorchHorizonMLASession:
                             host_ram_budget_mib=per_layer_budget_mib,
                             use_o_direct=self.use_o_direct,
                             unlink_on_close=unlink_on_close,
+                            value_residual=bool(value_residual),
+                            cold_quant=cold_quant,
                             _session_cipher=sc,
                             _layer_cipher=sc.for_layer(li) if sc is not None else None,
                         )
@@ -7459,6 +7807,11 @@ class TorchHorizonMLAAttention(nn.Module):
                 else:
                     K_c, K_pe = fetched
                     active_mask = "causal" if L > 1 else None
+                lat_res = (
+                    layer_cache.get_active_latent_residual(q_nope_abs, q_pe, scale=self.scaling)
+                    if (layer_cache.value_residual and L == 1 and eff_attn_mask is None and layer_cache._n_cold > 0)
+                    else None
+                )
                 out_latent = torch_mla_absorbed_attention(
                     q_nope_abs,
                     q_pe,
@@ -7466,6 +7819,7 @@ class TorchHorizonMLAAttention(nn.Module):
                     K_pe,
                     scale=self.scaling,
                     mask=active_mask,
+                    latent_residual=lat_res,
                 )
             layer_cache.update(c_cur_store, pe_cur_store)
         else:
@@ -7532,6 +7886,8 @@ def _clone_ephemeral_session(template: TorchHorizonMLASession) -> TorchHorizonML
         use_o_direct=ref.use_o_direct,
         unlink_on_close=True,
         encrypt_l4=ref.encrypt_l4,
+        value_residual=ref.value_residual,
+        cold_quant=ref.cold_quant,
         encryption_key=(
             ref._session_cipher._master_key
             if (
@@ -7745,6 +8101,8 @@ def wrap_hf_deepseek_mla(
     unlink_on_close: bool = True,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    value_residual: bool = False,
+    cold_quant: str = "int8",
     resume: bool = False,
     overwrite: bool = False,
 ) -> TorchHorizonMLASession:
@@ -7855,6 +8213,8 @@ def wrap_hf_deepseek_mla(
             unlink_on_close=unlink_on_close if session_dir is None else False,
             encrypt_l4=encrypt_l4,
             encryption_key=encryption_key,
+            value_residual=bool(value_residual),
+            cold_quant=cold_quant,
         )
 
     inner_model = getattr(model, "model", None)

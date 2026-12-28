@@ -293,12 +293,11 @@ def _fp16_scale_ceil(amax: np.ndarray) -> np.ndarray:
     return raw
 
 
-def _compute_sound_box_bounds(
-    x_i8: np.ndarray,   # (nb, B, D) int8
-    s_f16: np.ndarray,  # (nb, B) float16
+def _compute_sound_box_bounds_f32(
+    x_f32: np.ndarray,  # (nb, B, D) float32
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute outward-rounded exact `[bmin, bmax, bscale]` guaranteeing `bmin*s <= xmin` & `bmax*s >= xmax`."""
-    x = x_i8.astype(np.float32) * s_f16.astype(np.float32)[:, :, None]
+    x = np.asarray(x_f32, dtype=np.float32)
     xmin = x.min(axis=1)
     xmax = x.max(axis=1)
     amax = np.maximum(np.abs(xmin), np.abs(xmax)).max(axis=1)
@@ -323,6 +322,22 @@ def _compute_sound_box_bounds(
     return bmin, bmax, bscale
 
 
+def _compute_sound_box_bounds(
+    x_i8: np.ndarray,   # (nb, B, D) int8
+    s_f16: np.ndarray,  # (nb, B) float16
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute outward-rounded exact `[bmin, bmax, bscale]` guaranteeing `bmin*s <= xmin` & `bmax*s >= xmax`."""
+    x = x_i8.astype(np.float32) * s_f16.astype(np.float32)[:, :, None]
+    return _compute_sound_box_bounds_f32(x)
+
+
+def _normalize_cold_quant(cold_quant: str) -> str:
+    cq = str(cold_quant).strip().lower()
+    if cq not in ("int8", "wht4", "wht3"):
+        raise ValueError(f"Unsupported cold_quant={cold_quant!r}; expected 'int8', 'wht4', or 'wht3'.")
+    return cq
+
+
 def mla_absorbed_attention(
     q_nope_abs: mx.array,
     q_pe: mx.array,
@@ -330,6 +345,7 @@ def mla_absorbed_attention(
     k_pe: mx.array,
     scale: float,
     mask: Optional[Any] = None,
+    latent_residual: Optional[tuple[mx.array, mx.array]] = None,
 ) -> mx.array:
     """Exact absorbed-space MLA attention: softmax((q_nope_abs @ c_KV^T + q_pe @ k_pe^T) * scale) @ c_KV.
 
@@ -337,6 +353,9 @@ def mla_absorbed_attention(
     queries, paired with `c_kv` of shape `(B, 1, T, d_c)`, `(B, T, d_c)`, `(1, T, d_c)`, or `(T, d_c)`
     (and matching `k_pe`). Computations run in float32 for exact parity and cast output back to
     `q_nope_abs.dtype`.
+
+    When `latent_residual=(c_res, log_z_res)` is provided, merges the pruned-tail latent centroid
+    via exact online log-sum-exp in float32 (zero extra value storage in absorbed MLA!).
     """
     orig_dtype = q_nope_abs.dtype
     squeeze_batch = False
@@ -391,9 +410,41 @@ def mla_absorbed_attention(
 
     any_valid = mx.any(mx.isfinite(scores), axis=-1, keepdims=True)
     safe_scores = mx.where(any_valid, scores, mx.zeros_like(scores))
-    probs = mx.softmax(safe_scores, axis=-1, precise=True)
-    probs = mx.where(any_valid, probs, mx.zeros_like(probs))
-    out = mx.matmul(probs, cf).astype(orig_dtype)
+    if latent_residual is None:
+        probs = mx.softmax(safe_scores, axis=-1, precise=True)
+        probs = mx.where(any_valid, probs, mx.zeros_like(probs))
+        out = mx.matmul(probs, cf).astype(orig_dtype)
+        return out[0] if squeeze_batch else out
+
+    res_c_raw, res_lz_raw = latent_residual
+    res_c = res_c_raw.astype(mx.float32)
+    res_lz = res_lz_raw.astype(mx.float32)
+    if res_c.ndim == 2:
+        res_c = res_c[None, :, None, :]
+    elif res_c.ndim == 3:
+        res_c = res_c[None, :, :, :]
+    if res_lz.ndim == 1:
+        res_lz = res_lz[None, :, None, None]
+    elif res_lz.ndim == 2:
+        res_lz = res_lz[None, :, :, None]
+    elif res_lz.ndim == 3:
+        res_lz = res_lz[None, :, :, :]
+
+    m_e = mx.max(safe_scores, axis=-1, keepdims=True)
+    exp_e = mx.where(any_valid, mx.exp(safe_scores - m_e), mx.zeros_like(safe_scores))
+    z_e = mx.sum(exp_e, axis=-1, keepdims=True)
+    num_e = mx.matmul(exp_e, cf)
+
+    valid_res = mx.isfinite(res_lz) & any_valid
+    safe_lz = mx.where(valid_res, res_lz, m_e)
+    m_both = mx.maximum(m_e, safe_lz)
+    scale_e = mx.exp(m_e - m_both)
+    w_e = z_e * scale_e
+    w_r = mx.where(valid_res, mx.exp(safe_lz - m_both), mx.zeros_like(m_both))
+    den = mx.maximum(w_e + w_r, mx.array(1e-30, dtype=mx.float32))
+    out_f32 = (num_e * scale_e + res_c * w_r) / den
+    out_f32 = mx.where(any_valid, out_f32, mx.zeros_like(out_f32))
+    out = out_f32.astype(orig_dtype)
     return out[0] if squeeze_batch else out
 
 
@@ -494,6 +545,8 @@ class HorizonMLACache:
         unlink_on_close: bool = True,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        value_residual: bool = False,
+        cold_quant: str = "int8",
         _session_cipher: Optional[Any] = None,
         _layer_cipher: Optional[Any] = None,
     ):
@@ -512,6 +565,13 @@ class HorizonMLACache:
         self.dtype = dtype
         self.disk_path = Path(disk_path) if disk_path is not None else None
         self._unlink_on_close = bool(unlink_on_close)
+        self.value_residual: bool = bool(value_residual)
+        self.cold_quant: str = _normalize_cold_quant(cold_quant)
+        self._wht_bits: int = 4 if self.cold_quant == "wht4" else (3 if self.cold_quant == "wht3" else 0)
+        self._rc_wht: int = 0
+        self._rp_wht: int = 0
+        self._mu_c: Optional[np.ndarray] = None
+        self._mu_pe: Optional[np.ndarray] = None
 
         self.offset: int = 0
         self.n_sink: int = 0
@@ -529,7 +589,15 @@ class HorizonMLACache:
         self._dec_pe: Optional[mx.array] = None
         self._dec_pos: Optional[mx.array] = None
         self._dec_age: int = 0
+        self._dec_res_c: Optional[mx.array] = None
+        self._dec_res_pe: Optional[mx.array] = None
+        self._dec_res_log_z: Optional[mx.array] = None
+        self._dec_res_log_neff: Optional[mx.array] = None
+        self._dec_res_scale: float = 0.0
+        self._dec_res_fresh: bool = False
         self._last_cold_pos: mx.array = mx.zeros((0,), dtype=mx.int32)
+        self._last_sel_cold_idx: Optional[np.ndarray] = None
+        self._inflight_box_raw: Optional[tuple[int, bytes]] = None
 
         # Exact os.pread byte telemetry
         self.last_pread_box_bytes: int = 0
@@ -539,17 +607,32 @@ class HorizonMLACache:
 
         # Cold L4 packed block + exact min-max bounding box dtypes
         B, dc, dpe = self.box_block_size, self.d_c, self.d_pe
-        self._tok_bytes: int = dc + dpe + 8  # int8 c + int8 pe + fp16 cs + fp16 ps + i32 pos
-        self._blk_dtype = np.dtype(
-            [
-                ("c", np.int8, (B, dc)),
-                ("pe", np.int8, (B, dpe)),
-                ("cs", np.float16, (B,)),
-                ("ps", np.float16, (B,)),
-                ("pos", np.int32, (B,)),
-            ],
-            align=False,
-        )
+        if self._wht_bits > 0:
+            from horizonkv.wht_quant import wht_any_record_bytes
+
+            self._rc_wht = wht_any_record_bytes(dc, self._wht_bits)
+            self._rp_wht = wht_any_record_bytes(dpe, self._wht_bits)
+            self._tok_bytes = self._rc_wht + self._rp_wht + 4
+            self._blk_dtype = np.dtype(
+                [
+                    ("c_wht", np.uint8, (B, self._rc_wht)),
+                    ("pe_wht", np.uint8, (B, self._rp_wht)),
+                    ("pos", np.int32, (B,)),
+                ],
+                align=False,
+            )
+        else:
+            self._tok_bytes = dc + dpe + 8  # int8 c + int8 pe + fp16 cs + fp16 ps + i32 pos
+            self._blk_dtype = np.dtype(
+                [
+                    ("c", np.int8, (B, dc)),
+                    ("pe", np.int8, (B, dpe)),
+                    ("cs", np.float16, (B,)),
+                    ("ps", np.float16, (B,)),
+                    ("pos", np.int32, (B,)),
+                ],
+                align=False,
+            )
         # Exact [floor(min), ceil(max)] bounding box over [c_KV, k_pe] with separate scales
         self._box_dtype = np.dtype(
             [
@@ -618,9 +701,42 @@ class HorizonMLACache:
         self._tail_cs: Optional[np.ndarray] = None
         self._tail_ps: Optional[np.ndarray] = None
         self._tail_pos: Optional[np.ndarray] = None
+        self._tail_c_wht: Optional[np.ndarray] = None
+        self._tail_pe_wht: Optional[np.ndarray] = None
+        self._ram_c_wht: Optional[np.ndarray] = None
+        self._ram_pe_wht: Optional[np.ndarray] = None
 
         if self.disk_path is not None:
             self._open_disk_files(self.disk_path)
+
+    def _init_tail_buffers(self) -> None:
+        B, dc, dpe = self.box_block_size, self.d_c, self.d_pe
+        if self._wht_bits > 0:
+            self._tail_c_wht = np.empty((B, self._rc_wht), dtype=np.uint8)
+            self._tail_pe_wht = np.empty((B, self._rp_wht), dtype=np.uint8)
+            self._tail_c = None
+            self._tail_pe = None
+            self._tail_cs = None
+            self._tail_ps = None
+        else:
+            self._tail_c = np.empty((B, dc), dtype=np.int8)
+            self._tail_pe = np.empty((B, dpe), dtype=np.int8)
+            self._tail_cs = np.empty((B,), dtype=np.float16)
+            self._tail_ps = np.empty((B,), dtype=np.float16)
+            self._tail_c_wht = None
+            self._tail_pe_wht = None
+        self._tail_pos = np.full((B,), -1, dtype=np.int32)
+
+    def _clear_dec_state(self) -> None:
+        self._dec_c = None
+        self._dec_pe = None
+        self._dec_pos = None
+        self._dec_age = 0
+        self._dec_res_c = None
+        self._dec_res_pe = None
+        self._dec_res_log_z = None
+        self._dec_res_log_neff = None
+        self._dec_res_fresh = False
 
     def _open_disk_files(self, path: Path) -> None:
         _ensure_nofile(4096)
@@ -632,12 +748,7 @@ class HorizonMLACache:
         _enable_nocache(self._blk_fd)
         _enable_nocache(self._box_fd)
         self._owns_fds = True
-        B, dc, dpe = self.box_block_size, self.d_c, self.d_pe
-        self._tail_c = np.empty((B, dc), dtype=np.int8)
-        self._tail_pe = np.empty((B, dpe), dtype=np.int8)
-        self._tail_cs = np.empty((B,), dtype=np.float16)
-        self._tail_ps = np.empty((B,), dtype=np.float16)
-        self._tail_pos = np.full((B,), -1, dtype=np.int32)
+        self._init_tail_buffers()
 
     def _ensure_delta_files(self) -> None:
         """Lazily open isolated temp delta files so resumed sessions stay immutable & never reuse GCM nonces."""
@@ -774,6 +885,8 @@ class HorizonMLACache:
                 dtype=self.dtype,
                 unlink_on_close=True,
                 encrypt_l4=self.encrypt_l4,
+                value_residual=self.value_residual,
+                cold_quant=self.cold_quant,
                 _session_cipher=fork_sc,
                 _layer_cipher=fork_lc,
             )
@@ -794,6 +907,8 @@ class HorizonMLACache:
             clone._dec_pe = mx.contiguous(self._dec_pe) if self._dec_pe is not None else None
             clone._dec_pos = mx.contiguous(self._dec_pos) if self._dec_pos is not None else None
             clone._dec_age = int(self._dec_age)
+            clone._mu_c = self._mu_c.copy() if self._mu_c is not None else None
+            clone._mu_pe = self._mu_pe.copy() if self._mu_pe is not None else None
 
             if self.is_disk:
                 clone._n_cold = self._n_cold
@@ -815,19 +930,27 @@ class HorizonMLACache:
                         _pwrite_all(clone._box_fd, box_dst, b0 * clone._disk_box_bytes)
                 if self._tail_n > 0:
                     tn = self._tail_n
-                    clone._tail_c[:tn] = self._tail_c[:tn]
-                    clone._tail_pe[:tn] = self._tail_pe[:tn]
-                    clone._tail_cs[:tn] = self._tail_cs[:tn]
-                    clone._tail_ps[:tn] = self._tail_ps[:tn]
+                    if self._wht_bits > 0:
+                        clone._tail_c_wht[:tn] = self._tail_c_wht[:tn]
+                        clone._tail_pe_wht[:tn] = self._tail_pe_wht[:tn]
+                    else:
+                        clone._tail_c[:tn] = self._tail_c[:tn]
+                        clone._tail_pe[:tn] = self._tail_pe[:tn]
+                        clone._tail_cs[:tn] = self._tail_cs[:tn]
+                        clone._tail_ps[:tn] = self._tail_ps[:tn]
                     clone._tail_pos[:tn] = self._tail_pos[:tn]
             elif self._n_cold > 0:
                 # Allocate destination RAM arrays while clone._n_cold == 0, copy valid slice, THEN set _n_cold!
                 clone._ensure_ram_cap(self._n_cold)
                 n = self._n_cold
-                clone._ram_c[:n] = self._ram_c[:n]
-                clone._ram_pe[:n] = self._ram_pe[:n]
-                clone._ram_cs[:n] = self._ram_cs[:n]
-                clone._ram_ps[:n] = self._ram_ps[:n]
+                if self._wht_bits > 0:
+                    clone._ram_c_wht[:n] = self._ram_c_wht[:n]
+                    clone._ram_pe_wht[:n] = self._ram_pe_wht[:n]
+                else:
+                    clone._ram_c[:n] = self._ram_c[:n]
+                    clone._ram_pe[:n] = self._ram_pe[:n]
+                    clone._ram_cs[:n] = self._ram_cs[:n]
+                    clone._ram_ps[:n] = self._ram_ps[:n]
                 clone._ram_pos[:n] = self._ram_pos[:n]
                 clone._n_cold = n
             return clone
@@ -938,22 +1061,86 @@ class HorizonMLACache:
         nc = max(512, self._ram_cap * 2)
         while nc < need:
             nc *= 2
-        rc = np.empty((nc, self.d_c), dtype=np.int8)
-        rpe = np.empty((nc, self.d_pe), dtype=np.int8)
-        rcs = np.empty((nc,), dtype=np.float16)
-        rps = np.empty((nc,), dtype=np.float16)
         rpos = np.full((nc,), -1, dtype=np.int32)
-        if self._n_cold > 0 and self._ram_c is not None:
-            n = self._n_cold
-            rc[:n] = self._ram_c[:n]
-            rpe[:n] = self._ram_pe[:n]
-            rcs[:n] = self._ram_cs[:n]
-            rps[:n] = self._ram_ps[:n]
-            rpos[:n] = self._ram_pos[:n]
-        self._ram_c, self._ram_pe = rc, rpe
-        self._ram_cs, self._ram_ps = rcs, rps
+        if self._wht_bits > 0:
+            rcw = np.empty((nc, self._rc_wht), dtype=np.uint8)
+            rpw = np.empty((nc, self._rp_wht), dtype=np.uint8)
+            if self._n_cold > 0 and self._ram_c_wht is not None:
+                n = self._n_cold
+                rcw[:n] = self._ram_c_wht[:n]
+                rpw[:n] = self._ram_pe_wht[:n]
+                rpos[:n] = self._ram_pos[:n]
+            self._ram_c_wht, self._ram_pe_wht = rcw, rpw
+        else:
+            rc = np.empty((nc, self.d_c), dtype=np.int8)
+            rpe = np.empty((nc, self.d_pe), dtype=np.int8)
+            rcs = np.empty((nc,), dtype=np.float16)
+            rps = np.empty((nc,), dtype=np.float16)
+            if self._n_cold > 0 and self._ram_c is not None:
+                n = self._n_cold
+                rc[:n] = self._ram_c[:n]
+                rpe[:n] = self._ram_pe[:n]
+                rcs[:n] = self._ram_cs[:n]
+                rps[:n] = self._ram_ps[:n]
+                rpos[:n] = self._ram_pos[:n]
+            self._ram_c, self._ram_pe = rc, rpe
+            self._ram_cs, self._ram_ps = rcs, rps
         self._ram_pos = rpos
         self._ram_cap = nc
+
+    def _write_blocks_disk_wht(
+        self,
+        c_wht_b: np.ndarray,   # (nb, B, rc) uint8
+        pe_wht_b: np.ndarray,  # (nb, B, rp) uint8
+        pos_b: np.ndarray,     # (nb, B) int32
+    ) -> None:
+        from horizonkv.wht_quant import wht_dequantize_any
+
+        nb = int(c_wht_b.shape[0])
+        if nb == 0:
+            return
+        B = self.box_block_size
+        blks = np.empty((nb,), dtype=self._blk_dtype)
+        blks["c_wht"] = c_wht_b
+        blks["pe_wht"] = pe_wht_b
+        blks["pos"] = pos_b
+
+        # Reconstruct exact stored WHT latents in original space so `.mla.box` stays 100% sound!
+        c_dec = wht_dequantize_any(c_wht_b.reshape(nb * B, self._rc_wht), dim=self.d_c, bits=self._wht_bits)
+        pe_dec = wht_dequantize_any(pe_wht_b.reshape(nb * B, self._rp_wht), dim=self.d_pe, bits=self._wht_bits)
+        if self._mu_c is not None:
+            c_dec = c_dec + self._mu_c[None, :]
+        if self._mu_pe is not None:
+            pe_dec = pe_dec + self._mu_pe[None, :]
+
+        c_min_q, c_max_q, c_scale = _compute_sound_box_bounds_f32(c_dec.reshape(nb, B, self.d_c))
+        pe_min_q, pe_max_q, pe_scale = _compute_sound_box_bounds_f32(pe_dec.reshape(nb, B, self.d_pe))
+
+        boxes = np.empty((nb,), dtype=self._box_dtype)
+        boxes["c_min"] = c_min_q
+        boxes["c_max"] = c_max_q
+        boxes["pe_min"] = pe_min_q
+        boxes["pe_max"] = pe_max_q
+        boxes["c_scale"] = c_scale
+        boxes["pe_scale"] = pe_scale
+
+        blk_raw = blks.tobytes()
+        box_raw = boxes.tobytes()
+        if self._base_readonly:
+            self._ensure_delta_files()
+            rel_idx = self._n_blocks - self._base_n_blocks
+            if self._delta_layer_cipher is not None:
+                blk_raw = self._delta_layer_cipher.encrypt_records("blk", rel_idx, blk_raw, self._blk_bytes)
+                box_raw = self._delta_layer_cipher.encrypt_records("box", rel_idx, box_raw, self._box_bytes)
+            _pwrite_all(self._delta_blk_fd, blk_raw, rel_idx * self._disk_blk_bytes)
+            _pwrite_all(self._delta_box_fd, box_raw, rel_idx * self._disk_box_bytes)
+        else:
+            if self._layer_cipher is not None:
+                blk_raw = self._layer_cipher.encrypt_records("blk", self._n_blocks, blk_raw, self._blk_bytes)
+                box_raw = self._layer_cipher.encrypt_records("box", self._n_blocks, box_raw, self._box_bytes)
+            _pwrite_all(self._blk_fd, blk_raw, self._n_blocks * self._disk_blk_bytes)
+            _pwrite_all(self._box_fd, box_raw, self._n_blocks * self._disk_box_bytes)
+        self._n_blocks += nb
 
     def _write_blocks_disk(
         self,
@@ -1146,9 +1333,62 @@ class HorizonMLACache:
         m = int(c_mx.shape[0])
         if m == 0:
             return
+        pos_i32 = np.array(pos_mx, dtype=np.int32).reshape(-1)
+
+        if self._wht_bits > 0:
+            from horizonkv.wht_quant import wht_quantize_any
+
+            c_f32 = np.array(c_mx.astype(mx.float32), dtype=np.float32)
+            pe_f32 = np.array(pe_mx.astype(mx.float32), dtype=np.float32)
+            if self._mu_c is None:
+                n_cal = min(m, 64)
+                self._mu_c = c_f32[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+                self._mu_pe = pe_f32[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+            c_wht = wht_quantize_any(c_f32 - self._mu_c[None, :], bits=self._wht_bits)
+            pe_wht = wht_quantize_any(pe_f32 - self._mu_pe[None, :], bits=self._wht_bits)
+
+            if not self.is_disk:
+                self._ensure_ram_cap(self._n_cold + m)
+                s0, s1 = self._n_cold, self._n_cold + m
+                self._ram_c_wht[s0:s1] = c_wht
+                self._ram_pe_wht[s0:s1] = pe_wht
+                self._ram_pos[s0:s1] = pos_i32
+                self._n_cold = s1
+                return
+
+            B = self.box_block_size
+            if self._tail_n > 0:
+                tn = self._tail_n
+                cw_all = np.concatenate([self._tail_c_wht[:tn], c_wht], axis=0)
+                pw_all = np.concatenate([self._tail_pe_wht[:tn], pe_wht], axis=0)
+                pos_all = np.concatenate([self._tail_pos[:tn], pos_i32], axis=0)
+            else:
+                cw_all, pw_all, pos_all = c_wht, pe_wht, pos_i32
+
+            tot = int(cw_all.shape[0])
+            nb = tot // B
+            rem = tot % B
+            if nb > 0:
+                n_fl = nb * B
+                self._write_blocks_disk_wht(
+                    cw_all[:n_fl].reshape(nb, B, self._rc_wht),
+                    pw_all[:n_fl].reshape(nb, B, self._rp_wht),
+                    pos_all[:n_fl].reshape(nb, B),
+                )
+                if rem > 0:
+                    self._tail_c_wht[:rem] = cw_all[n_fl:]
+                    self._tail_pe_wht[:rem] = pw_all[n_fl:]
+                    self._tail_pos[:rem] = pos_all[n_fl:]
+            elif rem > 0:
+                self._tail_c_wht[:rem] = cw_all
+                self._tail_pe_wht[:rem] = pw_all
+                self._tail_pos[:rem] = pos_all
+            self._tail_n = rem
+            self._n_cold = self._n_blocks * B + self._tail_n
+            return
+
         c_i8, cs_f16 = _quant_int8_rows(c_mx)
         pe_i8, ps_f16 = _quant_int8_rows(pe_mx)
-        pos_i32 = np.array(pos_mx, dtype=np.int32).reshape(-1)
 
         if not self.is_disk:
             self._ensure_ram_cap(self._n_cold + m)
@@ -1213,6 +1453,58 @@ class HorizonMLACache:
                 mx.zeros((0, self.d_pe), dtype=self.dtype),
             ), 0
         miss_bytes = 0
+        if self._wht_bits > 0:
+            from horizonkv.wht_quant import wht_dequantize_any
+
+            if not self.is_disk:
+                cw = np.ascontiguousarray(self._ram_c_wht[sel_idx])
+                pw = np.ascontiguousarray(self._ram_pe_wht[sel_idx])
+            else:
+                B = self.box_block_size
+                n_disk_tok = self._n_blocks * B
+                disk_mask = sel_idx < n_disk_tok
+                disk_idx = sel_idx[disk_mask]
+                tail_idx = sel_idx[~disk_mask] - n_disk_tok
+                cw_l, pw_l = [], []
+                if disk_idx.size > 0:
+                    need_blks = np.unique(disk_idx // B).astype(np.int32)
+                    cache = {} if cached_blks is None else cached_blks
+                    miss = np.array([b for b in need_blks if int(b) not in cache], dtype=np.int32)
+                    if miss.size > 0:
+                        fetched, miss_bytes = self._read_blocks_disk_counted(miss)
+                        for i, b in enumerate(miss.tolist()):
+                            cache[b] = fetched[i]
+                    blk_ids = disk_idx // B
+                    tok_offs = disk_idx % B
+                    md = int(disk_idx.size)
+                    cwd = np.empty((md, self._rc_wht), dtype=np.uint8)
+                    pwd = np.empty((md, self._rp_wht), dtype=np.uint8)
+                    ptr = 0
+                    for b in need_blks.tolist():
+                        rec = cache[b]
+                        end = ptr
+                        while end < md and int(blk_ids[end]) == b:
+                            end += 1
+                        offs = tok_offs[ptr:end]
+                        cwd[ptr:end] = rec["c_wht"][offs]
+                        pwd[ptr:end] = rec["pe_wht"][offs]
+                        ptr = end
+                    cw_l.append(cwd)
+                    pw_l.append(pwd)
+                if tail_idx.size > 0:
+                    cw_l.append(self._tail_c_wht[tail_idx])
+                    pw_l.append(self._tail_pe_wht[tail_idx])
+                cw = cw_l[0] if len(cw_l) == 1 else np.concatenate(cw_l, axis=0)
+                pw = pw_l[0] if len(pw_l) == 1 else np.concatenate(pw_l, axis=0)
+
+            c_dec = wht_dequantize_any(cw, dim=self.d_c, bits=self._wht_bits)
+            pe_dec = wht_dequantize_any(pw, dim=self.d_pe, bits=self._wht_bits)
+            if self._mu_c is not None:
+                c_dec = c_dec + self._mu_c[None, :]
+            if self._mu_pe is not None:
+                pe_dec = pe_dec + self._mu_pe[None, :]
+            return (mx.array(c_dec, dtype=self.dtype), mx.array(pe_dec, dtype=self.dtype)), miss_bytes
+
         if not self.is_disk:
             c_i8 = self._ram_c[sel_idx]
             pe_i8 = self._ram_pe[sel_idx]
@@ -1317,6 +1609,8 @@ class HorizonMLACache:
             cnt = b1 - b0
             raw, rb = self._pread_box_range_plain(b0, cnt)
             box_bytes_read += rb
+            if self.value_residual and b0 == 0 and cnt == nb:
+                self._inflight_box_raw = (nb, raw)
             boxes = np.frombuffer(raw, dtype=self._box_dtype, count=cnt)
 
             c_min = mx.array(boxes["c_min"]).astype(mx.float32)
@@ -1455,30 +1749,46 @@ class HorizonMLACache:
         qpe_np: np.ndarray,  # (N_Q, d_pe) float32
         c_cand: np.ndarray,
         pe_cand: np.ndarray,
-        cs_cand: np.ndarray,
-        ps_cand: np.ndarray,
+        cs_cand: Optional[np.ndarray],
+        ps_cand: Optional[np.ndarray],
         gidx_cand: np.ndarray,
         kpq: int,
         chunk_toks: int,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Exact FP32 Stage-2 top-k scoring over candidate int8 latents (raw cross-chunk ranking, then global peak-shift)."""
+        """Exact FP32 Stage-2 top-k scoring over candidate int8 or WHT latents (raw cross-chunk ranking, then global peak-shift)."""
         nc = int(c_cand.shape[0])
         qc_mx = mx.array(qc_np, dtype=mx.float32)
         qpe_mx = mx.array(qpe_np, dtype=mx.float32)
+        is_wht = self._wht_bits > 0 and cs_cand is None
+        if is_wht:
+            from horizonkv.wht_quant import wht_dequantize_any
         top_vals: list[np.ndarray] = []
         top_idxs: list[np.ndarray] = []
-        for s0 in range(0, nc, chunk_toks):
-            s1 = min(s0 + chunk_toks, nc)
-            c_blk = mx.array(c_cand[s0:s1]).astype(mx.float32)
-            pe_blk = mx.array(pe_cand[s0:s1]).astype(mx.float32)
-            cs_blk = mx.array(cs_cand[s0:s1]).astype(mx.float32)
-            ps_blk = mx.array(ps_cand[s0:s1]).astype(mx.float32)
+        eff_chunk = min(chunk_toks, 4096) if is_wht else chunk_toks
+        for s0 in range(0, nc, eff_chunk):
+            s1 = min(s0 + eff_chunk, nc)
+            if is_wht:
+                c_f = wht_dequantize_any(c_cand[s0:s1], dim=self.d_c, bits=self._wht_bits)
+                pe_f = wht_dequantize_any(pe_cand[s0:s1], dim=self.d_pe, bits=self._wht_bits)
+                if self._mu_c is not None:
+                    c_f = c_f + self._mu_c[None, :]
+                if self._mu_pe is not None:
+                    pe_f = pe_f + self._mu_pe[None, :]
+                lg = mx.matmul(qc_mx, mx.array(c_f, dtype=mx.float32).T) + mx.matmul(
+                    qpe_mx, mx.array(pe_f, dtype=mx.float32).T
+                )
+            else:
+                c_blk = mx.array(c_cand[s0:s1]).astype(mx.float32)
+                pe_blk = mx.array(pe_cand[s0:s1]).astype(mx.float32)
+                assert cs_cand is not None and ps_cand is not None
+                cs_blk = mx.array(cs_cand[s0:s1]).astype(mx.float32)
+                ps_blk = mx.array(ps_cand[s0:s1]).astype(mx.float32)
 
-            # Rank chunks using RAW un-normalized dot-product logits (never subtract per-chunk max!)
-            lg = (
-                mx.matmul(qc_mx, c_blk.T) * cs_blk[None, :]
-                + mx.matmul(qpe_mx, pe_blk.T) * ps_blk[None, :]
-            )
+                # Rank chunks using RAW un-normalized dot-product logits (never subtract per-chunk max!)
+                lg = (
+                    mx.matmul(qc_mx, c_blk.T) * cs_blk[None, :]
+                    + mx.matmul(qpe_mx, pe_blk.T) * ps_blk[None, :]
+                )
             k_c = min(kpq, s1 - s0)
             if k_c >= s1 - s0:
                 idx_c = mx.broadcast_to(mx.arange(s1 - s0, dtype=mx.int32)[None, :], lg.shape)
@@ -1504,6 +1814,173 @@ class HorizonMLACache:
         if best_v.shape[1] > 0:
             best_v = best_v - best_v.max(axis=1, keepdims=True)
         return best_v, best_i
+
+    def compute_pruned_latent_residual(
+        self,
+        q_abs: mx.array,               # (B, H, 1, d_c) or (H, 1, d_c) or (H, d_c)
+        q_pe: mx.array,                # (B, H, 1, d_pe) or (H, 1, d_pe) or (H, d_pe)
+        scale: float,
+        fetched_cold_idx: Optional[np.ndarray] = None,
+        *,
+        chunk_blocks: int = 16384,
+    ) -> Optional[tuple[mx.array, mx.array, mx.array, mx.array]]:
+        """Compute Zero-Drop Latent Moment Residual `(c_res, pe_res, log_z_res, log_n_eff)` from pruned cold blocks.
+
+        Uses 0 B extra storage in absorbed MLA: every pruned block's latent midpoint
+        `0.5 * (c_min + c_max) * c_scale` and rotary midpoint `0.5 * (pe_min + pe_max) * pe_scale`
+        already reside in `.mla.box`. Excludes any block containing at least one fetched token
+        (zero double-counting and zero outlier-midpoint pull).
+        """
+        B = self.box_block_size
+        nb = self._n_blocks if self.is_disk else (self._n_cold // B)
+        if nb <= 0:
+            return None
+
+        sel = self._last_sel_cold_idx if fetched_cold_idx is None else fetched_cold_idx
+        is_fetched_blk = np.zeros((nb,), dtype=bool)
+        if sel is not None and sel.size > 0:
+            b_hit = sel // B
+            b_hit = b_hit[(b_hit >= 0) & (b_hit < nb)]
+            if b_hit.size > 0:
+                is_fetched_blk[b_hit] = True
+        n_pruned_blks = int((~is_fetched_blk).sum())
+        if n_pruned_blks <= 0:
+            return None
+
+        qc = np.array(q_abs.astype(mx.float32), dtype=np.float32).reshape(-1, self.d_c)
+        qp = np.array(q_pe.astype(mx.float32), dtype=np.float32).reshape(-1, self.d_pe)
+        H = int(qc.shape[0])
+        sc = float(scale)
+
+        m_run = np.full((H,), -np.inf, dtype=np.float64)
+        z_run = np.zeros((H,), dtype=np.float64)
+        num_c = np.zeros((H, self.d_c), dtype=np.float64)
+        num_pe = np.zeros((H, self.d_pe), dtype=np.float64)
+
+        def _accum_chunk(c_mid_f32: np.ndarray, pe_mid_f32: np.ndarray) -> None:
+            nonlocal m_run, z_run, num_c, num_pe
+            if c_mid_f32.shape[0] == 0:
+                return
+            s_mat = (qc @ c_mid_f32.T + qp @ pe_mid_f32.T).astype(np.float64) * sc
+            m_c = s_mat.max(axis=1)
+            m_new = np.maximum(m_run, m_c)
+            alpha = np.where(np.isfinite(m_run), np.exp(np.clip(m_run - m_new, -700.0, 0.0)), 0.0)
+            w = float(B) * np.exp(np.clip(s_mat - m_new[:, None], -700.0, 0.0))
+            z_run = z_run * alpha + w.sum(axis=1)
+            num_c = num_c * alpha[:, None] + w @ c_mid_f32.astype(np.float64)
+            num_pe = num_pe * alpha[:, None] + w @ pe_mid_f32.astype(np.float64)
+            m_run = m_new
+
+        if self.is_disk:
+            inflight = self._inflight_box_raw
+            if inflight is not None and inflight[0] == nb:
+                raw_all = inflight[1]
+                boxes_all = np.frombuffer(raw_all, dtype=self._box_dtype, count=nb)
+                keep = ~is_fetched_blk
+                if np.any(keep):
+                    bx = boxes_all[keep]
+                    c_mid = 0.5 * (bx["c_min"].astype(np.float32) + bx["c_max"].astype(np.float32)) * bx["c_scale"].astype(np.float32)[:, None]
+                    pe_mid = 0.5 * (bx["pe_min"].astype(np.float32) + bx["pe_max"].astype(np.float32)) * bx["pe_scale"].astype(np.float32)[:, None]
+                    _accum_chunk(c_mid, pe_mid)
+            else:
+                for b0 in range(0, nb, chunk_blocks):
+                    b1 = min(b0 + chunk_blocks, nb)
+                    keep = ~is_fetched_blk[b0:b1]
+                    if not np.any(keep):
+                        continue
+                    raw, _ = self._pread_box_range_plain(b0, b1 - b0)
+                    bx = np.frombuffer(raw, dtype=self._box_dtype, count=b1 - b0)[keep]
+                    c_mid = 0.5 * (bx["c_min"].astype(np.float32) + bx["c_max"].astype(np.float32)) * bx["c_scale"].astype(np.float32)[:, None]
+                    pe_mid = 0.5 * (bx["pe_min"].astype(np.float32) + bx["pe_max"].astype(np.float32)) * bx["pe_scale"].astype(np.float32)[:, None]
+                    _accum_chunk(c_mid, pe_mid)
+        else:
+            from horizonkv.wht_quant import wht_dequantize_any
+
+            for b0 in range(0, nb, 2048):
+                b1 = min(b0 + 2048, nb)
+                keep = ~is_fetched_blk[b0:b1]
+                if not np.any(keep):
+                    continue
+                cnt = b1 - b0
+                t0, t1 = b0 * B, b1 * B
+                if self._wht_bits > 0:
+                    cf = wht_dequantize_any(self._ram_c_wht[t0:t1], dim=self.d_c, bits=self._wht_bits)
+                    pf = wht_dequantize_any(self._ram_pe_wht[t0:t1], dim=self.d_pe, bits=self._wht_bits)
+                    if self._mu_c is not None:
+                        cf = cf + self._mu_c[None, :]
+                    if self._mu_pe is not None:
+                        pf = pf + self._mu_pe[None, :]
+                else:
+                    cf = self._ram_c[t0:t1].astype(np.float32) * self._ram_cs[t0:t1].astype(np.float32)[:, None]
+                    pf = self._ram_pe[t0:t1].astype(np.float32) * self._ram_ps[t0:t1].astype(np.float32)[:, None]
+                c_b = cf.reshape(cnt, B, self.d_c)[keep]
+                p_b = pf.reshape(cnt, B, self.d_pe)[keep]
+                c_mid = c_b.mean(axis=1)
+                pe_mid = p_b.mean(axis=1)
+                _accum_chunk(c_mid, pe_mid)
+
+        valid = z_run > 0.0
+        if not np.any(valid):
+            return None
+        safe_z = np.where(valid, z_run, 1.0)
+        c_res_np = np.where(valid[:, None], num_c / safe_z[:, None], 0.0).astype(np.float32)
+        pe_res_np = np.where(valid[:, None], num_pe / safe_z[:, None], 0.0).astype(np.float32)
+        log_z_np = np.where(valid, m_run + np.log(safe_z), -np.inf).astype(np.float32)
+
+        # Gibbs variational identity: log_z - s_res = log(B) + H(p) in [log(B), log(B * n_pruned_blks)]
+        s_res = (
+            np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1)
+            + np.sum(qp.astype(np.float64) * pe_res_np.astype(np.float64), axis=-1)
+        ) * sc
+        lo_n = math.log(float(B))
+        hi_n = math.log(float(B * n_pruned_blks))
+        log_neff_np = np.where(valid, np.clip(log_z_np.astype(np.float64) - s_res, lo_n, hi_n), -np.inf).astype(
+            np.float32
+        )
+        return (
+            mx.array(c_res_np, dtype=mx.float32),
+            mx.array(pe_res_np, dtype=mx.float32),
+            mx.array(log_z_np, dtype=mx.float32),
+            mx.array(log_neff_np, dtype=mx.float32),
+        )
+
+    def get_active_latent_residual(
+        self,
+        q_abs: mx.array,  # (B, H, 1, d_c) or (H, 1, d_c)
+        q_pe: mx.array,   # (B, H, 1, d_pe) or (H, 1, d_pe)
+        scale: float,
+    ) -> Optional[tuple[mx.array, mx.array]]:
+        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, Gibbs-calibrated between refreshes)."""
+        if not self.value_residual or self._n_cold <= 0:
+            return None
+        if self._dec_res_fresh or self._dec_res_c is None:
+            res = self.compute_pruned_latent_residual(q_abs, q_pe, scale=scale)
+            self._inflight_box_raw = None
+            if res is None:
+                self._dec_res_c = None
+                self._dec_res_pe = None
+                self._dec_res_log_z = None
+                self._dec_res_log_neff = None
+                self._dec_res_fresh = False
+                return None
+            c_res, pe_res, log_z, log_neff = res
+            if self.refresh_interval > 1:
+                self._dec_res_c = c_res
+                self._dec_res_pe = pe_res
+                self._dec_res_log_z = log_z
+                self._dec_res_log_neff = log_neff
+                self._dec_res_scale = float(scale)
+            self._dec_res_fresh = False
+            return c_res, log_z
+
+        # Intermediate decode step between refreshes: 0 extra NVMe I/O via Gibbs variational recalibration!
+        if self._dec_res_c is None or self._dec_res_pe is None or self._dec_res_log_neff is None:
+            return None
+        qc = q_abs.astype(mx.float32).reshape(-1, self.d_c)
+        qp = q_pe.astype(mx.float32).reshape(-1, self.d_pe)
+        s_t = (mx.sum(qc * self._dec_res_c, axis=-1) + mx.sum(qp * self._dec_res_pe, axis=-1)) * float(scale)
+        log_z_t = self._dec_res_log_neff + s_t
+        return self._dec_res_c, log_z_t
 
     def query_cold_with_mask(
         self,
@@ -1540,10 +2017,12 @@ class HorizonMLACache:
         ehi = self.expand_hi if expand_hi is None else int(expand_hi)
 
         eff_fast_budget = min(ttok if ttok > 0 else kpq, self.max_l4_tokens)
+        self._inflight_box_raw = None
         if n <= eff_fast_budget:
             all_idx = np.arange(n, dtype=np.int32)
             (lc, lpe), cand_b = self._gather_cold_indices_counted(all_idx)
             self._last_cold_pos = mx.array(all_idx + self.sink, dtype=mx.int32)
+            self._last_sel_cold_idx = all_idx
             self.last_pread_cand_bytes = cand_b
             self.last_pread_total_bytes = cand_b
             return lc, lpe, np.ones((S, n), dtype=bool)
@@ -1556,6 +2035,8 @@ class HorizonMLACache:
         if S == 1:
             blk_cache: Optional[dict[int, np.ndarray]] = None
             box_bytes = cand_bytes = 0
+            cs_cand: Optional[np.ndarray] = None
+            ps_cand: Optional[np.ndarray] = None
             if self.is_disk:
                 B = self.box_block_size
                 top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
@@ -1567,29 +2048,42 @@ class HorizonMLACache:
 
                 c_parts, pe_parts, cs_parts, ps_parts, gidx_parts = [], [], [], [], []
                 if cand_blks.size > 0:
-                    c_parts.append(blks_data["c"].reshape(-1, self.d_c))
-                    pe_parts.append(blks_data["pe"].reshape(-1, self.d_pe))
-                    cs_parts.append(blks_data["cs"].reshape(-1))
-                    ps_parts.append(blks_data["ps"].reshape(-1))
+                    if self._wht_bits > 0:
+                        c_parts.append(blks_data["c_wht"].reshape(-1, self._rc_wht))
+                        pe_parts.append(blks_data["pe_wht"].reshape(-1, self._rp_wht))
+                    else:
+                        c_parts.append(blks_data["c"].reshape(-1, self.d_c))
+                        pe_parts.append(blks_data["pe"].reshape(-1, self.d_pe))
+                        cs_parts.append(blks_data["cs"].reshape(-1))
+                        ps_parts.append(blks_data["ps"].reshape(-1))
                     gidx_parts.append((cand_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1))
                 if self._tail_n > 0:
                     tn = self._tail_n
-                    c_parts.append(self._tail_c[:tn])
-                    pe_parts.append(self._tail_pe[:tn])
-                    cs_parts.append(self._tail_cs[:tn])
-                    ps_parts.append(self._tail_ps[:tn])
+                    if self._wht_bits > 0:
+                        c_parts.append(self._tail_c_wht[:tn])
+                        pe_parts.append(self._tail_pe_wht[:tn])
+                    else:
+                        c_parts.append(self._tail_c[:tn])
+                        pe_parts.append(self._tail_pe[:tn])
+                        cs_parts.append(self._tail_cs[:tn])
+                        ps_parts.append(self._tail_ps[:tn])
                     gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
                 c_cand = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
                 pe_cand = pe_parts[0] if len(pe_parts) == 1 else np.concatenate(pe_parts, axis=0)
-                cs_cand = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
-                ps_cand = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
+                if self._wht_bits == 0:
+                    cs_cand = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
+                    ps_cand = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
                 gidx_cand = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
             else:
-                c_cand, pe_cand = self._ram_c[:n], self._ram_pe[:n]
-                cs_cand, ps_cand = self._ram_cs[:n], self._ram_ps[:n]
+                if self._wht_bits > 0:
+                    c_cand, pe_cand = self._ram_c_wht[:n], self._ram_pe_wht[:n]
+                else:
+                    c_cand, pe_cand = self._ram_c[:n], self._ram_pe[:n]
+                    cs_cand, ps_cand = self._ram_cs[:n], self._ram_ps[:n]
                 gidx_cand = np.arange(n, dtype=np.int32)
 
             if int(c_cand.shape[0]) == 0:
+                self._last_sel_cold_idx = np.empty((0,), dtype=np.int32)
                 self.last_pread_box_bytes = box_bytes
                 self.last_pread_cand_bytes = cand_bytes
                 self.last_pread_total_bytes = box_bytes + cand_bytes
@@ -1605,6 +2099,7 @@ class HorizonMLACache:
             sel = self._select_seeds_and_expand(all_v, all_i, n, ttok, elo, ehi)
             (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel, cached_blks=blk_cache)
             self._last_cold_pos = mx.array(sel + self.sink, dtype=mx.int32)
+            self._last_sel_cold_idx = sel
             self.last_pread_box_bytes = box_bytes
             self.last_pread_cand_bytes = cand_bytes
             self.last_pread_span_bytes = span_bytes
@@ -1638,35 +2133,49 @@ class HorizonMLACache:
                 if s_blks.size > 0:
                     b_pos = np.searchsorted(cand_blks, s_blks)
                     sub_blks = blks_data[b_pos]
-                    c_parts.append(sub_blks["c"].reshape(-1, self.d_c))
-                    pe_parts.append(sub_blks["pe"].reshape(-1, self.d_pe))
-                    cs_parts.append(sub_blks["cs"].reshape(-1))
-                    ps_parts.append(sub_blks["ps"].reshape(-1))
+                    if self._wht_bits > 0:
+                        c_parts.append(sub_blks["c_wht"].reshape(-1, self._rc_wht))
+                        pe_parts.append(sub_blks["pe_wht"].reshape(-1, self._rp_wht))
+                    else:
+                        c_parts.append(sub_blks["c"].reshape(-1, self.d_c))
+                        pe_parts.append(sub_blks["pe"].reshape(-1, self.d_pe))
+                        cs_parts.append(sub_blks["cs"].reshape(-1))
+                        ps_parts.append(sub_blks["ps"].reshape(-1))
                     gidx_parts.append((s_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1))
                 if self._tail_n > 0:
                     tn = self._tail_n
-                    c_parts.append(self._tail_c[:tn])
-                    pe_parts.append(self._tail_pe[:tn])
-                    cs_parts.append(self._tail_cs[:tn])
-                    ps_parts.append(self._tail_ps[:tn])
+                    if self._wht_bits > 0:
+                        c_parts.append(self._tail_c_wht[:tn])
+                        pe_parts.append(self._tail_pe_wht[:tn])
+                    else:
+                        c_parts.append(self._tail_c[:tn])
+                        pe_parts.append(self._tail_pe[:tn])
+                        cs_parts.append(self._tail_cs[:tn])
+                        ps_parts.append(self._tail_ps[:tn])
                     gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
                 if not c_parts:
                     sel_per_s.append(np.empty((0,), dtype=np.int32))
                     continue
                 c_c = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
                 pe_c = pe_parts[0] if len(pe_parts) == 1 else np.concatenate(pe_parts, axis=0)
-                cs_c = cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0)
-                ps_c = ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0)
+                cs_c = None if self._wht_bits > 0 else (cs_parts[0] if len(cs_parts) == 1 else np.concatenate(cs_parts, axis=0))
+                ps_c = None if self._wht_bits > 0 else (ps_parts[0] if len(ps_parts) == 1 else np.concatenate(ps_parts, axis=0))
                 gi_c = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
                 sv, si = self._score_stage2_f32(
                     qc_3d[:, s, :], qpe_3d[:, s, :], c_c, pe_c, cs_c, ps_c, gi_c, kpq, chunk_toks
                 )
                 sel_per_s.append(self._select_seeds_and_expand(sv, si, n, ttok, elo, ehi))
         else:
-            all_v, all_i = self._score_stage2_f32(
-                qc_np, qpe_np, self._ram_c[:n], self._ram_pe[:n],
-                self._ram_cs[:n], self._ram_ps[:n], np.arange(n, dtype=np.int32), kpq, chunk_toks
-            )
+            if self._wht_bits > 0:
+                all_v, all_i = self._score_stage2_f32(
+                    qc_np, qpe_np, self._ram_c_wht[:n], self._ram_pe_wht[:n],
+                    None, None, np.arange(n, dtype=np.int32), kpq, chunk_toks
+                )
+            else:
+                all_v, all_i = self._score_stage2_f32(
+                    qc_np, qpe_np, self._ram_c[:n], self._ram_pe[:n],
+                    self._ram_cs[:n], self._ram_ps[:n], np.arange(n, dtype=np.int32), kpq, chunk_toks
+                )
             av3 = all_v.reshape(H_q, S, -1)
             ai3 = all_i.reshape(H_q, S, -1)
             for s in range(S):
@@ -1674,6 +2183,7 @@ class HorizonMLACache:
 
         non_empty = [ss for ss in sel_per_s if ss.size > 0]
         if not non_empty:
+            self._last_sel_cold_idx = np.empty((0,), dtype=np.int32)
             self.last_pread_box_bytes = box_bytes
             self.last_pread_cand_bytes = cand_bytes
             self.last_pread_total_bytes = box_bytes + cand_bytes
@@ -1686,6 +2196,7 @@ class HorizonMLACache:
         sel_union = np.unique(np.concatenate(non_empty)).astype(np.int32)
         (lc, lpe), span_bytes = self._gather_cold_indices_counted(sel_union, cached_blks=blk_cache)
         self._last_cold_pos = mx.array(sel_union + self.sink, dtype=mx.int32)
+        self._last_sel_cold_idx = sel_union
         cold_mask = np.zeros((S, int(sel_union.size)), dtype=bool)
         for s, ss in enumerate(sel_per_s):
             if ss.size > 0:
@@ -1771,9 +2282,7 @@ class HorizonMLACache:
                 comb_pos[n_sink_skip : n_sink_skip + n_cold_spill],
             )
             if clear_dec:
-                self._dec_c = None
-                self._dec_pe = None
-                self._dec_age = 0
+                self._clear_dec_state()
 
         self.hot_c = mx.contiguous(comb_c[n_exit:])
         self.hot_pe = mx.contiguous(comb_pe[n_exit:])
@@ -1857,9 +2366,7 @@ class HorizonMLACache:
         # Always invalidate cached single-token decode working set on multi-token turns
         # even if L < B did not trigger a disk block spill!
         if L > 1:
-            self._dec_c = None
-            self._dec_pe = None
-            self._dec_age = 0
+            self._clear_dec_state()
         self._spill_overflow(comb_c, comb_pe, comb_pos, clear_dec=(L > 1 or self.refresh_interval <= 1))
         mx.eval(self.sink_c, self.sink_pe, self.hot_c, self.hot_pe, self.hot_pos)
 
@@ -1915,9 +2422,11 @@ class HorizonMLACache:
                         self._dec_pe = None
                         self._dec_pos = None
                         self._dec_age = 0
+                    self._dec_res_fresh = True
                     c_l4, pe_l4, pos_l4 = lc, lpe, lpos
                 else:
                     self._dec_age += 1
+                    self._dec_res_fresh = False
                     c_l4, pe_l4, pos_l4 = self._dec_c, self._dec_pe, self._dec_pos
                 if c_l4 is not None and int(c_l4.shape[0]) > 0:
                     c_parts.append(c_l4)
@@ -1942,15 +2451,9 @@ class HorizonMLACache:
                         mask_parts.append(mx.array(cold_mask_np, dtype=mx.bool_))
                 # NEVER warm _dec_c on L > 1 (mirror torch_mla.py) so the next L == 1
                 # prompt[-1] step ALWAYS performs a fresh L4 lookup for its own query!
-                self._dec_c = None
-                self._dec_pe = None
-                self._dec_pos = None
-                self._dec_age = 0
+                self._clear_dec_state()
         elif L > 1:
-            self._dec_c = None
-            self._dec_pe = None
-            self._dec_pos = None
-            self._dec_age = 0
+            self._clear_dec_state()
 
         # 3. L1_hot chronological window
         n_hot = int(self.hot_pos.shape[0])
@@ -2018,6 +2521,11 @@ class HorizonMLACache:
         K_c, K_pe, attn_mask = self.fetch_active_latents(
             q_nope_abs, q_pe, c_cur, pe_cur, query_l4=query_l4, return_mask=True
         )
+        lat_res = (
+            self.get_active_latent_residual(q_nope_abs, q_pe, scale=scale)
+            if (self.value_residual and query_l4 and L == 1 and self._n_cold > 0)
+            else None
+        )
         out = mla_absorbed_attention(
             q_nope_abs,
             q_pe,
@@ -2025,6 +2533,7 @@ class HorizonMLACache:
             K_pe[None, None, :, :],
             scale=scale,
             mask=attn_mask,
+            latent_residual=lat_res,
         )
 
         # Update cache with incoming tokens
@@ -2036,14 +2545,14 @@ class HorizonMLACache:
         n = max(0, min(int(n), self.offset))
         if n == self.offset:
             return
-        self._dec_c = None
-        self._dec_pe = None
-        self._dec_age = 0
+        self._clear_dec_state()
 
         if n == 0:
             self.offset = 0
             self.n_sink = 0
             self.hot_start = 0
+            self._mu_c = None
+            self._mu_pe = None
             self.sink_c = mx.zeros((self.sink, self.d_c), dtype=self.dtype)
             self.sink_pe = mx.zeros((self.sink, self.d_pe), dtype=self.dtype)
             self.hot_c = mx.zeros((0, self.d_c), dtype=self.dtype)
@@ -2118,10 +2627,14 @@ class HorizonMLACache:
         new_rem = new_n % B
         if new_nb < self._n_blocks and new_rem > 0:
             blk = self._read_blocks_disk(np.array([new_nb], dtype=np.int32))[0]
-            self._tail_c[:new_rem] = blk["c"][:new_rem]
-            self._tail_pe[:new_rem] = blk["pe"][:new_rem]
-            self._tail_cs[:new_rem] = blk["cs"][:new_rem]
-            self._tail_ps[:new_rem] = blk["ps"][:new_rem]
+            if self._wht_bits > 0:
+                self._tail_c_wht[:new_rem] = blk["c_wht"][:new_rem]
+                self._tail_pe_wht[:new_rem] = blk["pe_wht"][:new_rem]
+            else:
+                self._tail_c[:new_rem] = blk["c"][:new_rem]
+                self._tail_pe[:new_rem] = blk["pe"][:new_rem]
+                self._tail_cs[:new_rem] = blk["cs"][:new_rem]
+                self._tail_ps[:new_rem] = blk["ps"][:new_rem]
             self._tail_pos[:new_rem] = blk["pos"][:new_rem]
         old_nb = self._n_blocks
         self._n_blocks = new_nb
@@ -2281,6 +2794,11 @@ class HorizonMLAAttention(nn.Module):
                     any_valid = None
                 if Ls == 1:
                     q_abs = _get_q_abs_v3()
+                    lat_res = (
+                        cache.get_active_latent_residual(q_abs, qp_s, scale=float(attn.scale))
+                        if (cache.value_residual and q_l4 and not has_custom_mask and cache._n_cold > 0)
+                        else None
+                    )
                     out_latent = mla_absorbed_attention(
                         q_abs,
                         qp_s,
@@ -2288,6 +2806,7 @@ class HorizonMLAAttention(nn.Module):
                         K_pe[None, None, :, :],
                         scale=float(attn.scale),
                         mask=eff_mask,
+                        latent_residual=lat_res,
                     )
                     if any_valid is not None:
                         out_latent = mx.where(any_valid, out_latent, mx.zeros_like(out_latent))
@@ -2305,11 +2824,23 @@ class HorizonMLAAttention(nn.Module):
                     if any_valid is not None:
                         out_s = mx.where(any_valid, out_s, mx.zeros_like(out_s))
             else:
+                kv_b_cache: list[tuple[mx.array, mx.array]] = []
+                q_abs_v2_box: list[mx.array] = []
+
+                def _get_uk_uv_v2() -> tuple[mx.array, mx.array]:
+                    if not kv_b_cache:
+                        kv_b_cache.append(
+                            _extract_kv_b_weights(
+                                attn.kv_b_proj, num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank
+                            )
+                        )
+                    return kv_b_cache[0]
+
                 def _get_q_abs_v2() -> mx.array:
-                    w_uk, _ = _extract_kv_b_weights(
-                        attn.kv_b_proj, num_heads, qk_nope_head_dim, v_head_dim, kv_lora_rank
-                    )
-                    return mx.matmul(qn_s.astype(w_uk.dtype), w_uk)
+                    if not q_abs_v2_box:
+                        w_uk, _ = _get_uk_uv_v2()
+                        q_abs_v2_box.append(mx.matmul(qn_s.astype(w_uk.dtype), w_uk))
+                    return q_abs_v2_box[0]
 
                 if has_custom_mask:
                     K_c, K_pe, attn_mask, K_pos = cache.fetch_active_latents(
@@ -2323,18 +2854,41 @@ class HorizonMLAAttention(nn.Module):
                         _get_q_abs_v2, qp_s, cc_s, cp_s, query_l4=q_l4, return_mask=True
                     )
                     any_valid = None
-                P = int(K_c.shape[0])
-                kv_exp = attn.kv_b_proj(K_c.astype(act_dtype))
-                kv_exp = kv_exp.reshape(1, P, num_heads, qk_nope_head_dim + v_head_dim).transpose(0, 2, 1, 3)
-                k_nope, values = mx.split(kv_exp, [qk_nope_head_dim], axis=-1)
-                k_pe_exp = mx.repeat(K_pe.astype(act_dtype)[None, None, :, :], num_heads, axis=1)
-                keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
-                queries = mx.concatenate([qn_s, qp_s], axis=-1)
-                out_s = mx.fast.scaled_dot_product_attention(
-                    queries, keys, values, scale=float(attn.scale), mask=eff_mask
-                )
-                if any_valid is not None:
-                    out_s = mx.where(any_valid, out_s, mx.zeros_like(out_s))
+
+                if (
+                    Ls == 1
+                    and cache.value_residual
+                    and q_l4
+                    and not has_custom_mask
+                    and cache._n_cold > 0
+                    and getattr(attn.kv_b_proj, "bias", None) is None
+                ):
+                    q_abs = _get_q_abs_v2()
+                    _, w_uv = _get_uk_uv_v2()
+                    lat_res = cache.get_active_latent_residual(q_abs, qp_s, scale=float(attn.scale))
+                    out_latent = mla_absorbed_attention(
+                        q_abs,
+                        qp_s,
+                        K_c[None, None, :, :],
+                        K_pe[None, None, :, :],
+                        scale=float(attn.scale),
+                        mask=eff_mask,
+                        latent_residual=lat_res,
+                    )
+                    out_s = mx.matmul(out_latent.astype(w_uv.dtype), w_uv.swapaxes(-1, -2)).astype(act_dtype)
+                else:
+                    P = int(K_c.shape[0])
+                    kv_exp = attn.kv_b_proj(K_c.astype(act_dtype))
+                    kv_exp = kv_exp.reshape(1, P, num_heads, qk_nope_head_dim + v_head_dim).transpose(0, 2, 1, 3)
+                    k_nope, values = mx.split(kv_exp, [qk_nope_head_dim], axis=-1)
+                    k_pe_exp = mx.repeat(K_pe.astype(act_dtype)[None, None, :, :], num_heads, axis=1)
+                    keys = mx.concatenate([k_nope, k_pe_exp], axis=-1)
+                    queries = mx.concatenate([qn_s, qp_s], axis=-1)
+                    out_s = mx.fast.scaled_dot_product_attention(
+                        queries, keys, values, scale=float(attn.scale), mask=eff_mask
+                    )
+                    if any_valid is not None:
+                        out_s = mx.where(any_valid, out_s, mx.zeros_like(out_s))
             cache.update(cc_s, cp_s)
             return out_s
 
@@ -2396,6 +2950,8 @@ def make_mla_horizonkv_cache(
     dtype: mx.Dtype = mx.bfloat16,
     encrypt_l4: bool = False,
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+    value_residual: bool = False,
+    cold_quant: str = "int8",
 ) -> list[HorizonMLACache]:
     """Create a per-layer list of `HorizonMLACache` objects for an MLA model."""
     caches: list[HorizonMLACache] = []
@@ -2425,6 +2981,8 @@ def make_mla_horizonkv_cache(
                     k_per_query=k_per_query,
                     refresh_interval=refresh_interval,
                     dtype=dtype,
+                    value_residual=bool(value_residual),
+                    cold_quant=cold_quant,
                     _session_cipher=sc,
                     _layer_cipher=sc.for_layer(li) if sc is not None else None,
                 )
@@ -2807,6 +3365,9 @@ def save_mla_session(
                 "disk_relpath": rel_stem,
                 "blk_bytes": blk_nbytes,
                 "box_bytes": box_nbytes,
+                "cold_quant": c.cold_quant,
+                "value_residual": bool(c.value_residual),
+                "has_wht_mu": bool(c._mu_c is not None and c._mu_pe is not None),
             }
             if crypto_state is not None:
                 lm["crypto_state"] = crypto_state
@@ -2815,6 +3376,9 @@ def save_mla_session(
             arrays[f"L{li:02d}_hot_c"] = hot_c_np
             arrays[f"L{li:02d}_hot_pe"] = hot_pe_np
             arrays[f"L{li:02d}_hot_pos"] = np.array(c.hot_pos, dtype=np.int32)
+            if c._mu_c is not None and c._mu_pe is not None:
+                arrays[f"L{li:02d}_mu_c"] = c._mu_c.astype(np.float32).copy()
+                arrays[f"L{li:02d}_mu_pe"] = c._mu_pe.astype(np.float32).copy()
             if has_dec:
                 dec_c_np, _ = _mx_to_lossless_np(c._dec_c)
                 dec_pe_np, _ = _mx_to_lossless_np(c._dec_pe)
@@ -2822,10 +3386,14 @@ def save_mla_session(
                 arrays[f"L{li:02d}_dec_pe"] = dec_pe_np
             if c._tail_n > 0:
                 tn = c._tail_n
-                arrays[f"L{li:02d}_tail_c"] = c._tail_c[:tn].copy()
-                arrays[f"L{li:02d}_tail_pe"] = c._tail_pe[:tn].copy()
-                arrays[f"L{li:02d}_tail_cs"] = c._tail_cs[:tn].copy()
-                arrays[f"L{li:02d}_tail_ps"] = c._tail_ps[:tn].copy()
+                if c._wht_bits > 0:
+                    arrays[f"L{li:02d}_tail_c_wht"] = c._tail_c_wht[:tn].copy()
+                    arrays[f"L{li:02d}_tail_pe_wht"] = c._tail_pe_wht[:tn].copy()
+                else:
+                    arrays[f"L{li:02d}_tail_c"] = c._tail_c[:tn].copy()
+                    arrays[f"L{li:02d}_tail_pe"] = c._tail_pe[:tn].copy()
+                    arrays[f"L{li:02d}_tail_cs"] = c._tail_cs[:tn].copy()
+                    arrays[f"L{li:02d}_tail_ps"] = c._tail_ps[:tn].copy()
                 arrays[f"L{li:02d}_tail_pos"] = c._tail_pos[:tn].copy()
             layers_meta.append(lm)
 
@@ -3097,6 +3665,8 @@ def load_mla_session(
                 refresh_interval=ri,
                 dtype=dt,
                 unlink_on_close=False,
+                value_residual=bool(lm.get("value_residual", False)),
+                cold_quant=str(lm.get("cold_quant", "int8")),
                 _session_cipher=sc,
                 _layer_cipher=lc,
             )
@@ -3138,12 +3708,7 @@ def load_mla_session(
             c._base_readonly = True
             c._base_n_blocks = n_blks
             c._gen_pin = gen_pin.retain()
-            B, dc, dpe = c.box_block_size, c.d_c, c.d_pe
-            c._tail_c = np.empty((B, dc), dtype=np.int8)
-            c._tail_pe = np.empty((B, dpe), dtype=np.int8)
-            c._tail_cs = np.empty((B,), dtype=np.float16)
-            c._tail_ps = np.empty((B,), dtype=np.float16)
-            c._tail_pos = np.full((B,), -1, dtype=np.int32)
+            c._init_tail_buffers()
 
             c.offset = int(lm["offset"])
             c.n_sink = int(lm["n_sink"])
@@ -3151,6 +3716,10 @@ def load_mla_session(
             c._n_cold = int(lm["n_cold"])
             c._n_blocks = n_blks
             c._tail_n = int(lm["tail_n"])
+
+            if f"L{li:02d}_mu_c" in npz and f"L{li:02d}_mu_pe" in npz:
+                c._mu_c = np.array(npz[f"L{li:02d}_mu_c"], dtype=np.float32)
+                c._mu_pe = np.array(npz[f"L{li:02d}_mu_pe"], dtype=np.float32)
 
             c.sink_c = _lossless_np_to_mx(npz[f"L{li:02d}_sink_c"], c.dtype, enc)
             c.sink_pe = _lossless_np_to_mx(npz[f"L{li:02d}_sink_pe"], c.dtype, enc)
@@ -3169,10 +3738,14 @@ def load_mla_session(
 
             if c._tail_n > 0:
                 tn = c._tail_n
-                c._tail_c[:tn] = npz[f"L{li:02d}_tail_c"]
-                c._tail_pe[:tn] = npz[f"L{li:02d}_tail_pe"]
-                c._tail_cs[:tn] = npz[f"L{li:02d}_tail_cs"]
-                c._tail_ps[:tn] = npz[f"L{li:02d}_tail_ps"]
+                if c._wht_bits > 0:
+                    c._tail_c_wht[:tn] = npz[f"L{li:02d}_tail_c_wht"]
+                    c._tail_pe_wht[:tn] = npz[f"L{li:02d}_tail_pe_wht"]
+                else:
+                    c._tail_c[:tn] = npz[f"L{li:02d}_tail_c"]
+                    c._tail_pe[:tn] = npz[f"L{li:02d}_tail_pe"]
+                    c._tail_cs[:tn] = npz[f"L{li:02d}_tail_cs"]
+                    c._tail_ps[:tn] = npz[f"L{li:02d}_tail_ps"]
                 c._tail_pos[:tn] = npz[f"L{li:02d}_tail_pos"]
     except Exception:
         for opened in caches:

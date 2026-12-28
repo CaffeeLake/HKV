@@ -334,17 +334,36 @@ def certified_eps_exact_attention(
             den_hat = max(exact_den + res_den, 1e-300)
             o_hat = (exact_num + res_num) / den_hat
 
-            # Theorem 2 exact L2 certificate + per-block value-aware priority
+            # Theorem 2 linear bound + Theorem 2b exact self-normalized convex-hull cap:
+            # Since o = (1 - a_P) o_{H U S} + a_P o_P with a_P in [a_min, a_max] <= 1,
+            # ||o - o_hat||_2 is ALSO bounded by a_max * max_b(rho_v + ||v_bar - o_P_hat||)
+            # + max(a_max - a_tilde, a_tilde - a_min) * ||o_{H U S} - o_P_hat||_2.
             diff_v = np.linalg.norm(v_bar_all[pruned_ids] - o_hat[None, :], axis=-1)
             per_blk_err = z_max[pruned_ids] * rho_v[pruned_ids] + dz[pruned_ids] * diff_v
-            cert_l2 = float(per_blk_err.sum()) / z_tot_min
+            cert_linear = float(per_blk_err.sum()) / z_tot_min
+
+            a_max = tail_mass_ub
+            a_min = zp_min / max(exact_den + zp_min, 1e-300)
+            a_tilde = res_den / den_hat
+            da = max(a_max - a_tilde, a_tilde - a_min)
+            if exact_den > 0.0 and res_den > 0.0:
+                o_exact_part = exact_num / exact_den
+                o_res_part = res_num / res_den
+                part_gap = float(np.linalg.norm(o_exact_part - o_res_part))
+                diff_v_res = np.linalg.norm(v_bar_all[pruned_ids] - o_res_part[None, :], axis=-1)
+                cert_self_norm = a_max * float(np.max(rho_v[pruned_ids] + diff_v_res)) + da * part_gap
+            else:
+                cert_self_norm = a_max * float(np.max(rho_v[pruned_ids] + diff_v))
+            cert_l2 = min(cert_linear, cert_self_norm)
         else:
             den_hat = max(exact_den, 1e-300)
             o_hat = exact_num / den_hat
-            # Zero-drop certificate: dropped mass times max value norm deviation
+            # Zero-drop certificate: min(Theorem 2 linear, Theorem 2b self-normalized convex-hull cap)
             diff_v = np.linalg.norm(v_bar_all[pruned_ids] - o_hat[None, :], axis=-1) + rho_v[pruned_ids]
             per_blk_err = z_max[pruned_ids] * diff_v
-            cert_l2 = float(per_blk_err.sum()) / z_tot_min
+            cert_linear = float(per_blk_err.sum()) / z_tot_min
+            cert_self_norm = tail_mass_ub * float(np.max(diff_v))
+            cert_l2 = min(cert_linear, cert_self_norm)
         return o_hat, cert_l2, tail_mass_ub, pruned_ids, per_blk_err
 
     # Seed `min_blocks` highest hybrid-score blocks if requested

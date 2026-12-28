@@ -160,7 +160,7 @@ class TestVerifyReceipts(unittest.TestCase):
             "T4.rows",
         )
         extra_table = "\n| Col | Val |\n|---|---:|\n| Foo | `123` |\n"
-        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 19 README benchmark tables")
+        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 22 README benchmark tables")
 
     def test_adversarial_prose_bullets_extra_text_and_duplicates(self) -> None:
         ruler_prefix = "- Custom synthetic RULER-style subset"
@@ -493,6 +493,38 @@ class TestVerifyReceipts(unittest.TestCase):
             "phase12_v051_qwen4_long_gen_io_receipt.json",
             mut_wrong_active_t2,
             "regraded text=",
+        )
+
+    def test_v070_multimodel_tables_and_receipt_mutations_fail(self) -> None:
+        self._assert_readme_fails(
+            "| **`Phi-3.5 8K 32-Head MHA (d=96) · mha_res_int8`** | `16` | **`0.999793`** | **`0.002436`** |",
+            "| **`Phi-3.5 8K 32-Head MHA (d=96) · mha_res_int8`** | `16` | **`0.999793`** | **`0.009999`** |",
+            "V070_T0.mha_res_int8.kl",
+        )
+        self._assert_readme_fails(
+            "| **`wht4`** | **`296.0`** | `377.22` | **`3.89×`** |",
+            "| **`wht4`** | **`296.0`** | `377.22` | **`9.89×`** |",
+            "V070_T1.wht4.blk_x",
+        )
+        self._assert_readme_fails(
+            "| **`torch_mla_res_wht4 (0 B res + WHT-4)`** | **`0.927255`** |",
+            "| **`torch_mla_res_wht4 (0 B res + WHT-4)`** | **`0.999999`** |",
+            "V070_T2.torch_mla_res_wht4.cos",
+        )
+        self._assert_receipt_fails(
+            "v070_frontier_multimodel_receipt.json",
+            lambda d: d["theorem2b"].__setitem__("violation_rate", 0.04),
+            "Theorem 2b check failed",
+        )
+        self._assert_receipt_fails(
+            "v070_frontier_multimodel_receipt.json",
+            lambda d: d["corpus"].__setitem__("wraps", 1),
+            "corpus.wraps != 0",
+        )
+        self._assert_receipt_fails(
+            "v070_frontier_multimodel_receipt.json",
+            lambda d: d["torch_deepseek_v3"]["deepseek_v3_single_layer_scale"]["codecs"]["wht4"].__setitem__("handoff_valid", False),
+            "handoff_valid is not True",
         )
 
 

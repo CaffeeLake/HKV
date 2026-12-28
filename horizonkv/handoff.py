@@ -300,7 +300,14 @@ def _torch_mla_expected_record_sizes(lmeta: Mapping[str, Any], encrypted: bool) 
     d_c = int(lmeta["kv_lora_rank"])
     d_pe = int(lmeta["qk_rope_head_dim"])
     B = int(lmeta["box_block_size"])
-    blk_plain = B * (d_c + d_pe + 8)
+    cq = str(lmeta.get("cold_quant", "int8")).strip().lower()
+    if cq in ("wht4", "wht3"):
+        from horizonkv.wht_quant import wht_any_record_bytes
+
+        bits = 4 if cq == "wht4" else 3
+        blk_plain = B * (wht_any_record_bytes(d_c, bits) + wht_any_record_bytes(d_pe, bits) + 4)
+    else:
+        blk_plain = B * (d_c + d_pe + 8)
     box_plain = 2 * d_c + 2 * d_pe + 4
     sbox_plain = box_plain
     ov = _AEAD_RECORD_OVERHEAD if encrypted else 0

@@ -208,6 +208,7 @@ def attach(
     max_pages: Optional[int] = None,
     exact_select: bool = False,
     value_residual: bool = False,
+    cold_quant: str = "int8",
 ) -> nn.Module:
     """1-line universal HorizonKV bolt-on for any loaded MLX model.
 
@@ -310,6 +311,8 @@ def attach(
                 refresh_interval=refresh_interval,
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
+                value_residual=bool(value_residual),
+                cold_quant=cold_quant,
             )
 
         model.make_cache = _make_mla_cache
@@ -318,6 +321,7 @@ def attach(
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "value_residual": bool(value_residual),
+            "cold_quant": str(cold_quant),
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
             "encrypt_l4": eff_encrypt,
@@ -465,6 +469,7 @@ def attach(
                         inv_freq=inv_freq,
                         encrypt_l4=layer_enc,
                         value_residual=bool(value_residual),
+                        cold_quant=cold_quant,
                         _session_cipher=gqa_sc if layer_enc else None,
                     )
                     hc._session_health = shared_health
@@ -489,6 +494,7 @@ def attach(
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "value_residual": bool(value_residual),
+            "cold_quant": str(cold_quant),
             "hot_window": int(hot_window),
             "l2_slots": int(l2_slots),
             "l4_frac": float(l4_frac),

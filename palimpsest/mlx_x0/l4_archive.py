@@ -373,12 +373,11 @@ def _fp16_scale_ceil(amax: np.ndarray) -> np.ndarray:
     return raw
 
 
-def _compute_sound_box_bounds(
-    k_b: np.ndarray,    # (nb, B, D) int8
-    ks_b: np.ndarray,   # (nb, B) float16
+def _compute_sound_box_bounds_f32(
+    x_f32: np.ndarray,  # (nb, B, D) float32
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute outward-rounded exact `[bmin, bmax, bscale]` guaranteeing `bmin*s <= xmin` & `bmax*s >= xmax`."""
-    x = k_b.astype(np.float32) * ks_b.astype(np.float32)[:, :, None]  # (nb, B, D) exact in float32
+    x = np.asarray(x_f32, dtype=np.float32)
     xmin = x.min(axis=1)  # (nb, D) float32
     xmax = x.max(axis=1)  # (nb, D) float32
     amax = np.maximum(np.abs(xmin), np.abs(xmax)).max(axis=1)  # (nb,) float32
@@ -403,6 +402,29 @@ def _compute_sound_box_bounds(
     return bmin, bmax, bscale
 
 
+def _compute_sound_box_bounds(
+    k_b: np.ndarray,    # (nb, B, D) int8
+    ks_b: np.ndarray,   # (nb, B) float16
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute outward-rounded exact `[bmin, bmax, bscale]` guaranteeing `bmin*s <= xmin` & `bmax*s >= xmax`."""
+    x = k_b.astype(np.float32) * ks_b.astype(np.float32)[:, :, None]  # (nb, B, D) exact in float32
+    return _compute_sound_box_bounds_f32(x)
+
+
+def _quant_int8_rows_np(x_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    amax = np.abs(x_f32).max(axis=-1, keepdims=True)
+    scale = np.clip(amax / 127.0, float(_FP16_MIN_POS), float(np.finfo(np.float16).max)).astype(np.float16)
+    q = np.clip(np.round(x_f32 / scale.astype(np.float32)), -127.0, 127.0).astype(np.int8)
+    return q, scale.reshape(-1)
+
+
+def _normalize_cold_quant(cold_quant: str) -> str:
+    cq = str(cold_quant).strip().lower()
+    if cq not in ("int8", "wht4", "wht3"):
+        raise ValueError(f"Unsupported cold_quant={cold_quant!r}; expected 'int8', 'wht4', or 'wht3'.")
+    return cq
+
+
 @dataclass
 class L4Config:
     enabled: bool = False
@@ -425,6 +447,7 @@ class L4Config:
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None
     sector_align: bool = False      # optional 4 KiB sector-aligned NVMe block records for F_NOCACHE/USB4 SSDs
     value_residual: bool = False    # v0.6.0: Zero-Drop Value Moment Residual for pruned cold blocks
+    cold_quant: str = "int8"        # v0.7.0: cold NVMe block codec ("int8", "wht4", or "wht3")
 
     def effective_top_tokens(self) -> int:
         if self.top_tokens > 0:
@@ -451,6 +474,7 @@ class GroupL4Archive:
         cipher_layer_id: int = 0,
         _open_existing: bool = False,
         enable_moment_residual: bool = False,
+        cold_quant: str = "int8",
     ):
         self.d_h = int(d_h)
         self.page_size = int(page_size)
@@ -460,6 +484,11 @@ class GroupL4Archive:
         self._unlink_on_close = bool(unlink_on_close)
         self.sector_align = bool(sector_align)
         self.enable_moment_residual: bool = bool(enable_moment_residual)
+        self.cold_quant: str = _normalize_cold_quant(cold_quant)
+        self._wht_bits: int = 4 if self.cold_quant == "wht4" else (3 if self.cold_quant == "wht3" else 0)
+        self._rk_wht: int = 0
+        self._wht_mu_k: Optional[np.ndarray] = None
+        self._wht_mu_v: Optional[np.ndarray] = None
         self._m_mu_k: Optional[np.ndarray] = None
         self._m_mu_v: Optional[np.ndarray] = None
         self._moment_boxes: Optional[np.ndarray] = None
@@ -524,6 +553,20 @@ class GroupL4Archive:
             ],
             align=False,
         )
+        if self._wht_bits > 0:
+            from horizonkv.wht_quant import wht_any_record_bytes
+
+            self._rk_wht = wht_any_record_bytes(D, self._wht_bits)
+            self._disk_blk_dtype = np.dtype(
+                [
+                    ("k_wht", np.uint8, (B, self._rk_wht)),
+                    ("v_wht", np.uint8, (B, self._rk_wht)),
+                    ("pos", np.int32, (B,)),
+                ],
+                align=False,
+            )
+        else:
+            self._disk_blk_dtype = self._blk_dtype
         # Packed box layout: bmin(D,)i8 + bmax(D,)i8 + bscale()f16 + pad(2B)
         self._box_dtype = np.dtype(
             [
@@ -534,7 +577,7 @@ class GroupL4Archive:
             ],
             align=False,
         )
-        self._blk_bytes: int = int(self._blk_dtype.itemsize)
+        self._blk_bytes: int = int(self._disk_blk_dtype.itemsize)
         self._box_bytes: int = int(self._box_dtype.itemsize)
 
         # Optional per-session hardware AES-256-GCM AEAD encryption + crypto-shredding
@@ -863,7 +906,7 @@ class GroupL4Archive:
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
                 raw, _ = self._pread_blk_range_plain(b0, cnt)
-                blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+                blks = np.frombuffer(raw, dtype=self._disk_blk_dtype, count=cnt)
                 p_disk = blks["pos"].reshape(-1)
                 nd = int(p_disk.size)
                 self._uo_pos[ptr : ptr + nd] = p_disk
@@ -888,6 +931,76 @@ class GroupL4Archive:
             self._uo_row[:n] = self._uo_row[:n][order]
             self._uo_sorted_dirty = False
 
+    def _pack_blocks_and_boxes(
+        self,
+        k_b: np.ndarray,    # (nb, B, D) int8
+        v_b: np.ndarray,    # (nb, B, D) int8
+        ks_b: np.ndarray,   # (nb, B) float16
+        vs_b: np.ndarray,   # (nb, B) float16
+        pos_b: np.ndarray,  # (nb, B) int32
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Pack `(nb, B)` rows into `_disk_blk_dtype` (int8 or centered WHT-4/3) + sound `_box_dtype`."""
+        nb = int(k_b.shape[0])
+        B, D = self.box_block_size, self.d_h
+        if self._wht_bits == 0:
+            blks = np.empty((nb,), dtype=self._blk_dtype)
+            blks["k"] = k_b
+            blks["v"] = v_b
+            blks["ks"] = ks_b
+            blks["vs"] = vs_b
+            blks["pos"] = pos_b
+            bmin, bmax, bscale = _compute_sound_box_bounds(k_b, ks_b)
+        else:
+            from horizonkv.wht_quant import wht_dequantize_any, wht_quantize_any
+
+            kf = (k_b.astype(np.float32) * ks_b.astype(np.float32)[:, :, None]).reshape(nb * B, D)
+            vf = (v_b.astype(np.float32) * vs_b.astype(np.float32)[:, :, None]).reshape(nb * B, D)
+            if self._wht_mu_k is None:
+                n_cal = min(nb * B, 64)
+                self._wht_mu_k = kf[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+                self._wht_mu_v = vf[:n_cal].mean(axis=0, dtype=np.float64).astype(np.float32)
+            k_wht = wht_quantize_any(kf - self._wht_mu_k[None, :], bits=self._wht_bits)
+            v_wht = wht_quantize_any(vf - self._wht_mu_v[None, :], bits=self._wht_bits)
+
+            blks = np.empty((nb,), dtype=self._disk_blk_dtype)
+            blks["k_wht"] = k_wht.reshape(nb, B, self._rk_wht)
+            blks["v_wht"] = v_wht.reshape(nb, B, self._rk_wht)
+            blks["pos"] = pos_b
+
+            k_rec = wht_dequantize_any(k_wht, dim=D, bits=self._wht_bits) + self._wht_mu_k[None, :]
+            bmin, bmax, bscale = _compute_sound_box_bounds_f32(k_rec.reshape(nb, B, D))
+
+        boxes = np.empty((nb,), dtype=self._box_dtype)
+        boxes["bmin"] = bmin
+        boxes["bmax"] = bmax
+        boxes["bscale"] = bscale
+        boxes["pad"] = 0
+        return blks, boxes
+
+    def _decode_disk_blocks_raw(self, raw: bytes, cnt: int) -> np.ndarray:
+        """Decode `cnt` raw `_disk_blk_dtype` records into in-memory `self._blk_dtype`."""
+        if self._wht_bits == 0:
+            return np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+        from horizonkv.wht_quant import wht_dequantize_any
+
+        B, D = self.box_block_size, self.d_h
+        warr = np.frombuffer(raw, dtype=self._disk_blk_dtype, count=cnt)
+        k_rec = wht_dequantize_any(warr["k_wht"].reshape(cnt * B, self._rk_wht), dim=D, bits=self._wht_bits)
+        v_rec = wht_dequantize_any(warr["v_wht"].reshape(cnt * B, self._rk_wht), dim=D, bits=self._wht_bits)
+        if self._wht_mu_k is not None:
+            k_rec = k_rec + self._wht_mu_k[None, :]
+        if self._wht_mu_v is not None:
+            v_rec = v_rec + self._wht_mu_v[None, :]
+        k_i8, ks_f16 = _quant_int8_rows_np(k_rec)
+        v_i8, vs_f16 = _quant_int8_rows_np(v_rec)
+        out = np.empty((cnt,), dtype=self._blk_dtype)
+        out["k"] = k_i8.reshape(cnt, B, D)
+        out["v"] = v_i8.reshape(cnt, B, D)
+        out["ks"] = ks_f16.reshape(cnt, B)
+        out["vs"] = vs_f16.reshape(cnt, B)
+        out["pos"] = warr["pos"]
+        return out
+
     def _write_blocks_disk(
         self,
         k_b: np.ndarray,    # (nb, B, D) int8
@@ -899,21 +1012,7 @@ class GroupL4Archive:
         nb = int(k_b.shape[0])
         if nb == 0:
             return
-        blks = np.empty((nb,), dtype=self._blk_dtype)
-        blks["k"] = k_b
-        blks["v"] = v_b
-        blks["ks"] = ks_b
-        blks["vs"] = vs_b
-        blks["pos"] = pos_b
-
-        # Exact sound outward-rounded min-max box bounds (zero underestimation!)
-        bmin, bmax, bscale = _compute_sound_box_bounds(k_b, ks_b)
-
-        boxes = np.empty((nb,), dtype=self._box_dtype)
-        boxes["bmin"] = bmin
-        boxes["bmax"] = bmax
-        boxes["bscale"] = bscale
-        boxes["pad"] = 0
+        blks, boxes = self._pack_blocks_and_boxes(k_b, v_b, ks_b, vs_b, pos_b)
 
         blk_raw = blks.tobytes()
         box_raw = boxes.tobytes()
@@ -1075,7 +1174,7 @@ class GroupL4Archive:
                 cnt = bh - bl
                 raw, rb = self._pread_blk_range_plain(bl, cnt)
                 read_bytes += rb
-                out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+                out[os0:os1] = self._decode_disk_blocks_raw(raw, cnt)
             return out, read_bytes
 
         pool = _get_nvme_pool()
@@ -1088,7 +1187,7 @@ class GroupL4Archive:
                 cnt = bh - bl
                 raw, rb = self._pread_blk_range_plain(bl, cnt)
                 rb_sum += rb
-                out[os0:os1] = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+                out[os0:os1] = self._decode_disk_blocks_raw(raw, cnt)
             return rb_sum
 
         futs = [pool.submit(_worker, runs[w : w + step]) for w in range(0, len(runs), step)]
@@ -1262,6 +1361,8 @@ class GroupL4Archive:
         if n == 0:
             self._sorted = True
             self._last_pos = -1
+            self._wht_mu_k = None
+            self._wht_mu_v = None
             self._uo_pos = None
             self._uo_row = None
             self._uo_cap = 0
@@ -2429,7 +2530,7 @@ class GroupL4Archive:
                 b1 = min(b0 + chunk_blks, self._n_blocks)
                 cnt = b1 - b0
                 raw, _ = self._pread_blk_range_plain(b0, cnt)
-                blks = np.frombuffer(raw, dtype=self._blk_dtype, count=cnt)
+                blks = np.frombuffer(raw, dtype=self._disk_blk_dtype, count=cnt)
                 out.update(blks["pos"].reshape(-1).tolist())
         if self._tail_n > 0:
             out.update(self._tail_pos[: self._tail_n].tolist())

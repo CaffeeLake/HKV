@@ -467,6 +467,7 @@ class X0LayerState:
                             box_top_blocks=btblks,
                             sector_align=bool(getattr(cfg.l4_cfg, "sector_align", False)),
                             enable_moment_residual=bool(getattr(cfg.l4_cfg, "value_residual", False)),
+                            cold_quant=str(getattr(cfg.l4_cfg, "cold_quant", "int8")),
                             _session_cipher=l4_sc,
                             _layer_cipher=l4_sc.for_layer(cid) if l4_sc is not None else None,
                             cipher_layer_id=cid,

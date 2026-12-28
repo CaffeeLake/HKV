@@ -137,6 +137,116 @@ def wht_record_bytes(dim: int, bits: int, *, with_qjl: bool = False) -> int:
     return 2 + payload_b + ((2 + dim // 8) if with_qjl else 0)
 
 
+def wht_dim_chunks(dim: int) -> tuple[int, ...]:
+    """Decompose any multiple-of-8 vector dimension into power-of-2 WHT blocks >= 8 (zero padding).
+
+    Examples:
+      - `dim=64, 128, 256, 512` -> `(dim,)` (single zero-overhead Zig SIMD pass)
+      - `dim=96` (Phi-3.5)      -> `(64, 32)` (zero padding, two Zig SIMD passes)
+      - `dim=192`               -> `(128, 64)`
+    """
+    d = int(dim)
+    if d < 8 or (d % 8) != 0:
+        raise ValueError(f"WHT quantization requires dim >= 8 divisible by 8, got {dim}")
+    chunks: list[int] = []
+    rem = d
+    while rem > 0:
+        p = 1 << (rem.bit_length() - 1)
+        chunks.append(p)
+        rem -= p
+    return tuple(chunks)
+
+
+def wht_any_record_bytes(dim: int, bits: int, *, with_qjl: bool = False) -> int:
+    """Exact byte size of one quantized RHT vector record for any multiple-of-8 `dim >= 8`."""
+    return sum(wht_record_bytes(c, bits, with_qjl=with_qjl) for c in wht_dim_chunks(dim))
+
+
+def wht_quantize_any(
+    x: np.ndarray,
+    *,
+    bits: int = 3,
+    seed: int = DEFAULT_WHT_SEED,
+    with_qjl: bool = False,
+    qjl_seed: int = DEFAULT_QJL_SEED,
+) -> np.ndarray:
+    """Quantize `(N, D)` float32 rows for any multiple-of-8 `D >= 8` into `(N, rec_bytes) uint8`."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2-D (N, D) array, got shape {arr.shape}")
+    n_rows, dim = int(arr.shape[0]), int(arr.shape[1])
+    chunks = wht_dim_chunks(dim)
+    rec_tot = sum(wht_record_bytes(c, bits, with_qjl=with_qjl) for c in chunks)
+    if n_rows == 0:
+        return np.empty((0, rec_tot), dtype=np.uint8)
+    if len(chunks) == 1:
+        raw = wht_quantize(arr, bits=bits, seed=seed, with_qjl=with_qjl, qjl_seed=qjl_seed)
+        return np.frombuffer(raw, dtype=np.uint8).reshape(n_rows, rec_tot).copy()
+    out = np.empty((n_rows, rec_tot), dtype=np.uint8)
+    col_off = 0
+    byte_off = 0
+    for ci, cdim in enumerate(chunks):
+        c_stride = wht_record_bytes(cdim, bits, with_qjl=with_qjl)
+        raw_c = wht_quantize(
+            np.ascontiguousarray(arr[:, col_off : col_off + cdim]),
+            bits=bits,
+            seed=(seed + ci * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
+            with_qjl=with_qjl,
+            qjl_seed=(qjl_seed + ci * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF,
+        )
+        out[:, byte_off : byte_off + c_stride] = np.frombuffer(raw_c, dtype=np.uint8).reshape(n_rows, c_stride)
+        col_off += cdim
+        byte_off += c_stride
+    return out
+
+
+def wht_dequantize_any(
+    packed_u8: np.ndarray,
+    *,
+    dim: int,
+    bits: int = 3,
+    seed: int = DEFAULT_WHT_SEED,
+    with_qjl: bool = False,
+) -> np.ndarray:
+    """Dequantize `(N, rec_bytes) uint8` packed WHT rows back to `(N, dim) float32`."""
+    chunks = wht_dim_chunks(dim)
+    rec_tot = sum(wht_record_bytes(c, bits, with_qjl=with_qjl) for c in chunks)
+    arr = np.ascontiguousarray(packed_u8, dtype=np.uint8)
+    if arr.ndim == 1:
+        if arr.size == 0:
+            return np.empty((0, dim), dtype=np.float32)
+        n_rows = int(arr.size) // rec_tot
+        arr = arr[: n_rows * rec_tot].reshape(n_rows, rec_tot)
+    else:
+        n_rows = int(arr.shape[0])
+        if n_rows == 0:
+            return np.empty((0, dim), dtype=np.float32)
+        if int(arr.shape[1]) != rec_tot:
+            raise ValueError(f"Expected packed record width {rec_tot}, got {int(arr.shape[1])}")
+    if len(chunks) == 1:
+        return wht_dequantize(
+            arr, n_rows=n_rows, dim=dim, bits=bits, seed=seed, with_qjl=with_qjl, invert_rht=True
+        )
+    out = np.empty((n_rows, dim), dtype=np.float32)
+    col_off = 0
+    byte_off = 0
+    for ci, cdim in enumerate(chunks):
+        c_stride = wht_record_bytes(cdim, bits, with_qjl=with_qjl)
+        sub = np.ascontiguousarray(arr[:, byte_off : byte_off + c_stride])
+        out[:, col_off : col_off + cdim] = wht_dequantize(
+            sub,
+            n_rows=n_rows,
+            dim=cdim,
+            bits=bits,
+            seed=(seed + ci * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
+            with_qjl=with_qjl,
+            invert_rht=True,
+        )
+        col_off += cdim
+        byte_off += c_stride
+    return out
+
+
 def wht_quantize(
     x: np.ndarray,
     *,

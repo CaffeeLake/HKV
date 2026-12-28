@@ -87,6 +87,8 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
             unlink_on_close=True,
             sector_align=bool(getattr(arch, "sector_align", False)),
             encrypt_l4=arch.encrypt_l4,
+            enable_moment_residual=bool(getattr(arch, "enable_moment_residual", False)),
+            cold_quant=str(getattr(arch, "cold_quant", "int8")),
             _session_cipher=fork_sc,
             _layer_cipher=fork_lc,
             cipher_layer_id=cid,
@@ -97,6 +99,19 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
     try:
         clone._sorted = arch._sorted
         clone._last_pos = arch._last_pos
+        if arch._wht_mu_k is not None:
+            clone._wht_mu_k = arch._wht_mu_k.copy()
+        if arch._wht_mu_v is not None:
+            clone._wht_mu_v = arch._wht_mu_v.copy()
+        if arch._m_mu_k is not None:
+            clone._m_mu_k = arch._m_mu_k.copy()
+        if arch._m_mu_v is not None:
+            clone._m_mu_v = arch._m_mu_v.copy()
+        if arch._moment_boxes is not None and arch._moment_n_blocks > 0:
+            clone._moment_boxes = arch._moment_boxes[: arch._moment_n_blocks].copy()
+            clone._moment_pos_lo = arch._moment_pos_lo[: arch._moment_n_blocks].copy()
+            clone._moment_pos_hi = arch._moment_pos_hi[: arch._moment_n_blocks].copy()
+            clone._moment_n_blocks = int(arch._moment_n_blocks)
         if arch.is_disk:
             clone._n_blocks = arch._n_blocks
             clone._tail_n = arch._tail_n
@@ -177,6 +192,7 @@ class HorizonGQACache:
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         value_residual: bool = False,
+        cold_quant: str = "int8",
         _session_cipher: Optional[Any] = None,
     ):
         self.n_q = int(n_q)
@@ -209,6 +225,7 @@ class HorizonGQACache:
             encryption_key=encryption_key,
             sector_align=bool(sector_align),
             value_residual=bool(value_residual),
+            cold_quant=str(cold_quant),
         )
         if _session_cipher is not None:
             l4_cfg._shared_session_cipher = _session_cipher  # type: ignore[attr-defined]
@@ -1605,18 +1622,7 @@ def _export_group_l4_archive(
                 vs_s = arch._vs[t0:t1].reshape(cnt, B)
                 pos_s = arch._pos[t0:t1].reshape(cnt, B)
 
-                blks = np.empty((cnt,), dtype=arch._blk_dtype)
-                blks["k"] = k_s
-                blks["v"] = v_s
-                blks["ks"] = ks_s
-                blks["vs"] = vs_s
-                blks["pos"] = pos_s
-                bmin, bmax, bscale = _compute_sound_box_bounds(k_s, ks_s)
-                boxes = np.empty((cnt,), dtype=arch._box_dtype)
-                boxes["bmin"] = bmin
-                boxes["bmax"] = bmax
-                boxes["bscale"] = bscale
-                boxes["pad"] = 0
+                blks, boxes = arch._pack_blocks_and_boxes(k_s, v_s, ks_s, vs_s, pos_s)
 
                 blk_raw = blks.tobytes()
                 box_raw = boxes.tobytes()
@@ -1654,6 +1660,9 @@ def _export_group_l4_archive(
     if has_uo:
         arrays[f"{arr_prefix}_uo_pos"] = np.array(arch._uo_pos[: arch._uo_n], copy=True)
         arrays[f"{arr_prefix}_uo_row"] = np.array(arch._uo_row[: arch._uo_n], copy=True)
+    if arch._wht_mu_k is not None and arch._wht_mu_v is not None:
+        arrays[f"{arr_prefix}_wht_mu_k"] = arch._wht_mu_k.astype(np.float32).copy()
+        arrays[f"{arr_prefix}_wht_mu_v"] = arch._wht_mu_v.astype(np.float32).copy()
 
     gmeta: dict[str, Any] = {
         "d_h": D,
@@ -1661,6 +1670,8 @@ def _export_group_l4_archive(
         "box_block_size": B,
         "box_top_blocks": arch.box_top_blocks,
         "sector_align": sector_align,
+        "cold_quant": str(getattr(arch, "cold_quant", "int8")),
+        "enable_moment_residual": bool(getattr(arch, "enable_moment_residual", False)),
         "n_tok": int(arch.n_tok),
         "n_blocks": n_blocks,
         "tail_n": tail_n,
@@ -1859,6 +1870,8 @@ def save_gqa_session(
                         "box_block_size": int(l4_cfg.box_block_size if l4_cfg is not None else 16),
                         "box_top_blocks": int(l4_cfg.box_top_blocks if l4_cfg is not None else 48),
                         "sector_align": bool(getattr(c, "sector_align", False)),
+                        "cold_quant": str(getattr(l4_cfg, "cold_quant", "int8") if l4_cfg is not None else "int8"),
+                        "value_residual": bool(getattr(l4_cfg, "value_residual", False) if l4_cfg is not None else False),
                         "state_dtype": _DTYPE_TO_NAME.get(st.sdtype, "bfloat16"),
                         "offset": int(st.t),
                         "n_sink": int(st.n_sink),
@@ -2083,6 +2096,8 @@ def load_gqa_session(
                     box_block_size=int(lm["box_block_size"]),
                     box_top_blocks=int(lm["box_top_blocks"]),
                     sector_align=bool(lm.get("sector_align", False)),
+                    value_residual=bool(lm.get("value_residual", False)),
+                    cold_quant=str(lm.get("cold_quant", "int8")),
                     inv_freq=inv_freq,
                     state_dtype=sdtype,
                 )
@@ -2151,6 +2166,8 @@ def load_gqa_session(
                         box_top_blocks=int(gmeta["box_top_blocks"]),
                         unlink_on_close=False,
                         sector_align=bool(gmeta.get("sector_align", False)),
+                        enable_moment_residual=bool(gmeta.get("enable_moment_residual", False)),
+                        cold_quant=str(gmeta.get("cold_quant", "int8")),
                         _session_cipher=sc,
                         _layer_cipher=lc,
                         cipher_layer_id=cid,
@@ -2184,6 +2201,9 @@ def load_gqa_session(
                     arch._sorted = bool(gmeta.get("sorted", True))
                     arch._last_pos = int(gmeta.get("last_pos", -1))
                     ap = f"{l_prefix}_g{g:02d}"
+                    if f"{ap}_wht_mu_k" in npz and f"{ap}_wht_mu_v" in npz:
+                        arch._wht_mu_k = np.array(npz[f"{ap}_wht_mu_k"], dtype=np.float32)
+                        arch._wht_mu_v = np.array(npz[f"{ap}_wht_mu_v"], dtype=np.float32)
                     if arch._tail_n > 0:
                         tn = arch._tail_n
                         arch._tail_k[:tn] = npz[f"{ap}_tk"]
