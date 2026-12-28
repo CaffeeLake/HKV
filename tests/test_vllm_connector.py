@@ -3674,3 +3674,191 @@ def test_audit_ram_first_export_counts_and_auto_box_index_mode(tmp_path: Path) -
         assert loaded_sess.layers[0].resident_index_bytes() > 0, (
             f"Expected box_index_mode='auto' to cache box index in RAM; stats={st1}"
         )
+
+
+def test_vllm_live_chunked_prefill_multi_step_and_empty_save_noop(tmp_path: Path) -> None:
+    """Regression test for live vLLM v1 chunked prefill + decode steps:
+      1. Partial first chunk (`nct + nst < len(toks)`) accumulates block_ids across
+         `scheduled_cached_reqs` chunks and emits `requests_to_save` on the final chunk.
+      2. Intermediate chunked-prefill and decode steps where bound `HorizonConnectorMetadata`
+         has `requests_to_save == {}` must be clean no-ops in `save_kv_layer()` rather than
+         raising `ValueError: save_kv_layer could not determine target request`.
+      3. Full-prefix persisted session reloads cleanly after restart with exact sink/hot parity.
+    """
+    torch.manual_seed(2026)
+    d_c, d_pe, num_layers, block_size = 32, 8, 2, 16
+    T = 192  # 3 chunks of 64 tokens (12 blocks total, 4 blocks per chunk)
+    toks = [30000 + i for i in range(T)]
+    names = _layer_names(num_layers)
+    nvme_dir = tmp_path / "nvme_chunked_live"
+
+    paged_kv = {
+        lname: torch.randn((12, block_size, d_c + d_pe), dtype=torch.float32)
+        for lname in names
+    }
+    cfg = HorizonKVConnectorConfig(
+        nvme_dir=nvme_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=num_layers,
+        box_block_size=16,
+        vllm_block_size=block_size,
+        sink=16,
+        hot_window=32,
+        device="cpu",
+        dtype=torch.float32,
+    )
+
+    with HorizonKVConnector(cfg, role=KVConnectorRole.WORKER) as conn:
+        # Step 1: chunk [0..64) -> partial prefill, must NOT save yet; save_kv_layer is a no-op
+        sched1 = {
+            "scheduled_new_reqs": [
+                {
+                    "req_id": "req-chunked-1",
+                    "prompt_token_ids": toks,
+                    "num_computed_tokens": 0,
+                    "block_ids": [[0, 1, 2, 3]],
+                }
+            ],
+            "scheduled_cached_reqs": {"req_ids": [], "new_block_ids": [], "num_computed_tokens": []},
+            "num_scheduled_tokens": {"req-chunked-1": 64},
+            "finished_req_ids": [],
+        }
+        meta1 = conn.build_connector_meta(sched1)
+        assert meta1.requests_to_save == {}
+        assert "req-chunked-1" in conn._inflight_prefill
+        conn.bind_connector_metadata(meta1)
+        for lname in names:
+            conn.save_kv_layer(lname, paged_kv[lname], attn_metadata={"slot_mapping": torch.arange(0, 64)})
+        tel1 = conn.wait_for_save()
+        conn.clear_connector_metadata()
+        assert tel1["sessions_saved"] == 0
+
+        # Step 2: chunk [64..128) via scheduled_cached_reqs -> still partial, clean no-op
+        sched2 = {
+            "scheduled_new_reqs": [],
+            "scheduled_cached_reqs": {
+                "req_ids": ["req-chunked-1"],
+                "new_block_ids": [[[4, 5, 6, 7]]],
+                "num_computed_tokens": [64],
+            },
+            "num_scheduled_tokens": {"req-chunked-1": 64},
+            "finished_req_ids": [],
+        }
+        meta2 = conn.build_connector_meta(sched2)
+        assert meta2.requests_to_save == {}
+        assert conn._inflight_prefill["req-chunked-1"]["block_ids"] == [0, 1, 2, 3, 4, 5, 6, 7]
+        conn.bind_connector_metadata(meta2)
+        for lname in names:
+            conn.save_kv_layer(lname, paged_kv[lname], attn_metadata={"slot_mapping": torch.arange(64, 128)})
+        tel2 = conn.wait_for_save()
+        conn.clear_connector_metadata()
+        assert tel2["sessions_saved"] == 0
+
+        # Step 3: final chunk [128..192) -> triggers atomic full-prefix save across all 12 blocks
+        sched3 = {
+            "scheduled_new_reqs": [],
+            "scheduled_cached_reqs": {
+                "req_ids": ["req-chunked-1"],
+                "new_block_ids": [[[8, 9, 10, 11]]],
+                "num_computed_tokens": [128],
+            },
+            "num_scheduled_tokens": {"req-chunked-1": 64},
+            "finished_req_ids": [],
+        }
+        meta3 = conn.build_connector_meta(sched3)
+        assert "req-chunked-1" in meta3.requests_to_save
+        assert "req-chunked-1" not in conn._inflight_prefill
+        conn.bind_connector_metadata(meta3)
+        for lname in names:
+            conn.save_kv_layer(
+                lname,
+                paged_kv[lname],
+                attn_metadata={
+                    "slot_mapping": torch.arange(128, 192),
+                    "req_ids": ["req-chunked-1"],
+                    "query_start_loc": [0, 64],
+                },
+            )
+        tel3 = conn.wait_for_save()
+        conn.clear_connector_metadata()
+        assert tel3["sessions_saved"] == 1
+        assert tel3["sessions"]["req-chunked-1"]["num_tokens"] == T
+
+        # Step 4: decode step with empty requests_to_save must also be a clean no-op
+        sched_dec = {
+            "scheduled_new_reqs": [],
+            "scheduled_cached_reqs": {
+                "req_ids": ["req-chunked-1"],
+                "new_block_ids": [None],
+                "num_computed_tokens": [T],
+            },
+            "num_scheduled_tokens": {"req-chunked-1": 1},
+            "finished_req_ids": [],
+        }
+        meta_dec = conn.build_connector_meta(sched_dec)
+        assert meta_dec.requests_to_save == {}
+        conn.bind_connector_metadata(meta_dec)
+        for lname in names:
+            conn.save_kv_layer(lname, paged_kv[lname], attn_metadata={"slot_mapping": torch.tensor([191])})
+        tel_dec = conn.wait_for_save()
+        conn.clear_connector_metadata()
+        assert tel_dec["sessions_saved"] == 0
+
+    # Verify fresh connector cold-reloads all 192 tokens accurately
+    with HorizonKVConnector(cfg, role=KVConnectorRole.WORKER) as conn2:
+        matched, _ = conn2.get_num_new_matched_tokens("req-reload", toks + [999], 0)
+        assert matched == T
+        dst = {lname: torch.zeros((12, block_size, d_c + d_pe), dtype=torch.float32) for lname in names}
+        conn2.update_state_after_alloc("req-reload", list(range(12)), matched)
+        conn2.bind_connector_metadata(conn2.build_connector_meta())
+        conn2.start_load_kv(forward_context={"kv_caches": dst})
+        for lname in names:
+            conn2.wait_for_layer_load(lname)
+            got = dst[lname].reshape(T, d_c + d_pe)
+            ref = paged_kv[lname].reshape(T, d_c + d_pe)
+            assert float((got[:16] - ref[:16]).abs().max()) < 1e-5
+            assert float((got[-32:] - ref[-32:]).abs().max()) < 1e-5
+            cos = float(F.cosine_similarity(got.reshape(1, -1), ref.reshape(1, -1)).item())
+            assert cos > 0.999
+        conn2.clear_connector_metadata()
+
+
+def test_vllm_inflight_chunked_prefill_cleaned_on_finish(tmp_path: Path) -> None:
+    """Aborted or finished chunked-prefill requests must not leak entries in `_inflight_prefill`."""
+    cfg = HorizonKVConnectorConfig(
+        nvme_dir=tmp_path / "nvme_chunked_abort",
+        kv_lora_rank=32,
+        qk_rope_head_dim=8,
+        num_layers=1,
+        box_block_size=16,
+        vllm_block_size=16,
+        sink=16,
+        hot_window=32,
+        device="cpu",
+        dtype=torch.float32,
+    )
+    toks = [40000 + i for i in range(128)]
+    with HorizonKVConnector(cfg, role=KVConnectorRole.WORKER) as conn:
+        sched1 = {
+            "scheduled_new_reqs": [
+                {
+                    "req_id": "req-aborted",
+                    "prompt_token_ids": toks,
+                    "num_computed_tokens": 0,
+                    "block_ids": [[0, 1, 2, 3]],
+                }
+            ],
+            "num_scheduled_tokens": {"req-aborted": 64},
+            "finished_req_ids": [],
+        }
+        conn.build_connector_meta(sched1)
+        assert "req-aborted" in conn._inflight_prefill
+
+        sched_abort = {
+            "scheduled_new_reqs": [],
+            "num_scheduled_tokens": {},
+            "finished_req_ids": ["req-aborted"],
+        }
+        conn.build_connector_meta(sched_abort)
+        assert "req-aborted" not in conn._inflight_prefill
