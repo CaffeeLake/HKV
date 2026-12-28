@@ -203,13 +203,15 @@ __global__ void hkv_splitk_flash_decode_gqa_d128_kernel(
     }
 }
 
-// Stage 2: Exact log-sum-exp combine across split_k partials
+// Stage 2: Exact log-sum-exp combine across split_k partials (+ optional 1-slot Zero-Drop Value Moment Residual)
 // Grid: n_q_heads, Block: 128 threads
 __global__ void hkv_splitk_combine_d128_kernel(
     float* __restrict__ out,
     const float* __restrict__ part_out,
     const float* __restrict__ part_m,
     const float* __restrict__ part_l,
+    const float* __restrict__ res_v,       // optional [n_q_heads, 128] or nullptr
+    const float* __restrict__ res_log_z,   // optional [n_q_heads] or nullptr (-inf disables per head)
     int split_k)
 {
     const int h = blockIdx.x;
@@ -231,6 +233,16 @@ __global__ void hkv_splitk_combine_d128_kernel(
             acc += part_out[((size_t)h * split_k + sp) * HKV_D128 + d] * w;
         }
     }
+    if (res_v != nullptr && res_log_z != nullptr) {
+        const float rlz = res_log_z[h];
+        if (isfinite(rlz)) {
+            const float m_both = (l_sum > 0.0f) ? fmaxf(m_max, rlz) : rlz;
+            const float scale_e = (l_sum > 0.0f) ? expf(m_max - m_both) : 0.0f;
+            const float w_r = expf(rlz - m_both);
+            acc = acc * scale_e + res_v[(size_t)h * HKV_D128 + d] * w_r;
+            l_sum = l_sum * scale_e + w_r;
+        }
+    }
     out[(size_t)h * HKV_D128 + d] = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
 }
 
@@ -241,14 +253,16 @@ static inline torch::Tensor ensure_aligned(const torch::Tensor& t, size_t alignm
     return t.clone(torch::MemoryFormat::Contiguous);
 }
 
-torch::Tensor flash_decode_int8_d128(
+static torch::Tensor flash_decode_int8_d128_impl(
     torch::Tensor q,
     torch::Tensor k_q,
     torch::Tensor v_q,
     torch::Tensor k_sc,
     torch::Tensor v_sc,
     double sm_scale,
-    int64_t split_k)
+    int64_t split_k,
+    const torch::Tensor* res_v_opt,
+    const torch::Tensor* res_log_z_opt)
 {
     TORCH_CHECK(q.is_cuda(), "q must be on CUDA/ROCm device");
     const auto dev = q.device();
@@ -271,21 +285,43 @@ torch::Tensor flash_decode_int8_d128(
     TORCH_CHECK(n_q_heads > 0 && n_kv_heads > 0 && (n_q_heads % n_kv_heads) == 0,
                 "n_q_heads must be a positive multiple of n_kv_heads");
     const int gqa_group = n_q_heads / n_kv_heads;
+
+    const bool has_res = (res_v_opt != nullptr && res_log_z_opt != nullptr);
+    torch::Tensor rv_f, rlz_f;
+    const float* rv_ptr = nullptr;
+    const float* rlz_ptr = nullptr;
+    if (has_res) {
+        TORCH_CHECK(res_v_opt->device() == dev && res_log_z_opt->device() == dev,
+                    "res_v and res_log_z must reside on the same CUDA/ROCm device as q");
+        TORCH_CHECK(res_v_opt->dim() == 2 && res_v_opt->size(0) == n_q_heads && res_v_opt->size(1) == HKV_D128,
+                    "res_v must be [n_q_heads, 128]");
+        TORCH_CHECK(res_log_z_opt->numel() == n_q_heads, "res_log_z must have n_q_heads elements");
+        rv_f = res_v_opt->to(torch::kFloat32).contiguous();
+        rlz_f = res_log_z_opt->to(torch::kFloat32).reshape({n_q_heads}).contiguous();
+        rv_ptr = rv_f.data_ptr<float>();
+        rlz_ptr = rlz_f.data_ptr<float>();
+    }
+
+    auto q_f = ensure_aligned(q.to(torch::kFloat32).contiguous(), 16);
+    auto opts = q_f.options();
+    auto out = torch::empty({n_q_heads, HKV_D128}, opts);
+    if (n_active == 0) {
+        if (has_res) {
+            auto valid = torch::isfinite(rlz_f).unsqueeze(-1);
+            out.copy_(torch::where(valid, rv_f, torch::zeros_like(rv_f)));
+        } else {
+            out.zero_();
+        }
+        return out;
+    }
+
     const int sk = static_cast<int>(
         std::max<int64_t>(1, std::min<int64_t>({split_k, std::max<int64_t>(1, n_active), int64_t(65535)})));
 
-    auto q_f = ensure_aligned(q.to(torch::kFloat32).contiguous(), 16);
     auto kq_c = ensure_aligned(k_q.contiguous(), 4);
     auto vq_c = ensure_aligned(v_q.contiguous(), 4);
     auto ksc_f = k_sc.to(torch::kFloat32).contiguous();
     auto vsc_f = v_sc.to(torch::kFloat32).contiguous();
-
-    auto opts = q_f.options();
-    auto out = torch::empty({n_q_heads, HKV_D128}, opts);
-    if (n_active == 0) {
-        out.zero_();
-        return out;
-    }
 
     auto part_out = torch::empty({n_q_heads, sk, HKV_D128}, opts);
     auto part_m = torch::empty({n_q_heads, sk}, opts);
@@ -332,13 +368,43 @@ torch::Tensor flash_decode_int8_d128(
         part_out.data_ptr<float>(),
         part_m.data_ptr<float>(),
         part_l.data_ptr<float>(),
+        rv_ptr,
+        rlz_ptr,
         sk);
     HKV_KERNEL_CHECK();
 
     return out;
 }
 
+torch::Tensor flash_decode_int8_d128(
+    torch::Tensor q,
+    torch::Tensor k_q,
+    torch::Tensor v_q,
+    torch::Tensor k_sc,
+    torch::Tensor v_sc,
+    double sm_scale,
+    int64_t split_k)
+{
+    return flash_decode_int8_d128_impl(q, k_q, v_q, k_sc, v_sc, sm_scale, split_k, nullptr, nullptr);
+}
+
+torch::Tensor flash_decode_int8_d128_res(
+    torch::Tensor q,
+    torch::Tensor k_q,
+    torch::Tensor v_q,
+    torch::Tensor k_sc,
+    torch::Tensor v_sc,
+    torch::Tensor res_v,
+    torch::Tensor res_log_z,
+    double sm_scale,
+    int64_t split_k)
+{
+    return flash_decode_int8_d128_impl(q, k_q, v_q, k_sc, v_sc, sm_scale, split_k, &res_v, &res_log_z);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("flash_decode_int8_d128", &flash_decode_int8_d128,
           "Portable HIP/CUDA Split-K INT8 GQA FlashDecode (head_dim=128)");
+    m.def("flash_decode_int8_d128_res", &flash_decode_int8_d128_res,
+          "Portable HIP/CUDA Split-K INT8 GQA FlashDecode with fused 1-slot Zero-Drop Value Moment Residual");
 }

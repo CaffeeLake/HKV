@@ -44,18 +44,37 @@ def _fp64_reference(
     v_q: torch.Tensor,
     k_sc: torch.Tensor,
     v_sc: torch.Tensor,
+    res_v: torch.Tensor | None = None,
+    res_log_z: torch.Tensor | None = None,
 ) -> torch.Tensor:
     n_q, d = q.shape
     n_kv = k_q.shape[1]
+    has_res = res_v is not None and res_log_z is not None
     if k_q.shape[0] == 0:
-        return torch.zeros((n_q, d), dtype=torch.float64)
+        if not has_res:
+            return torch.zeros((n_q, d), dtype=torch.float64)
+        rlz = res_log_z.to(torch.float64)
+        rv = res_v.to(torch.float64)
+        active = torch.isfinite(rlz).unsqueeze(-1)
+        return torch.where(active, rv, torch.zeros_like(rv))
     gqa = n_q // n_kv
     qf = q.to(torch.float64)
     kf = (k_q.to(torch.float64) * k_sc.to(torch.float64).unsqueeze(-1)).repeat_interleave(gqa, dim=1)
     vf = (v_q.to(torch.float64) * v_sc.to(torch.float64).unsqueeze(-1)).repeat_interleave(gqa, dim=1)
     scores = torch.einsum("hd,thd->ht", qf, kf) / math.sqrt(float(d))
-    probs = torch.softmax(scores, dim=-1)
-    return torch.einsum("ht,thd->hd", probs, vf)
+    if not has_res:
+        probs = torch.softmax(scores, dim=-1)
+        return torch.einsum("ht,thd->hd", probs, vf)
+    rlz = res_log_z.to(torch.float64)
+    rv = res_v.to(torch.float64)
+    m_act = scores.amax(dim=-1)
+    l_act = torch.exp(scores - m_act.unsqueeze(-1)).sum(dim=-1)
+    o_act = torch.einsum("ht,thd->hd", torch.exp(scores - m_act.unsqueeze(-1)), vf)
+    m_new = torch.maximum(m_act, rlz)
+    w_act = torch.exp(m_act - m_new)
+    w_res = torch.where(torch.isfinite(rlz), torch.exp(rlz - m_new), torch.zeros_like(rlz))
+    denom = (w_act * l_act + w_res).clamp(min=1e-30)
+    return (w_act.unsqueeze(-1) * o_act + w_res.unsqueeze(-1) * rv) / denom.unsqueeze(-1)
 
 
 @pytest.mark.parametrize("n_q,n_kv,n_active,head_dim", [(32, 8, 64, 128), (8, 8, 0, 128), (8, 4, 16, 64)])
@@ -127,4 +146,69 @@ def test_flash_decode_int8_gpu_misaligned_views() -> None:
 
     ref = _fp64_reference(q_view.cpu(), k_view.cpu(), v_view.cpu(), k_sc.cpu(), v_sc.cpu())
     out = flash_decode_int8_cuda(q_view, k_view, v_view, k_sc, v_sc, split_k=4).cpu()
+    torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-3, atol=1e-4)
+
+
+@pytest.mark.parametrize("n_q,n_kv,n_active,head_dim", [(32, 8, 64, 128), (8, 8, 0, 128), (12, 4, 29, 96)])
+def test_flash_decode_int8_cpu_with_value_residual(
+    n_q: int, n_kv: int, n_active: int, head_dim: int
+) -> None:
+    g = torch.Generator().manual_seed(901 + n_active + head_dim)
+    q = torch.randn((n_q, head_dim), generator=g)
+    if n_active > 0:
+        k = torch.randn((n_active, n_kv, head_dim), generator=g)
+        v = torch.randn((n_active, n_kv, head_dim), generator=g)
+        k_q, k_sc = _quantize_int8(k)
+        v_q, v_sc = _quantize_int8(v)
+    else:
+        k_q = torch.empty((0, n_kv, head_dim), dtype=torch.int8)
+        v_q = torch.empty((0, n_kv, head_dim), dtype=torch.int8)
+        k_sc = torch.empty((0, n_kv), dtype=torch.float32)
+        v_sc = torch.empty((0, n_kv), dtype=torch.float32)
+
+    res_v = torch.randn((n_q, head_dim), generator=g)
+    res_log_z = torch.linspace(-2.0, 6.0, n_q)
+    # Disable residual on every third head via -inf
+    res_log_z[::3] = float("-inf")
+
+    ref = _fp64_reference(q, k_q, v_q, k_sc, v_sc, res_v=res_v, res_log_z=res_log_z)
+    out = flash_decode_int8_cuda(q, k_q, v_q, k_sc, v_sc, res_v=res_v, res_log_z=res_log_z)
+    assert out.shape == (n_q, head_dim)
+    torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-4, atol=1e-5)
+
+
+@_skip_native
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA/ROCm GPU available")
+@pytest.mark.parametrize("n_q,n_kv,n_active,split_k", [(32, 8, 512, 8), (16, 4, 0, 4), (8, 2, 137, 8)])
+def test_flash_decode_int8_gpu_native_with_value_residual(
+    n_q: int, n_kv: int, n_active: int, split_k: int
+) -> None:
+    assert has_native_flash_decode_ext()
+    g = torch.Generator().manual_seed(955 + n_active)
+    q = torch.randn((n_q, 128), generator=g)
+    if n_active > 0:
+        k = torch.randn((n_active, n_kv, 128), generator=g)
+        v = torch.randn((n_active, n_kv, 128), generator=g)
+        k_q, k_sc = _quantize_int8(k)
+        v_q, v_sc = _quantize_int8(v)
+    else:
+        k_q = torch.empty((0, n_kv, 128), dtype=torch.int8)
+        v_q = torch.empty((0, n_kv, 128), dtype=torch.int8)
+        k_sc = torch.empty((0, n_kv), dtype=torch.float32)
+        v_sc = torch.empty((0, n_kv), dtype=torch.float32)
+    res_v = torch.randn((n_q, 128), generator=g)
+    res_log_z = torch.linspace(-1.0, 5.0, n_q)
+    res_log_z[::4] = float("-inf")
+
+    ref = _fp64_reference(q, k_q, v_q, k_sc, v_sc, res_v=res_v, res_log_z=res_log_z)
+    out = flash_decode_int8_cuda(
+        q.cuda(),
+        k_q.cuda(),
+        v_q.cuda(),
+        k_sc.cuda(),
+        v_sc.cuda(),
+        split_k=split_k,
+        res_v=res_v.cuda(),
+        res_log_z=res_log_z.cuda(),
+    ).cpu()
     torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-3, atol=1e-4)

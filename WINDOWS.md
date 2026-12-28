@@ -60,10 +60,10 @@ python -m pytest tests/ -q
 ```
 
 All MLX-only test modules skip cleanly on Windows via `pytest.importorskip
-("mlx")` — no `--ignore` flags are needed. `tests/test_vllm_connector.py` runs
+("mlx")`, so no `--ignore` flags are needed. `tests/test_vllm_connector.py` runs
 on Windows (2 tests skip via `@pytest.mark.skipif`, see below).
-`tests/test_direct_io.py` runs on Windows too (DirectIOFile has a Windows
-binary-I/O emulation; see PR #43).
+`tests/test_direct_io.py` runs on Windows too (`DirectIOFile` has a Windows
+binary-I/O emulation; see PR #44).
 
 For native CUDA FlashDecode kernel tests (`tests/test_flash_decode_cuda.py`),
 install `ninja` (`pip install ninja`) and launch from an MSVC developer prompt
@@ -118,7 +118,7 @@ races by staging isolated copies instead of repo symlinks.
 A full v0.7.0 suite run on Windows 11 surfaced three more Windows-only defects
 in the newer modules, all now fixed:
 
-1. **`horizonkv/wht_quant.py` — `HorizonWHTColdArchive` binary I/O (PR #36).**
+1. **`horizonkv/wht_quant.py`: `HorizonWHTColdArchive` binary I/O (PR #36).**
    The cold block store used bare `os.pwrite` / `os.pread` (which do not exist
    on Windows) and opened the block file without `O_BINARY`, so `os.read` /
    `os.write` ran in text mode and truncated binary records at the first `0x1a`
@@ -127,7 +127,7 @@ in the newer modules, all now fixed:
    (same strategy as `torch_mla`, never `os.dup` + `os.lseek`) and carry
    `O_BINARY`.
 
-2. **`horizonkv/radix.py` — atomic-write text-mode corruption (PR #40).**
+2. **`horizonkv/radix.py`: atomic-write text-mode corruption (PR #40).**
    `_atomic_write_bytes` opened the temp file without `O_BINARY`, so every
    `0x0a` byte in an encrypted `.hkvnode` payload was translated to `0x0d 0x0a`
    on disk, silently growing the record and failing the next read's
@@ -136,7 +136,7 @@ in the newer modules, all now fixed:
    "wb")`; `radix.py` was the odd one out. Fixed by adding `O_BINARY` to the
    atomic-write and `_FileLock` fds.
 
-3. **`tests/test_flash_decode_cuda.py` — GPU parity tests failed without a
+3. **`tests/test_flash_decode_cuda.py`: GPU parity tests failed without a
    toolchain (PR #39).** The library falls back to the PyTorch reference when
    the native extension cannot compile, but the 7 native GPU parity tests
    asserted on the native path and failed instead of skipping. They now skip

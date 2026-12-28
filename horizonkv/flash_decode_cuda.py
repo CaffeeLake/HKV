@@ -93,15 +93,23 @@ def flash_decode_int8_reference(
     k_sc: torch.Tensor,
     v_sc: torch.Tensor,
     sm_scale: Optional[float] = None,
+    *,
+    res_v: Optional[torch.Tensor] = None,
+    res_log_z: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Exact float32 PyTorch reference for single-token INT8 GQA decode."""
+    """Exact float32 PyTorch reference for single-token INT8 GQA decode (+ optional 1-slot residual)."""
     n_q_heads, head_dim = q.shape
     n_active, n_kv_heads, _ = k_q.shape
     if n_q_heads <= 0 or n_kv_heads <= 0 or (n_q_heads % n_kv_heads) != 0:
         raise ValueError(
             f"n_q_heads ({n_q_heads}) must be a positive multiple of n_kv_heads ({n_kv_heads})"
         )
+    has_res = res_v is not None and res_log_z is not None
     if n_active == 0:
+        if has_res:
+            rv = res_v.to(device=q.device, dtype=torch.float32).reshape(n_q_heads, head_dim)
+            rlz = res_log_z.to(device=q.device, dtype=torch.float32).reshape(n_q_heads, 1)
+            return torch.where(torch.isfinite(rlz), rv, torch.zeros_like(rv))
         return torch.zeros((n_q_heads, head_dim), device=q.device, dtype=torch.float32)
 
     scale = (1.0 / math.sqrt(float(head_dim))) if sm_scale is None else float(sm_scale)
@@ -117,8 +125,24 @@ def flash_decode_int8_reference(
             vf = vf.repeat_interleave(gqa_group, dim=1)
 
         scores = torch.einsum("hd,thd->ht", qf, kf) * scale
-        probs = torch.softmax(scores, dim=-1)
-        return torch.einsum("ht,thd->hd", probs, vf)
+        if not has_res:
+            probs = torch.softmax(scores, dim=-1)
+            return torch.einsum("ht,thd->hd", probs, vf)
+
+        m_e = scores.max(dim=-1, keepdim=True).values
+        exp_e = torch.exp(scores - m_e)
+        l_e = exp_e.sum(dim=-1, keepdim=True)
+        num_e = torch.einsum("ht,thd->hd", exp_e, vf)
+
+        rv = res_v.to(device=q.device, dtype=torch.float32).reshape(n_q_heads, head_dim)
+        rlz = res_log_z.to(device=q.device, dtype=torch.float32).reshape(n_q_heads, 1)
+        valid_res = torch.isfinite(rlz)
+        safe_rlz = torch.where(valid_res, rlz, m_e)
+        m_both = torch.maximum(m_e, safe_rlz)
+        scale_e = torch.exp(m_e - m_both)
+        w_r = torch.where(valid_res, torch.exp(safe_rlz - m_both), torch.zeros_like(m_both))
+        den = torch.clamp(l_e * scale_e + w_r, min=1e-30)
+        return (num_e * scale_e + rv * w_r) / den
 
 
 def flash_decode_int8_cuda(
@@ -130,14 +154,24 @@ def flash_decode_int8_cuda(
     *,
     sm_scale: Optional[float] = None,
     split_k: int = 8,
+    res_v: Optional[torch.Tensor] = None,
+    res_log_z: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Single-token Split-K INT8 GQA FlashDecode on HIP/CUDA (with PyTorch fallback)."""
+    """Single-token Split-K INT8 GQA FlashDecode on HIP/CUDA with optional fused 1-slot residual."""
     head_dim = int(q.shape[-1])
     scale = (1.0 / math.sqrt(float(head_dim))) if sm_scale is None else float(sm_scale)
+    has_res = res_v is not None and res_log_z is not None
 
     if q.is_cuda and head_dim == 128:
         ext = _load_ext()
         if ext is not None:
-            return ext.flash_decode_int8_d128(q, k_q, v_q, k_sc, v_sc, scale, int(split_k))
+            if has_res and hasattr(ext, "flash_decode_int8_d128_res"):
+                return ext.flash_decode_int8_d128_res(
+                    q, k_q, v_q, k_sc, v_sc, res_v, res_log_z, scale, int(split_k)
+                )
+            if not has_res:
+                return ext.flash_decode_int8_d128(q, k_q, v_q, k_sc, v_sc, scale, int(split_k))
 
-    return flash_decode_int8_reference(q, k_q, v_q, k_sc, v_sc, sm_scale=scale)
+    return flash_decode_int8_reference(
+        q, k_q, v_q, k_sc, v_sc, sm_scale=scale, res_v=res_v, res_log_z=res_log_z
+    )

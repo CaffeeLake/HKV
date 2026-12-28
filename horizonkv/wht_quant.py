@@ -166,6 +166,26 @@ def wht_any_record_bytes(dim: int, bits: int, *, with_qjl: bool = False) -> int:
     return sum(wht_record_bytes(c, bits, with_qjl=with_qjl) for c in wht_dim_chunks(dim))
 
 
+def rht_forward_any(x: np.ndarray, *, seed: int = DEFAULT_WHT_SEED) -> np.ndarray:
+    """Apply chunked normalized RHT along the last axis for any multiple-of-8 `dim >= 8`."""
+    arr = np.ascontiguousarray(x, dtype=np.float32)
+    orig_shape = arr.shape
+    dim = int(orig_shape[-1])
+    chunks = wht_dim_chunks(dim)
+    if len(chunks) == 1:
+        return rht_forward(arr, seed=seed)
+    flat = arr.reshape(-1, dim)
+    out = np.empty_like(flat)
+    col_off = 0
+    for ci, cdim in enumerate(chunks):
+        out[:, col_off : col_off + cdim] = rht_forward(
+            np.ascontiguousarray(flat[:, col_off : col_off + cdim]),
+            seed=(seed + ci * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
+        )
+        col_off += cdim
+    return out.reshape(orig_shape)
+
+
 def wht_quantize_any(
     x: np.ndarray,
     *,
@@ -211,6 +231,7 @@ def wht_dequantize_any(
     bits: int = 3,
     seed: int = DEFAULT_WHT_SEED,
     with_qjl: bool = False,
+    invert_rht: bool = True,
 ) -> np.ndarray:
     """Dequantize `(N, rec_bytes) uint8` packed WHT rows back to `(N, dim) float32`."""
     chunks = wht_dim_chunks(dim)
@@ -229,7 +250,7 @@ def wht_dequantize_any(
             raise ValueError(f"Expected packed record width {rec_tot}, got {int(arr.shape[1])}")
     if len(chunks) == 1:
         return wht_dequantize(
-            arr, n_rows=n_rows, dim=dim, bits=bits, seed=seed, with_qjl=with_qjl, invert_rht=True
+            arr, n_rows=n_rows, dim=dim, bits=bits, seed=seed, with_qjl=with_qjl, invert_rht=invert_rht
         )
     out = np.empty((n_rows, dim), dtype=np.float32)
     col_off = 0
@@ -244,7 +265,7 @@ def wht_dequantize_any(
             bits=bits,
             seed=(seed + ci * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF,
             with_qjl=with_qjl,
-            invert_rht=True,
+            invert_rht=invert_rht,
         )
         col_off += cdim
         byte_off += c_stride
@@ -589,14 +610,28 @@ class HorizonWHTColdArchive:
     # first; this store is not on a hot multithreaded NVMe path.
 
     def _pwrite_at(self, data: bytes, offset: int) -> None:
+        mv = memoryview(data)
+        if mv.format != "B":
+            mv = mv.cast("B")
+        total = len(mv)
         if hasattr(os, "pwrite"):
-            os.pwrite(self._fd, data, offset)
+            written = 0
+            while written < total:
+                n = os.pwrite(self._fd, mv[written:], offset + written)
+                if n <= 0:
+                    raise OSError(f"Short pwrite at offset {offset + written}")
+                written += n
             return
         assert self._blk_file is not None
         w_fd = os.open(str(self._blk_file), os.O_RDWR | _O_BIN)
         try:
             os.lseek(w_fd, offset, os.SEEK_SET)
-            os.write(w_fd, data)
+            written = 0
+            while written < total:
+                n = os.write(w_fd, mv[written:])
+                if n <= 0:
+                    raise OSError(f"Short pwrite at offset {offset + written}")
+                written += n
         finally:
             os.close(w_fd)
 

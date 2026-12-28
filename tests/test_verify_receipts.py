@@ -160,7 +160,7 @@ class TestVerifyReceipts(unittest.TestCase):
             "T4.rows",
         )
         extra_table = "\n| Col | Val |\n|---|---:|\n| Foo | `123` |\n"
-        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 22 README benchmark tables")
+        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 23 README benchmark tables")
 
     def test_adversarial_prose_bullets_extra_text_and_duplicates(self) -> None:
         ruler_prefix = "- Custom synthetic RULER-style subset"
@@ -525,6 +525,28 @@ class TestVerifyReceipts(unittest.TestCase):
             "v070_frontier_multimodel_receipt.json",
             lambda d: d["torch_deepseek_v3"]["deepseek_v3_single_layer_scale"]["codecs"]["wht4"].__setitem__("handoff_valid", False),
             "handoff_valid is not True",
+        )
+
+    def test_v080_fused_flash_mbox_table_and_receipt_mutations_fail(self) -> None:
+        self._assert_readme_fails(
+            "| **`DeepSeek-V2-Lite 16K MLA · mla_res_wht4_ri16 (RoPE-inv)`** | `16` | **`0.992908`** | **`0.002270`** |",
+            "| **`DeepSeek-V2-Lite 16K MLA · mla_res_wht4_ri16 (RoPE-inv)`** | `16` | **`0.992908`** | **`0.099999`** |",
+            "V080_T0.mla_res_wht4_ri16.kl",
+        )
+        self._assert_readme_fails(
+            "| **`Qwen2.5-7B 8K GQA · gqa_res_int8 (fused+.mbox)`** | `16` | **`0.978412`** | **`0.132169`** | **`0.3670`** | `25.4810` | **`28/32`** | `45.74` | **`0.42`** | `216.11 / 27.12 / 256.53` | **`27.96`** |",
+            "| **`Qwen2.5-7B 8K GQA · gqa_res_int8 (fused+.mbox)`** | `16` | **`0.978412`** | **`0.132169`** | **`0.3670`** | `25.4810` | **`28/32`** | `45.74` | **`27.54`** | `216.11 / 27.12 / 256.53` | **`27.96`** |",
+            "V080_T0.gqa_res_int8.host",
+        )
+        self._assert_receipt_fails(
+            "v080_fused_flash_mbox_receipt.json",
+            lambda d: d.__setitem__("rotated_wht_max_err", 0.05),
+            "rotated_wht_max_err",
+        )
+        self._assert_receipt_fails(
+            "v080_fused_flash_mbox_receipt.json",
+            lambda d: d["real_gqa_qwen25_7b_8k"]["arms"]["gqa_res_int8"].__setitem__("host_l4_mib", 27.54),
+            "Host RAM reduction check",
         )
 
 

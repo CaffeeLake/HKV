@@ -601,8 +601,9 @@ def _pwrite_all(
         if hasattr(os, "pwrite"):
             n = os.pwrite(fd, mv[written:], offset + written)
         else:
-            # Windows: no os.pwrite. Reuse a cached write handle under lock
-            # instead of reopening per call (2.8ms -> 0.015ms, 190x faster).
+            # Windows: no os.pwrite. Reuse a cached write handle strictly under
+            # _WRITE_FD_LOCK across lseek+write (prevents concurrent offset races
+            # and handle-close races with _close_tracked while keeping ~147x speedup).
             with _FD_PATHS_LOCK:
                 path = _FD_PATHS.get(fd)
             if path is None:
@@ -612,13 +613,15 @@ def _pwrite_all(
                 if cached is not None and cached[0] == path:
                     w_fd = cached[1]
                 else:
+                    if cached is not None:
+                        try:
+                            os.close(cached[1])
+                        except OSError:
+                            pass
                     w_fd = os.open(path, os.O_RDWR | _O_BIN)
                     _WRITE_FD_CACHE[fd] = (path, w_fd)
-            try:
                 os.lseek(w_fd, offset + written, os.SEEK_SET)
                 n = os.write(w_fd, mv[written:])
-            finally:
-                pass  # cached handle stays open; cleaned up in _close_tracked
         if n <= 0:
             raise OSError(f"Short pwrite at offset {offset + written}")
         written += n
@@ -5674,15 +5677,11 @@ class TorchHorizonMLACache:
         pe_res_np = np.where(valid[:, None], num_pe / safe_z[:, None], 0.0).astype(np.float32)
         log_z_np = np.where(valid, m_run + np.log(safe_z), -np.inf).astype(np.float32)
 
-        s_res = (
-            np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1)
-            + np.sum(qp.astype(np.float64) * pe_res_np.astype(np.float64), axis=-1)
-        ) * sc
-        lo_n = math.log(float(B))
-        hi_n = math.log(float(B * n_pruned_blks))
-        log_neff_np = np.where(valid, np.clip(log_z_np.astype(np.float64) - s_res, lo_n, hi_n), -np.inf).astype(
-            np.float32
-        )
+        # RoPE-invariant content-only Gibbs calibration (v0.8.0): anchors log_neff against
+        # q_abs . c_res at t0 so intermediate decode steps (ri > 1) recalibrate smoothly without
+        # rotary phase oscillation from a fixed pe_res centroid.
+        s_c0 = np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1) * sc
+        log_neff_np = np.where(valid, log_z_np.astype(np.float64) - s_c0, -np.inf).astype(np.float32)
         return (
             torch.from_numpy(c_res_np).to(device=self.device, dtype=torch.float32),
             torch.from_numpy(pe_res_np).to(device=self.device, dtype=torch.float32),
@@ -5697,7 +5696,7 @@ class TorchHorizonMLACache:
         q_pe: torch.Tensor,
         scale: float,
     ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, Gibbs-calibrated between refreshes)."""
+        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, RoPE-invariant Gibbs between refreshes)."""
         if not self.value_residual or self._n_cold <= 0:
             return None
         if self._dec_res_fresh or self._dec_res_c is None:
@@ -5718,11 +5717,10 @@ class TorchHorizonMLACache:
             self._dec_res_fresh = False
             return c_res, log_z
 
-        if self._dec_res_c is None or self._dec_res_pe is None or self._dec_res_log_neff is None:
+        if self._dec_res_c is None or self._dec_res_log_neff is None:
             return None
         qc = q_nope_abs.detach().to(device=self.device, dtype=torch.float32).reshape(-1, self.d_c)
-        qp = q_pe.detach().to(device=self.device, dtype=torch.float32).reshape(-1, self.d_pe)
-        s_t = (torch.sum(qc * self._dec_res_c, dim=-1) + torch.sum(qp * self._dec_res_pe, dim=-1)) * float(scale)
+        s_t = torch.sum(qc * self._dec_res_c, dim=-1) * float(scale)
         log_z_t = self._dec_res_log_neff + s_t
         return self._dec_res_c, log_z_t
 

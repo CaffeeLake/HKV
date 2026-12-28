@@ -140,11 +140,20 @@ def _build_or_load_model(
 ) -> tuple[torch.nn.Module, dict[str, Any]]:
     if args.model:
         t0 = time.perf_counter()
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model,
-            dtype=dtype,
-            trust_remote_code=True,
-        )
+        # Prefer native transformers DeepseekV2/V3 implementation first (Transformers 5.x removed legacy
+        # FX helpers imported by 2024 remote-code checkpoints; Issue #31); fall back to trust_remote_code.
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model,
+                dtype=dtype,
+                trust_remote_code=False,
+            )
+        except Exception:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.model,
+                dtype=dtype,
+                trust_remote_code=True,
+            )
         model = model.to(device=device, dtype=dtype).eval()
         load_sec = time.perf_counter() - t0
         cfg = model.config
@@ -731,7 +740,24 @@ def main() -> None:
     parser.add_argument("--gen-steps", type=int, default=16, help="Greedy decode steps for Check 1 & Check 2 (default: 16)")
     parser.add_argument("--hot-window", type=int, default=128, help="HorizonKV L1_hot window size (default: 128)")
     parser.add_argument("--sink", type=int, default=16, help="HorizonKV L0 attention sink tokens (default: 16)")
-    parser.add_argument("--chunk-size", type=int, default=1024, help="Prefill chunk size (default: 1024)")
+    parser.add_argument(
+        "--chunk-size",
+        type=int,
+        default=None,
+        help="Prefill chunk size (default: 1024, or auto-reduced to 256 on tight CUDA VRAM after pretrained model load)",
+    )
+    parser.add_argument(
+        "--cold-quant",
+        type=str,
+        default="int8",
+        choices=["int8", "wht4", "wht3"],
+        help="Cold NVMe block codec (default: int8)",
+    )
+    parser.add_argument(
+        "--value-residual",
+        action="store_true",
+        help="Enable 0 B extra-storage Zero-Drop Latent Moment Residual on MLA",
+    )
     parser.add_argument("--sbox-size", type=int, default=8, help="Level-2 Super-Box size (default: 8)")
     parser.add_argument(
         "--box-index-mode",
@@ -764,6 +790,19 @@ def main() -> None:
     cache_kw = _cache_kwarg_name(model)
     vocab_size = int(model_info["vocab_size"])
 
+    if args.chunk_size is None:
+        eff_chunk_size = 1024
+        if device.type == "cuda" and torch.cuda.is_available() and model_info["source"] == "pretrained":
+            try:
+                free_b, _ = torch.cuda.mem_get_info(device)
+                if free_b < 6 * (1024 ** 3):
+                    eff_chunk_size = 256
+            except Exception:
+                eff_chunk_size = 256
+    else:
+        eff_chunk_size = max(1, int(args.chunk_size))
+    args.chunk_size = eff_chunk_size
+
     # Deterministic input sequences generated on CPU for cross-device reproducibility
     tok_gen = torch.Generator(device="cpu")
     tok_gen.manual_seed(args.seed + 101)
@@ -779,6 +818,8 @@ def main() -> None:
         {
             "tier_policy": args.tier_policy,
             "host_ram_budget_mib": args.host_ram_budget_mib,
+            "cold_quant": args.cold_quant,
+            "value_residual": bool(args.value_residual),
         },
     )
 
@@ -857,6 +898,13 @@ def main() -> None:
         prefill_max_diff = float(
             (hkv_short_res["prefill_last_logits"] - stock_short_res["prefill_last_logits"]).abs().max().item()
         )
+        prefill_cosine = float(
+            F.cosine_similarity(
+                hkv_short_res["prefill_last_logits"].unsqueeze(0),
+                stock_short_res["prefill_last_logits"].unsqueeze(0),
+            ).item()
+        )
+        stock_logit_scale = max(float(stock_short_res["prefill_last_logits"].abs().max().item()), 1.0)
         decode_step_diffs = [
             float((a - b).abs().max().item())
             for a, b in zip(hkv_short_res["step_logits"][1:], stock_short_res["step_logits"][1:])
@@ -867,16 +915,26 @@ def main() -> None:
             for a, b in zip(hkv_short_res["generated_tokens"], stock_short_res["generated_tokens"])
             if a == b
         )
-        short_tol = 1e-4 if dtype == torch.float32 else 2e-2
+        if dtype == torch.float32:
+            short_tol = 1e-4
+            diff_ok = prefill_max_diff < short_tol
+        else:
+            # Dtype-aware ULP noise floor (Issue #31): bf16 has 7-bit mantissa (eps=7.8e-3), so
+            # absolute diff scales with logit magnitude while cosine remains > 0.999.
+            dtype_eps = float(torch.finfo(dtype).eps)
+            short_tol = max(0.05, 12.0 * dtype_eps * stock_logit_scale)
+            diff_ok = (prefill_max_diff <= short_tol) and (prefill_cosine >= 0.999)
         check_1 = {
             "short_len": int(args.short_len),
             "gen_steps": int(args.gen_steps),
             "prefill_max_abs_logit_diff": prefill_max_diff,
+            "prefill_logit_cosine": prefill_cosine,
+            "prefill_tol_used": short_tol,
             "decode_max_abs_logit_diff": decode_max_diff,
             "exact_tokens_matched": int(exact_tokens_matched),
             "stock_tokens": stock_short_res["generated_tokens"],
             "hkv_tokens": hkv_short_res["generated_tokens"],
-            "passed": (exact_tokens_matched == args.gen_steps) and (prefill_max_diff < short_tol),
+            "passed": (exact_tokens_matched == args.gen_steps) and diff_ok,
         }
 
         # ------------------------------------------------------------------

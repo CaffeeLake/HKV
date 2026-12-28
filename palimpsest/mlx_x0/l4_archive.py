@@ -529,18 +529,24 @@ class GroupL4Archive:
         # NVMe Direct-I/O mode state (0 permanent host RAM on chronological streams; only < B tail staging!)
         self._blk_slot: Optional[_FDSlot] = None
         self._box_slot: Optional[_FDSlot] = None
+        self._mbox_slot: Optional[_FDSlot] = None
         self._blk_file: Optional[Path] = None
         self._box_file: Optional[Path] = None
+        self._mbox_file: Optional[Path] = None
         self._base_readonly: bool = False
         self._base_n_blocks: int = 0
+        self._base_moment_n_blocks: int = 0
         self._delta_blk_slot: Optional[_FDSlot] = None
         self._delta_box_slot: Optional[_FDSlot] = None
+        self._delta_mbox_slot: Optional[_FDSlot] = None
         self._delta_blk_file: Optional[Path] = None
         self._delta_box_file: Optional[Path] = None
+        self._delta_mbox_file: Optional[Path] = None
         self._delta_session_cipher: Optional[Any] = None
         self._delta_layer_cipher: Optional[Any] = None
         self._n_blocks: int = 0
         self._tail_n: int = 0
+        self._mbox_on_disk: bool = bool(self.disk_path is not None and self.enable_moment_residual)
         B, D = self.box_block_size, self.d_h
         # Packed block layout: K(B,D)i8 + V(B,D)i8 + ks(B,)f16 + vs(B,)f16 + pos(B,)i32
         self._blk_dtype = np.dtype(
@@ -579,6 +585,19 @@ class GroupL4Archive:
         )
         self._blk_bytes: int = int(self._disk_blk_dtype.itemsize)
         self._box_bytes: int = int(self._box_dtype.itemsize)
+        if self.enable_moment_residual:
+            from horizonkv.eps_attention import moment_box_dtype
+
+            self._mbox_inner_dtype = moment_box_dtype(D)
+            self._mbox_dtype: Optional[np.dtype] = np.dtype(
+                [("mbox", self._mbox_inner_dtype), ("pos_lo", "<i4"), ("pos_hi", "<i4")],
+                align=False,
+            )
+            self._mbox_bytes: int = int(self._mbox_dtype.itemsize)
+        else:
+            self._mbox_inner_dtype = None
+            self._mbox_dtype = None
+            self._mbox_bytes = 0
 
         # Optional per-session hardware AES-256-GCM AEAD encryption + crypto-shredding
         self._session_cipher: Optional[Any] = None
@@ -601,6 +620,11 @@ class GroupL4Archive:
         )
         self._disk_box_bytes: int = (
             self._layer_cipher.disk_record_bytes(self._box_bytes) if self._layer_cipher is not None else self._box_bytes
+        )
+        self._disk_mbox_bytes: int = (
+            (self._layer_cipher.disk_record_bytes(self._mbox_bytes) if self._layer_cipher is not None else self._mbox_bytes)
+            if self._mbox_bytes > 0
+            else 0
         )
 
         if self.disk_path is not None and not _open_existing:
@@ -630,6 +654,12 @@ class GroupL4Archive:
         with _L4_FD_POOL.lease(self._box_slot) as xfd:
             _pwrite_all(xfd, box_raw, b0 * self._disk_box_bytes)
 
+    def _pwrite_base_mbox(self, b0: int, mbox_raw: bytes) -> None:
+        """Write raw packed `.mbox` bytes directly to the base mbox slot through the FD pool."""
+        assert self._mbox_slot is not None
+        with _L4_FD_POOL.lease(self._mbox_slot) as mfd:
+            _pwrite_all(mfd, mbox_raw, b0 * self._disk_mbox_bytes)
+
     def _open_disk_files(
         self,
         path: Path,
@@ -638,11 +668,17 @@ class GroupL4Archive:
         readonly: bool = False,
         blk_file: Optional[Path] = None,
         box_file: Optional[Path] = None,
+        mbox_file: Optional[Path] = None,
     ) -> None:
         _ensure_nofile_limit(4096)
         B, D = self.box_block_size, self.d_h
         self._blk_file = blk_file if blk_file is not None else Path(f"{path}.blk")
         self._box_file = box_file if box_file is not None else Path(f"{path}.box")
+        self._mbox_file = (
+            (mbox_file if mbox_file is not None else Path(f"{path}.mbox"))
+            if self.enable_moment_residual
+            else None
+        )
         self._base_readonly = bool(readonly)
         if readonly:
             if self._blk_file.exists():
@@ -654,6 +690,15 @@ class GroupL4Archive:
                     _L4_FD_POOL.retire(self._blk_slot)
                     self._blk_slot = None
                     raise
+            if self._mbox_file is not None and self._mbox_file.exists():
+                try:
+                    self._mbox_slot = _L4_FD_POOL.register(self._mbox_file, flags=os.O_RDONLY, readonly=True)
+                except Exception:
+                    _L4_FD_POOL.retire(self._box_slot)
+                    _L4_FD_POOL.retire(self._blk_slot)
+                    self._box_slot = None
+                    self._blk_slot = None
+                    raise
         else:
             self._blk_file.parent.mkdir(parents=True, exist_ok=True)
             self._box_file.parent.mkdir(parents=True, exist_ok=True)
@@ -661,11 +706,17 @@ class GroupL4Archive:
             self._blk_slot = _L4_FD_POOL.register(self._blk_file, flags=flags, readonly=False, mode=0o600)
             try:
                 self._box_slot = _L4_FD_POOL.register(self._box_file, flags=flags, readonly=False, mode=0o600)
+                if self._mbox_file is not None:
+                    self._mbox_file.parent.mkdir(parents=True, exist_ok=True)
+                    self._mbox_slot = _L4_FD_POOL.register(self._mbox_file, flags=flags, readonly=False, mode=0o600)
             except Exception:
+                _L4_FD_POOL.retire(self._box_slot)
                 _L4_FD_POOL.retire(self._blk_slot)
+                self._box_slot = None
                 self._blk_slot = None
                 if truncate:
                     self._blk_file.unlink(missing_ok=True)
+                    self._box_file.unlink(missing_ok=True)
                 raise
         self._tail_k = np.empty((B, D), dtype=np.int8)
         self._tail_v = np.empty((B, D), dtype=np.int8)
@@ -675,25 +726,31 @@ class GroupL4Archive:
 
     def _ensure_delta_files(self) -> None:
         """Lazily open isolated append-only delta files through the bounded FD pool."""
-        if self._delta_blk_slot is not None and self._delta_box_slot is not None:
+        need_mbox = self._mbox_on_disk and self._delta_mbox_slot is None
+        if self._delta_blk_slot is not None and self._delta_box_slot is not None and not need_mbox:
             return
         _ensure_nofile_limit(4096)
         tag = f".hkv_gqa_delta_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         parent = Path(tempfile.gettempdir())
-        d_blk = parent / f"{tag}.blk"
-        d_box = parent / f"{tag}.box"
         flags = os.O_CREAT | os.O_RDWR | os.O_TRUNC
-        bslot = _L4_FD_POOL.register(d_blk, flags=flags, readonly=False, mode=0o600)
-        try:
-            xslot = _L4_FD_POOL.register(d_box, flags=flags, readonly=False, mode=0o600)
-        except Exception:
-            _L4_FD_POOL.retire(bslot)
-            d_blk.unlink(missing_ok=True)
-            raise
-        self._delta_blk_file = d_blk
-        self._delta_box_file = d_box
-        self._delta_blk_slot = bslot
-        self._delta_box_slot = xslot
+        if self._delta_blk_slot is None or self._delta_box_slot is None:
+            d_blk = parent / f"{tag}.blk"
+            d_box = parent / f"{tag}.box"
+            bslot = _L4_FD_POOL.register(d_blk, flags=flags, readonly=False, mode=0o600)
+            try:
+                xslot = _L4_FD_POOL.register(d_box, flags=flags, readonly=False, mode=0o600)
+            except Exception:
+                _L4_FD_POOL.retire(bslot)
+                d_blk.unlink(missing_ok=True)
+                raise
+            self._delta_blk_file = d_blk
+            self._delta_box_file = d_box
+            self._delta_blk_slot = bslot
+            self._delta_box_slot = xslot
+        if self._mbox_on_disk and self._delta_mbox_slot is None:
+            d_mbox = parent / f"{tag}.mbox"
+            self._delta_mbox_slot = _L4_FD_POOL.register(d_mbox, flags=flags, readonly=False, mode=0o600)
+            self._delta_mbox_file = d_mbox
         if self._layer_cipher is not None and self._delta_layer_cipher is None:
             from horizonkv.crypto import L4SessionCipher
 
@@ -793,6 +850,44 @@ class GroupL4Archive:
         self.total_read_ms += dt_ms
         return plain, rb
 
+    def _pread_mbox_range_plain(self, b0: int, cnt: int) -> tuple[bytes, int]:
+        """Read (and decrypt) contiguous `.mbox` range `[b0, b0 + cnt)` across base + delta FDs."""
+        if cnt <= 0:
+            return b"", 0
+        t0 = time.perf_counter()
+        msz = self._disk_mbox_bytes
+        base_m = self._base_moment_n_blocks
+        if not self._base_readonly or self._delta_mbox_slot is None or (b0 + cnt) <= base_m:
+            assert self._mbox_slot is not None
+            with _L4_FD_POOL.lease(self._mbox_slot) as fd:
+                raw = _pread_all(fd, cnt * msz, b0 * msz)
+            rb = len(raw)
+            plain = self._layer_cipher.decrypt_records("mbox", b0, raw, self._mbox_bytes) if self._layer_cipher is not None else raw
+        elif b0 >= base_m:
+            local_b0 = b0 - base_m
+            with _L4_FD_POOL.lease(self._delta_mbox_slot) as fd:
+                raw = _pread_all(fd, cnt * msz, local_b0 * msz)
+            rb = len(raw)
+            plain = self._delta_layer_cipher.decrypt_records("mbox", b0, raw, self._mbox_bytes) if self._delta_layer_cipher is not None else raw
+        else:
+            n_base = base_m - b0
+            n_delta = cnt - n_base
+            assert self._mbox_slot is not None
+            with _L4_FD_POOL.lease(self._mbox_slot) as bfd:
+                raw_b = _pread_all(bfd, n_base * msz, b0 * msz)
+            with _L4_FD_POOL.lease(self._delta_mbox_slot) as dfd:
+                raw_d = _pread_all(dfd, n_delta * msz, 0)
+            rb = len(raw_b) + len(raw_d)
+            if self._layer_cipher is not None:
+                raw_b = self._layer_cipher.decrypt_records("mbox", b0, raw_b, self._mbox_bytes)
+            if self._delta_layer_cipher is not None:
+                raw_d = self._delta_layer_cipher.decrypt_records("mbox", base_m, raw_d, self._mbox_bytes)
+            plain = raw_b + raw_d
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.total_bytes_read += rb
+        self.total_read_ms += dt_ms
+        return plain, rb
+
     @property
     def is_disk(self) -> bool:
         return self.disk_path is not None
@@ -810,12 +905,12 @@ class GroupL4Archive:
         return self.n_tok // max(1, self.page_size)
 
     def close(self) -> None:
-        for attr in ("_blk_slot", "_box_slot", "_delta_blk_slot", "_delta_box_slot"):
+        for attr in ("_blk_slot", "_box_slot", "_mbox_slot", "_delta_blk_slot", "_delta_box_slot", "_delta_mbox_slot"):
             slot = getattr(self, attr, None)
             if slot is not None:
                 setattr(self, attr, None)
                 _L4_FD_POOL.retire(slot)
-        for p in (self._delta_blk_file, self._delta_box_file):
+        for p in (self._delta_blk_file, self._delta_box_file, self._delta_mbox_file):
             if p is not None:
                 try:
                     p.unlink(missing_ok=True)
@@ -823,8 +918,9 @@ class GroupL4Archive:
                     pass
         self._delta_blk_file = None
         self._delta_box_file = None
+        self._delta_mbox_file = None
         if self._unlink_on_close:
-            for p in (self._blk_file, self._box_file):
+            for p in (self._blk_file, self._box_file, self._mbox_file):
                 if p is not None:
                     try:
                         p.unlink(missing_ok=True)
@@ -1065,6 +1161,32 @@ class GroupL4Archive:
         mboxes = pack_moment_boxes(kf - self._m_mu_k[None, None, :], vf - self._m_mu_v[None, None, :])
         plo = pos_b.min(axis=1).astype(np.int32)
         phi = pos_b.max(axis=1).astype(np.int32)
+        if self._mbox_on_disk and self._mbox_dtype is not None:
+            mrec = np.empty((nb,), dtype=self._mbox_dtype)
+            mrec["mbox"] = mboxes
+            mrec["pos_lo"] = plo
+            mrec["pos_hi"] = phi
+            mbox_raw = mrec.tobytes()
+            start_b = self._moment_n_blocks
+            if self._base_readonly:
+                self._ensure_delta_files()
+                active_cipher = self._delta_layer_cipher
+                if active_cipher is not None:
+                    mbox_raw = active_cipher.encrypt_records("mbox", start_b, mbox_raw, self._mbox_bytes)
+                local_b = start_b - self._base_moment_n_blocks
+                assert self._delta_mbox_slot is not None
+                with _L4_FD_POOL.lease(self._delta_mbox_slot) as dmfd:
+                    _pwrite_all(dmfd, mbox_raw, local_b * self._disk_mbox_bytes)
+            else:
+                active_cipher = self._layer_cipher
+                if active_cipher is not None:
+                    mbox_raw = active_cipher.encrypt_records("mbox", start_b, mbox_raw, self._mbox_bytes)
+                assert self._mbox_slot is not None
+                with _L4_FD_POOL.lease(self._mbox_slot) as mfd:
+                    _pwrite_all(mfd, mbox_raw, start_b * self._disk_mbox_bytes)
+            self._moment_n_blocks += nb
+            return
+
         if self._moment_boxes is None or self._moment_n_blocks == 0:
             self._moment_boxes = mboxes
             self._moment_pos_lo = plo
@@ -1094,6 +1216,123 @@ class GroupL4Archive:
             self._pos[s0:s1].reshape(nb, B),
         )
 
+    def compute_pruned_tail_residual_gibbs(
+        self,
+        q_heads: np.ndarray,                      # (N_REP, C, D) float32
+        fetched_positions: Optional[np.ndarray],  # (P_l4,) int32 or None
+        dedupe_cut: int,
+        attn_scale: float,
+        *,
+        chunk_blocks: int = 16384,
+    ) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """Vectorized Zero-Drop Value Moment Residual + Gibbs calibration `(k_res, v_res, log_z_res, log_neff)`.
+
+        Streams `.mbox` records from NVMe in bounded chunks when `_mbox_on_disk=True` (0 B persistent
+        moment-box Host RAM!) or reads RAM `_moment_boxes` in RAM mode. Returns arrays shaped:
+          - `k_res`: `(N_REP, C, D)` float32 (uncentered weighted pruned key centroid)
+          - `v_res`: `(N_REP, C, D)` float32 (uncentered weighted pruned value centroid)
+          - `log_z_res`: `(N_REP, C, 1)` float32 (exact log partition weight on refresh step)
+          - `log_neff`: `(N_REP, C, 1)` float32 (Gibbs variational effective log-count for `ri > 1` GPU recalibration)
+        """
+        if not self.enable_moment_residual:
+            return None
+        if not self.is_disk:
+            self._ensure_ram_moment_boxes()
+        nb = self._moment_n_blocks
+        if nb <= 0 or self._m_mu_k is None or self._m_mu_v is None:
+            return None
+        if self._mbox_on_disk:
+            if self._mbox_slot is None and self._delta_mbox_slot is None:
+                return None
+        elif self._moment_boxes is None:
+            return None
+
+        n_rep, C, D = q_heads.shape
+        Q = n_rep * C
+        q_flat32 = np.ascontiguousarray(q_heads, dtype=np.float32).reshape(Q, D)
+        q_flat64 = q_flat32.astype(np.float64)
+        mu_k64 = self._m_mu_k.astype(np.float64)
+        mu_v64 = self._m_mu_v.astype(np.float64)
+        sc = float(attn_scale)
+        q_mu = (q_flat64 @ mu_k64) * sc  # (Q,)
+
+        fp_sorted: Optional[np.ndarray] = None
+        if fetched_positions is not None and fetched_positions.size > 0:
+            fp_sorted = np.sort(np.asarray(fetched_positions, dtype=np.int32).reshape(-1))
+
+        m_run = np.full((Q,), -np.inf, dtype=np.float64)
+        z_run = np.zeros((Q,), dtype=np.float64)
+        num_dk = np.zeros((Q, D), dtype=np.float64)
+        num_dv = np.zeros((Q, D), dtype=np.float64)
+        n_pruned_tot = 0
+        ded_i = int(dedupe_cut)
+
+        def _accum_chunk(boxes_c: np.ndarray, plo_c: np.ndarray, phi_c: np.ndarray) -> None:
+            nonlocal m_run, z_run, num_dk, num_dv, n_pruned_tot
+            elig = phi_c < ded_i
+            if fp_sorted is not None:
+                idx_lo = np.searchsorted(fp_sorted, plo_c, side="left")
+                idx_hi = np.searchsorted(fp_sorted, phi_c, side="right")
+                elig &= (idx_lo == idx_hi)
+            if not np.any(elig):
+                return
+            pr = np.flatnonzero(elig)
+            n_pruned_tot += int(pr.size)
+            # Extract only the 5 needed fields without copying the full structured record,
+            # and keep the (P, D) BLAS products in float32 by folding per-block scales into (Q, P).
+            k_mu_f32 = boxes_c["k_mu"][pr].astype(np.float32)       # (P, D)
+            v_bar_f32 = boxes_c["v_bar"][pr].astype(np.float32)     # (P, D)
+            k_sc_f32 = boxes_c["k_scale"][pr].astype(np.float32)    # (P,)
+            v_sc_f32 = boxes_c["v_scale"][pr].astype(np.float32)    # (P,)
+            ntok_p = boxes_c["n_tok"][pr].astype(np.float64)        # (P,)
+
+            dots_f32 = q_flat32 @ k_mu_f32.T                        # (Q, P) float32 BLAS
+            s_mat = dots_f32.astype(np.float64) * (k_sc_f32.astype(np.float64)[None, :] * sc) + q_mu[:, None]
+            m_c = s_mat.max(axis=1)
+            m_new = np.maximum(m_run, m_c)
+            alpha = np.where(np.isfinite(m_run), np.exp(np.clip(m_run - m_new, -700.0, 0.0)), 0.0)
+            w = np.exp(np.clip(s_mat - m_new[:, None], -700.0, 0.0)) * ntok_p[None, :]  # (Q, P) float64
+            z_run = z_run * alpha + w.sum(axis=1)
+            wk32 = (w * k_sc_f32.astype(np.float64)[None, :]).astype(np.float32)
+            wv32 = (w * v_sc_f32.astype(np.float64)[None, :]).astype(np.float32)
+            num_dk = num_dk * alpha[:, None] + (wk32 @ k_mu_f32).astype(np.float64)
+            num_dv = num_dv * alpha[:, None] + (wv32 @ v_bar_f32).astype(np.float64)
+            m_run = m_new
+
+        if self._mbox_on_disk and self._mbox_dtype is not None:
+            for b0 in range(0, nb, chunk_blocks):
+                b1 = min(b0 + chunk_blocks, nb)
+                cnt = b1 - b0
+                raw, _ = self._pread_mbox_range_plain(b0, cnt)
+                mrec = np.frombuffer(raw, dtype=self._mbox_dtype, count=cnt)
+                _accum_chunk(mrec["mbox"], mrec["pos_lo"], mrec["pos_hi"])
+        else:
+            assert self._moment_boxes is not None and self._moment_pos_lo is not None and self._moment_pos_hi is not None
+            _accum_chunk(self._moment_boxes[:nb], self._moment_pos_lo[:nb], self._moment_pos_hi[:nb])
+
+        if n_pruned_tot == 0:
+            return None
+        valid = z_run > 0.0
+        if not np.any(valid):
+            return None
+
+        safe_z = np.where(valid, z_run, 1.0)
+        k_res64 = np.where(valid[:, None], (num_dk / safe_z[:, None]) + mu_k64[None, :], 0.0)
+        v_res64 = np.where(valid[:, None], (num_dv / safe_z[:, None]) + mu_v64[None, :], 0.0)
+        log_z64 = np.where(valid, np.log(safe_z) + m_run, -np.inf)
+
+        # Exact Gibbs anchor at t0: log_neff = log_z(t0) - (q(t0) . k_res) * scale so that
+        # log_neff + (q(t0) . k_res) * scale == log_z(t0) identically (never inflate mass on peaked heads).
+        s_res = np.sum(q_flat64 * k_res64, axis=-1) * sc
+        log_neff64 = np.where(valid, log_z64 - s_res, -np.inf)
+
+        return (
+            k_res64.astype(np.float32).reshape(n_rep, C, D),
+            v_res64.astype(np.float32).reshape(n_rep, C, D),
+            log_z64.astype(np.float32).reshape(n_rep, C, 1),
+            log_neff64.astype(np.float32).reshape(n_rep, C, 1),
+        )
+
     def compute_pruned_tail_residual(
         self,
         q_heads: np.ndarray,                  # (N_REP, C, D) float32
@@ -1105,51 +1344,12 @@ class GroupL4Archive:
 
         Returns `(v_res: (N_REP, C, D) f32, log_z_res: (N_REP, C, 1) f32)` or `None` if no blocks are pruned.
         """
-        if not self.enable_moment_residual:
+        res = self.compute_pruned_tail_residual_gibbs(
+            q_heads, fetched_positions, dedupe_cut=dedupe_cut, attn_scale=attn_scale
+        )
+        if res is None:
             return None
-        if not self.is_disk:
-            self._ensure_ram_moment_boxes()
-        nb = self._moment_n_blocks
-        if nb <= 0 or self._moment_boxes is None or self._m_mu_k is None or self._m_mu_v is None:
-            return None
-
-        from horizonkv.eps_attention import accumulate_value_residual
-
-        boxes = self._moment_boxes[:nb]
-        plo = self._moment_pos_lo[:nb]
-        phi = self._moment_pos_hi[:nb]
-        eligible = phi < int(dedupe_cut)
-        if fetched_positions is not None and fetched_positions.size > 0:
-            fp_sorted = np.sort(np.asarray(fetched_positions, dtype=np.int32).reshape(-1))
-            # Exclude any block overlapping a fetched position (zero double-counting!)
-            idx_lo = np.searchsorted(fp_sorted, plo, side="left")
-            idx_hi = np.searchsorted(fp_sorted, phi, side="right")
-            eligible &= (idx_lo == idx_hi)
-        pruned = np.flatnonzero(eligible).astype(np.int32)
-        if pruned.size == 0:
-            return None
-
-        n_rep, C, D = q_heads.shape
-        k_mu_hat = boxes["k_mu"][pruned].astype(np.float64) * boxes["k_scale"][pruned].astype(np.float64)[:, None]
-        ntok_p = boxes["n_tok"][pruned].astype(np.float64)
-        mu_k = self._m_mu_k.astype(np.float64)
-        mu_v = self._m_mu_v.astype(np.float64)
-
-        v_res = np.zeros((n_rep, C, D), dtype=np.float32)
-        log_z_res = np.full((n_rep, C, 1), -np.inf, dtype=np.float32)
-
-        for r in range(n_rep):
-            for c_i in range(C):
-                q64 = q_heads[r, c_i].astype(np.float64)
-                q_mu = float(q64 @ mu_k) * float(attn_scale)
-                cent_s = (k_mu_hat @ q64) * float(attn_scale) + q_mu
-                m_c = float(cent_s.max())
-                wt = ntok_p * np.exp(np.clip(cent_s - m_c, -700.0, 0.0))
-                res_den = float(wt.sum())
-                if res_den > 0.0:
-                    res_dv = accumulate_value_residual(boxes, pruned, wt)
-                    v_res[r, c_i] = ((res_dv / res_den) + mu_v).astype(np.float32)
-                    log_z_res[r, c_i, 0] = np.float32(math.log(res_den) + m_c)
+        _, v_res, log_z_res, _ = res
         return v_res, log_z_res
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1165,6 +1365,34 @@ class GroupL4Archive:
                 runs.append((s0, i, int(blk_ids[s0]), int(blk_ids[i - 1]) + 1))
                 s0 = i
         runs.append((s0, nb, int(blk_ids[s0]), int(blk_ids[nb - 1]) + 1))
+
+        # For WHT-encoded blocks across multiple scattered runs, gather raw disk records first and
+        # run ONE batched Zig SIMD dequantize call instead of per-run Python dispatch overhead!
+        if self._wht_bits > 0 and len(runs) > 1:
+            raw_parts: list[bytes] = [b""] * len(runs)
+            if len(runs) <= 4:
+                read_bytes = 0
+                for ri, (_, _, bl, bh) in enumerate(runs):
+                    raw, rb = self._pread_blk_range_plain(bl, bh - bl)
+                    raw_parts[ri] = raw
+                    read_bytes += rb
+            else:
+                pool = _get_nvme_pool()
+                n_w = min(16, len(runs))
+                step = (len(runs) + n_w - 1) // n_w
+
+                def _wht_worker(start_ri: int, sub_runs: list[tuple[int, int, int, int]]) -> int:
+                    rb_sum = 0
+                    for off_i, (_, _, bl, bh) in enumerate(sub_runs):
+                        raw, rb = self._pread_blk_range_plain(bl, bh - bl)
+                        raw_parts[start_ri + off_i] = raw
+                        rb_sum += rb
+                    return rb_sum
+
+                futs = [pool.submit(_wht_worker, w, runs[w : w + step]) for w in range(0, len(runs), step)]
+                concurrent.futures.wait(futs)
+                read_bytes = sum(f.result() for f in futs)
+            return self._decode_disk_blocks_raw(b"".join(raw_parts), nb), read_bytes
 
         out = np.empty((nb,), dtype=self._blk_dtype)
 
@@ -2566,10 +2794,10 @@ class GroupL4Archive:
         In RAM mode: `n_tok * (2*D + 8)` B.
         """
         m_bytes = 0
-        if self._moment_boxes is not None and self._moment_n_blocks > 0:
-            m_bytes = int(self._moment_n_blocks * self._moment_boxes.dtype.itemsize) + int(self._moment_n_blocks * 8)
-            if self._m_mu_k is not None and self._m_mu_v is not None:
-                m_bytes += int(self._m_mu_k.nbytes + self._m_mu_v.nbytes)
+        if self._m_mu_k is not None and self._m_mu_v is not None:
+            m_bytes += int(self._m_mu_k.nbytes + self._m_mu_v.nbytes)
+        if (not self._mbox_on_disk) and self._moment_boxes is not None and self._moment_n_blocks > 0:
+            m_bytes += int(self._moment_n_blocks * self._moment_boxes.dtype.itemsize) + int(self._moment_n_blocks * 8)
         if self.is_disk:
             return int(self._tail_n * (2 * self.d_h + 8)) + self.pos_index_host_bytes() + m_bytes
         return int(self.n_tok * (2 * self.d_h + 8)) + m_bytes
@@ -2578,7 +2806,8 @@ class GroupL4Archive:
         """Exact honest byte count stored on NVMe disk (0 in RAM mode)."""
         if not self.is_disk:
             return 0
-        return int(self._n_blocks * (self._disk_blk_bytes + self._disk_box_bytes))
+        mbox_b = int(self._moment_n_blocks * self._disk_mbox_bytes) if self._mbox_on_disk else 0
+        return int(self._n_blocks * (self._disk_blk_bytes + self._disk_box_bytes)) + mbox_b
 
     def n_tokens(self) -> int:
         return int(self.n_tok)

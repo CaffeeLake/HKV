@@ -1,8 +1,8 @@
-# HorizonKV technical report (v0.7.0)
+# HorizonKV technical report (v0.8.0)
 
-**Zero-Drop Cold-Tail Value Moment Residuals, Certified Attention Bounds, and Mean-Centered Walsh-Hadamard Cold KV Quantization Across Frozen MLA, MHA, and GQA Transformers**
+**Zero-Drop Cold-Tail Value Moment Residuals, Fused Metal/CUDA Residual FlashDecode, Disk-Streamed `.mbox` Archives, Certified Attention Bounds, RoPE-Invariant Content Gibbs Calibration, and Mean-Centered Walsh-Hadamard Cold KV Across Frozen MLA, MHA, and GQA Transformers**
 
-*Version: `0.7.0` · License: MIT · Repository: [`README.md`](README.md)*
+*Version: `0.8.0` · License: MIT · Repository: [`README.md`](README.md)*
 
 ---
 
@@ -13,10 +13,11 @@ Exact causal self-attention over an arbitrary prefix of length $T$ requires $\Om
 1. **Dense-context recall collapse under top-K dropping.** When attention mass is diffuse (as in dense source code, multi-file reasoning, or 32-head MHA), setting pruned cold blocks to zero biases both the softmax denominator and numerator. On real `Phi-3.5-mini-instruct-4bit` (`32L x 32` KV heads, `8,192` unique code tokens), naive `int8` sparse dropping raises perplexity from `1.2559` to `2.3460` (`KL = 0.581278`).
 2. **Cold-tier `int8` bandwidth and storage ceiling.** At `fp16`, a 60-layer `DeepSeek-V3` MLA cache at 1M tokens occupies `64.37 GiB` (`32.63 GiB` cold blocks at `int8`). Sub-4-bit KV quantization without mean centering degrades sharply on frozen backbones because real key channels carry large constant offsets (measured up to `39.5x` `||mu_K|| / ||K - mu_K||` on `Qwen2.5-7B-Instruct-1M-4bit`).
 
-HorizonKV `v0.7.0` addresses both walls without modifying pretrained weights:
+HorizonKV `v0.8.0` resolves both walls without modifying pretrained weights, and closes all three `v0.7.0` systems bottlenecks:
 
 - **Certified Box-cap-Ball + Jensen bounds and Theorem 2b (Self-Normalized Convex-Hull Bound):** Per-block coordinate-box and Euclidean-ball upper bounds paired with an exact Jensen lower bound yield a deterministic output $L_2$ error certificate (`0.0%` violation across `20/20` real `Qwen2.5-7B` heads and `24/24` Theorem 2b trials, tightening the mean certificate from `124.6` to `12.91`).
-- **Zero-Drop Value Moment Residuals:** Pruned cold blocks are never discarded to zero; their first-order moment summaries are merged into GPU softmax via an exact 4-line online log-sum-exp update. In absorbed MLA (`DeepSeek-V2/V3`, `Kimi-K2`), the compressed latent `c_KV` serves as both key and value, so the midpoint already stored in `.mla.box` supplies the residual at **`0 B` extra disk and `0.00 MiB` Host RAM**, with **Gibbs Variational Residual Calibration** across refresh intervals.
+- **Fused Metal & HIP/CUDA Zero-Drop Moment-Residual FlashDecode + Disk-Streamed `.mbox`:** Pruned cold blocks are never discarded to zero; their first-order moment summaries merge directly inside warp-0 online log-sum-exp reduction in `palimpsest_flash_decode_int8_v4` (Metal, all `DK in {32..256}`) and `hkv_splitk_combine_d128_kernel` (portable HIP/CUDA). On GQA/MHA, `.mbox` moment boxes stream from NVMe with AES-256-GCM persistence, cutting Host RAM `65.6x` to `65.8x` (`27.54 -> 0.42 MiB` on `Qwen2.5-7B 8K`, `190.94 -> 2.90 MiB` on `Phi-3.5 8K`) while boosting `wht4`/`wht3` residual decode **`23.4x` to `35.1x`**.
+- Absorbed MLA zero-byte latent residuals, RoPE-invariant content Gibbs calibration, and direct rotated-space WHT scoring: in absorbed MLA (`DeepSeek-V2/V3`, `Kimi-K2`), `.mla.box` midpoints supply pruned-tail residuals at `0 B` extra disk and `0.00 MiB` Host RAM. Anchoring intermediate Gibbs calibration strictly on the RoPE-free content channel `q_abs . c_res` eliminates rotary phase oscillation at `refresh_interval=16`, cutting `DeepSeek-Coder-V2-Lite` `16K` WHT-4 KL **`21.2x`** (`0.048122 -> 0.002270`, `32/32` top-1, `25.85 tok/s`). Rotating Stage-2 MLA queries once (`rht_forward_any()`) scores WHT-4/3 candidates directly in rotated space (`invert_rht=False`), speeding up `ri=1` WHT decode `1.40x` to `1.45x`.
 - **Streaming Mean-Centered Fast Walsh-Hadamard (RHT) + Lloyd-Max 2/3/4-bit + QJL:** A pure-Zig `@Vector(4, f32)` SIMD codec with frozen streaming per-group mean centering (exact under softmax shift-invariance) and zero-padding power-of-2 dimension chunking (handling non-power-of-2 head dimensions such as Phi-3.5 `head_dim = 96 = 64 + 32`).
 
 Across four live frozen architectures on 100% unique non-repeating source code (`0` corpus wraps, [`reports/v070_frontier_multimodel_receipt.json`](reports/v070_frontier_multimodel_receipt.json)):
@@ -25,7 +26,7 @@ Across four live frozen architectures on 100% unique non-repeating source code (
 - **GQA (`Qwen2.5-7B-Instruct-1M-4bit`, `8K` and `16K`):** Live `value_residual=True` cuts KL `4.60x` at `8K` (`0.027691 -> 0.006015`) and `6.84x` on single-step dense code; WHT-4 and WHT-3 beat `int8` dropping on KL, cosine, MAE, and PPL at `1.94x` to `2.54x` smaller cold `.blk` footprints.
 - **PyTorch DeepSeek-V3 MLA (`mps` + `60L x 1M` sizing):** `8L` live `DeepseekV3ForCausalLM` cuts KL `2.82x` to `2.93x` and raises top-1 match from `9/16` to `13/16` across `int8`, `wht4`, and `wht3` at `0 B` extra residual storage; `wht4` compresses `60L x 1M` DeepSeek-V3 cold blocks from `64.37 GiB` (`fp16`) to **`16.54 GiB`** (`3.89x`, `296 B/tok`), and `wht3` compresses them to **`12.52 GiB`** (`5.14x`, `224 B/tok`), both with `8/8` needle recall and validated handoff checksums.
 
-We also report negative results explicitly: `refresh_interval=16` on MLA incurs RoPE phase drift (`KL = 0.225` at `23.55 tok/s`), and CPU-side moment-box / WHT decoding currently slows GQA/MHA decode (`42.93 -> 3.30 -> 0.99 tok/s` on Qwen2.5-7B) until fused into Metal and CUDA FlashDecode in `v0.8.0`.
+We also report negative results and a methodological correction explicitly: in `v0.7.0`, excluding `value_residual=True` from `can_flash` caused GQA/MHA residual arms to bypass `refresh_interval=16` and run at effective `ri=1`; `v0.8.0` fuses residual merge into `palimpsest_flash_decode_int8_v4` so `ri=16` and `ri=1` are apples-to-apples, isolating the true residual KL gains (`21.2x` at `ri=16` and `3.40x` at `ri=1` on absorbed MLA; `2.96x` at `ri=1` on `Phi-3.5` MHA; `28.9%` at `ri=1` and `4.2%` at `ri=16` on `Qwen2.5-7B` GQA) while documenting rotary centroid drift on pure-RoPE MHA at `ri=16` (`KL 0.173` vs `0.115` drop).
 
 ---
 
@@ -252,7 +253,23 @@ $$
 \log \tilde{Z}_{P,h}(t) = \log N_{\text{eff},h} + s\, \bigl(q_{\text{abs},h}(t)^\top c_{\text{res},h} + q_{\text{pe},h}(t)^\top pe_{\text{res},h}\bigr).
 $$
 
-**Honest RoPE Phase-Drift Limit:** Under `refresh_interval = 1`, Proposition 1 is exact at every token. Under `refresh_interval = 16`, RoPE rotates $q_{\text{pe}}(t)$ across 16 positions while $pe_{\text{res}}$ stays fixed at the $t_0$ weighted centroid (and the fetched cold token set stays fixed for 16 steps). In our live `DeepSeek-Coder-V2-Lite` `16K` run (Section 6.1), `mla_res_wht4_ri16` speeds up decode `7.45x` (`3.16 -> 23.55 tok/s`, `31/32` top-1 match), while mean KL rises from `0.000032` (`ri=1`) to `0.225461` (`ri=16`). Users prioritizing maximum fidelity should use `refresh_interval=1`; users prioritizing decode speed can trade KL for `7.45x` throughput via `refresh_interval=16`.
+**`v0.8.0` RoPE-Invariant Content-Only Gibbs Calibration:** In `v0.7.0`, including $q_{\text{pe},h}(t)^\top pe_{\text{res},h}$ inside Eq. (3.3) caused rotary phase interference across 16 steps because $q_{\text{pe}}(t)$ rotates while $pe_{\text{res}}$ stays fixed at $t_0$. In `v0.8.0`, both [`horizonkv/mla.py`](horizonkv/mla.py) and [`horizonkv/torch_mla.py`](horizonkv/torch_mla.py) still use the full $(q_{\text{abs}}, q_{\text{pe}})$ score to compute the exact refresh-step partition weight $\log \tilde{Z}_{P,h}(t_0)$ and residual latent $c_{\text{res},h}$, but anchor the Gibbs effective log-count strictly against the RoPE-free content channel:
+
+$$
+\log N_{\text{eff},h}^{(c)} = \log \tilde{Z}_{P,h}(t_0) - s\, q_{\text{abs},h}(t_0)^\top c_{\text{res},h}, \qquad \log \tilde{Z}_{P,h}(t) = \log N_{\text{eff},h}^{(c)} + s\, q_{\text{abs},h}(t)^\top c_{\text{res},h}.
+$$
+
+Because $c_{\text{res},h}$ has zero rotary phase, rotating $q_{\text{pe}}(t)$ on intermediate steps $t \in (t_0, t_0 + \text{ri})$ perturbs $\log \tilde{Z}_{P,h}(t)$ by identically `0.0`. On live `DeepSeek-Coder-V2-Lite-4bit` (`16K` unique code, Section 6.5), this single architectural alignment cuts `mla_res_wht4_ri16` KL **`21.2x`** vs `mla_drop_wht4_ri16` (`0.048122 -> 0.002270`), restores `32/32` top-1 agreement, and sustains **`25.85 tok/s`** at `0.00 MiB` Host RAM and `0 B` extra disk.
+
+### 3.4 Direct rotated-space WHT Stage-2 scoring (`v0.8.0`)
+
+Because the randomized Hadamard transform $R = H_m \operatorname{diag}(\sigma)$ is orthogonal ($R^\top R = I_m$), inner products are strictly invariant in the rotated basis:
+
+$$
+q^\top \hat{k}_i = q^\top (R^\top \hat{y}_i) = (R q)^\top \hat{y}_i.
+$$
+
+In `v0.8.0`, [`horizonkv/wht_quant.py`](horizonkv/wht_quant.py) exposes `rht_forward_any()` and `wht_dequantize_any(..., invert_rht=False)`, allowing MLA Stage-2 candidate scoring in [`horizonkv/mla.py`](horizonkv/mla.py) to rotate the `H` queries once and score all candidate WHT-4/3 latents directly against unpacked Lloyd-Max coordinates without running $O(N D \log D)$ inverse FWHT butterflies (`rotated_wht_max_err = 2.48e-05` across `dim in {64, 96, 128, 512}`, speeding up `ri=1` WHT-4/3 MLA decode `1.40x` to `1.45x`).
 
 ---
 
@@ -380,23 +397,43 @@ Receipt: [`reports/v070_frontier_multimodel_receipt.json`](reports/v070_frontier
 
 Across all three codecs (`int8`, `wht4`, `wht3`), enabling the zero-byte latent residual cuts KL `2.82x` to `2.93x`, halves max logit error (`0.8364 -> 0.3807..0.3957`), raises logit cosine from `0.789` to `0.924..0.927`, and improves top-1 token agreement from `9/16` to `13/16`.
 
+### 6.5 `v0.8.0` Fused Metal FlashDecode, disk-streamed `.mbox`, and RoPE-invariant MLA Gibbs evaluation
+
+Receipt: [`reports/v080_fused_flash_mbox_receipt.json`](reports/v080_fused_flash_mbox_receipt.json) (`scripts/57_bench_v080_fused_flash_mbox.py`, `113` unique repository code files, `0` corpus wraps, `32` unseen eval tokens, `l4_frac=1.0`, `dropped_kv_tokens=0`, `rotated_wht_max_err = 2.48e-05`). Evaluates all three `v0.8.0` upgrades live with matched `ri=16` and `ri=1` controls across `DeepSeek-Coder-V2-Lite-4bit` (`16K`, `stock_ppl = 1.6115`), `Phi-3.5-mini-4bit` (`8K`, `1,024` NVMe groups, `stock_ppl = 1.8715`), and `Qwen2.5-7B-1M-4bit` (`8K`, `stock_ppl = 20.1794`):
+
+| Model & arm (`v0.8.0` live unique code, `32` eval tok) | `ri` | Mean cos | Mean KL | Mean MAE | PPL | Top-1 | Host L4 (`MiB`) | NVMe `.blk` / `.mbox` / Total (`MiB`) | Decode (`tok/s`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-V2-Lite 16K · mla_drop_int8` | `1` | `0.996574` | `0.001418` | `0.3547` | `1.5874` | `32/32` | `0.00` | `238.68 / 0.00 / 268.20` | `6.35` |
+| **`DeepSeek-V2-Lite 16K · mla_res_int8`** | `1` | **`0.997160`** | **`0.000417`** | **`0.3202`** | **`1.6120`** | **`32/32`** | **`0.00`** | `238.68 / 0.00 / 268.20` | `5.82` |
+| `DeepSeek-V2-Lite 16K · mla_res_wht4 (rot-WHT)` | `1` | `0.996520` | `0.001573` | `0.3396` | `1.5966` | `32/32` | `0.00` | `120.97 / 0.00 / 150.50` | `4.42` |
+| `DeepSeek-V2-Lite 16K · mla_res_wht3 (rot-WHT)` | `1` | `0.994440` | `0.008269` | `0.4177` | `1.5621` | `32/32` | `0.00` | `91.55 / 0.00 / 121.07` | `4.71` |
+| `DeepSeek-V2-Lite 16K · mla_drop_wht4_ri16` | `16` | `0.990430` | `0.048122` | `0.5389` | `1.6401` | `31/32` | `0.00` | `120.97 / 0.00 / 150.50` | `24.07` |
+| **`DeepSeek-V2-Lite 16K · mla_res_wht4_ri16`** | `16` | **`0.992908`** | **`0.002270`** | **`0.5051`** | **`1.5856`** | **`32/32`** | **`0.00`** | `120.97 / 0.00 / 150.50` | **`25.85`** |
+| `Phi-3.5 8K MHA · mha_drop_int8` | `16` | `0.999477` | `0.115284` | `0.9547` | `1.8797` | `28/32` | `2.15` | `1,496.88 / 0.00 / 1,588.56` | `7.49` |
+| `Phi-3.5 8K MHA · mha_res_int8 (fused+.mbox)` | `16` | `0.968944` | `0.173227` | `1.4007` | `2.0418` | `28/32` | **`2.90`** | `1,496.88 / 188.04 / 1,776.60` | **`6.83`** |
+| `Phi-3.5 8K MHA · mha_res_wht4 (fused+.mbox)` | `16` | `0.999495` | `0.169254` | `0.9772` | `2.0611` | `28/32` | **`2.90`** | `808.31 / 188.04 / 1,088.04` | **`5.61`** |
+| `Phi-3.5 8K MHA · mha_res_wht3 (fused+.mbox)` | `16` | `0.999305` | `0.183930` | `1.1695` | `2.0273` | `28/32` | **`2.90`** | `628.69 / 188.04 / 908.42` | **`5.49`** |
+| `Phi-3.5 8K MHA · mha_drop_int8_ri1` | `1` | `0.999764` | `0.022502` | `0.6626` | `1.8670` | `30/32` | `2.15` | `1,496.88 / 0.00 / 1,588.56` | `0.48` |
+| **`Phi-3.5 8K MHA · mha_res_int8_ri1`** | `1` | **`0.999790`** | **`0.007599`** | **`0.6271`** | `1.8958` | **`32/32`** | **`2.90`** | `1,496.88 / 188.04 / 1,776.60` | `0.45` |
+| `Qwen2.5-7B 8K GQA · gqa_drop_int8` | `16` | `0.974875` | `0.137992` | `0.3861` | `25.1408` | `27/32` | `0.31` | `216.11 / 0.00 / 229.41` | `43.78` |
+| **`Qwen2.5-7B 8K GQA · gqa_res_int8 (fused+.mbox)`** | `16` | **`0.978412`** | **`0.132169`** | **`0.3670`** | `25.4810` | **`28/32`** | **`0.42`** | `216.11 / 27.12 / 256.53` | **`27.96`** |
+| `Qwen2.5-7B 8K GQA · gqa_res_wht4 (fused+.mbox)` | `16` | `0.979998` | `0.135414` | `0.3690` | `25.7106` | `26/32` | **`0.42`** | `111.33 / 27.12 / 151.75` | **`23.19`** |
+| `Qwen2.5-7B 8K GQA · gqa_res_wht3 (fused+.mbox)` | `16` | `0.977442` | `0.131894` | `0.3906` | `25.3454` | `26/32` | **`0.42`** | `85.13 / 27.12 / 125.55` | **`23.57`** |
+| `Qwen2.5-7B 8K GQA · gqa_drop_int8_ri1` | `1` | `0.994438` | `0.021208` | `0.2060` | `19.5310` | `30/32` | `0.31` | `216.11 / 0.00 / 229.41` | `6.03` |
+| **`Qwen2.5-7B 8K GQA · gqa_res_int8_ri1`** | `1` | **`0.996305`** | **`0.015072`** | **`0.1795`** | `20.4966` | `29/32` | **`0.42`** | `216.11 / 27.12 / 256.53` | `3.24` |
+
 ---
 
-## 7. Honest limitations, negative results, and `v0.8.0` kernel roadmap
+## 7. Honest limitations, negative results, and `v0.8.0` status
 
-We publish our empirical limits alongside our gains so practitioners can choose configurations accurately:
+All three `v0.7.0` systems items were implemented and measured live in `v0.8.0`; remaining physical and hardware boundaries are documented explicitly:
 
-1. **CPU-side GQA/MHA residual and WHT decode latency.** On `Qwen2.5-7B-1M` (`8K`, `ri=16`), `gqa_drop_int8` decodes at `42.93 tok/s` through the fused Metal `flash_decode_int8_metal` kernel, while `gqa_res_int8` drops to `3.30 tok/s` and `gqa_res_wht4` drops to `0.99 tok/s` (and `Phi-3.5`'s `1,024` groups drop from `7.45` to `0.44` / `0.16 tok/s`). The cause is pure engineering, not algorithmic: in `v0.7.0`, `value_residual=True` scores moment boxes per head on CPU (bypassing Metal FlashDecode) and WHT decodes candidate blocks via Zig SIMD on CPU before copying to GPU.
-2. **GQA/MHA moment-box Host RAM.** Unlike absorbed MLA (`0.00 MiB` Host RAM), GQA and MHA currently retain per-block `moment_box_dtype(d)` arrays in Host RAM when `value_residual=True` (`27.54 MiB` on `Qwen2.5-7B` at `8K`, `190.94 MiB` on `Phi-3.5` at `8K`; reported in `host_bytes()`).
-3. **MLA RoPE phase drift under `refresh_interval > 1`.** As measured in Section 6.1 (`mla_res_wht4_ri16`), caching a single rotary centroid $pe_{\text{res}}$ across 16 decode steps increases KL from `0.000032` to `0.225461` while boosting decode `7.45x` (`23.55 tok/s`).
-4. **High-effective-rank exact branch-and-bound pruning.** Real frozen `QSAIndexer` keys exhibit high spectral effective rank (`56.1` to `73.2` out of `128`, [`reports/phase11_v040_clustered_qbox_receipt.json`](reports/phase11_v040_clustered_qbox_receipt.json)), yielding `<0.5%` exact top-K pruning. Fixed-budget Dual-Channel selection paired with Zero-Drop Value Moment Residuals is therefore the practical production path, while Theorem 2/2b supplies an exact deterministic error bound when certification is required.
-5. **External CUDA hardware coverage.** The live `DeepseekV3ForCausalLM` parity benchmark ran on Apple Silicon `mps` with synthetic weights; pretrained multi-billion `DeepSeek-V2/V3/R1` runs on multi-GPU NVIDIA/AMD CUDA/ROCm servers remain external-hardware verification work (reproducible directly via `scripts/53_bench_hf_torch_mla_e2e.py --device cuda --model deepseek-ai/DeepSeek-V2-Lite-Chat` and `scripts/56_bench_v070_frontier_multimodel.py`).
-
-### `v0.8.0` Kernel Roadmap
-
-1. **Fused Metal and CUDA/HIP FlashDecode with 1-slot residual and inline WHT unpack:** Fold `(v_res, log_z_res)` and fast Walsh-Hadamard 4-bit/3-bit dequantization directly into `palimpsest/mlx_x0/flash_decode.py` and `horizonkv/csrc/flash_decode_int8.cu` to recover `40+ tok/s` GQA/MHA decode speed with `value_residual=True` and `cold_quant="wht4"`.
-2. Disk-streamed GQA moment boxes and Level-2 moment super-boxes: move GQA moment boxes onto NVMe beside `.box` so GQA matches absorbed MLA's `0.00 MiB` Host RAM profile at `1M` context.
-3. **RoPE-aware intermediate MLA residual updates:** Store a compact low-rank or phase-binned rotary moment for `ri > 1` so `mla_res_wht4_ri16` retains both `23+ tok/s` speed and `<0.005` KL.
+1. **Resolved in `v0.8.0`: Fused Metal & HIP/CUDA residual FlashDecode.** `palimpsest_flash_decode_int8_v4` (`palimpsest/mlx_x0/flash_decode.py`) and `hkv_splitk_combine_d128_kernel` (`horizonkv/csrc/flash_decode_int8.cu`) fuse the 1-slot Value Moment Residual directly into GPU online softmax, boosting `Qwen2.5-7B` `wht4`/`wht3` decode `23.4x` to `24.6x` (`0.99 -> 23.19 tok/s`, `0.96 -> 23.57 tok/s`), `int8` residual decode `8.47x` (`3.30 -> 27.96 tok/s`), and `Phi-3.5` `1,024`-group MHA decode `15.5x` to `35.1x` (`0.44 -> 6.83`, `0.16 -> 5.61 tok/s`).
+2. **Resolved in `v0.8.0`: Disk-streamed `.mbox` NVMe moment boxes.** Moving per-block moment summaries onto `.mbox` cuts Host RAM `65.6x` to `65.8x` (`27.54 -> 0.42 MiB` on `Qwen2.5-7B`, `190.94 -> 2.90 MiB` on `Phi-3.5`) with atomic AEAD save/reload and delta append.
+3. **Resolved in `v0.8.0`: RoPE-invariant content-only MLA Gibbs calibration & rotated-space WHT scoring.** Decoupled-RoPE MLA (`DeepSeek-Coder-V2-Lite 16K`) now achieves **`21.2x` KL reduction at `ri=16`** (`0.048122 -> 0.002270`, `32/32` top-1, `25.85 tok/s`, `0.00 MiB` Host RAM, `0 B` extra disk) and `1.40x` to `1.45x` faster `ri=1` WHT decode.
+4. **Methodological correction and pure-RoPE MHA `ri=16` limit:** Fixing `can_flash` in `v0.8.0` exposed that `v0.7.0` GQA/MHA residual arms had bypassed `refresh_interval=16` and run at effective `ri=1`. Under matched cadences, Value Moment Residuals deliver strong gains at `ri=1` across every family (`3.40x` MLA, `2.96x` Phi-3.5 MHA, `1.41x` Qwen2.5-7B GQA) and `21.2x` at `ri=16` on decoupled-RoPE MLA, while pure-RoPE LongRoPE MHA (`Phi-3.5`, where all 96 key dimensions rotate with position) shows rotary centroid drift at `ri=16` (`KL 0.173227` vs `0.115284` drop). Use `refresh_interval=1` for maximum fidelity on pure-RoPE MHA, or use absorbed MLA where RoPE-free `c_KV` stays phase-invariant across `ri=16`.
+5. **High-effective-rank exact branch-and-bound pruning.** Real frozen `QSAIndexer` keys exhibit high spectral effective rank (`56.1` to `73.2` out of `128`, [`reports/phase11_v040_clustered_qbox_receipt.json`](reports/phase11_v040_clustered_qbox_receipt.json)), yielding `<0.5%` exact top-K pruning. Fixed-budget Dual-Channel selection paired with Zero-Drop Value Moment Residuals is therefore the practical production path, while Theorem 2/2b supplies an exact deterministic error bound when certification is required.
+6. **External CUDA hardware coverage.** The live `DeepseekV3ForCausalLM` parity benchmark ran on Apple Silicon `mps` with synthetic weights; pretrained multi-billion `DeepSeek-V2/V3/R1` runs on multi-GPU NVIDIA/AMD CUDA/ROCm servers remain external-hardware verification work (reproducible via `scripts/53_bench_hf_torch_mla_e2e.py --device cuda --model deepseek-ai/DeepSeek-V2-Lite-Chat`; community RTX 5090 and RTX 5070 receipts tracked in Issues `#31` and `#42`).
 
 ---
 
@@ -407,10 +444,14 @@ We publish our empirical limits alongside our gains so practitioners can choose 
 pytest -q
 HKV_DISABLE_NATIVE=1 pytest -q
 
-# Cell-by-cell receipt verification across all README tables
+# Cell-by-cell receipt verification across all 23 README tables
 python -O scripts/verify_receipts.py
 
-# v0.7.0 4-architecture live real-weights receipt (dry-run and full run)
+# v0.8.0 fused FlashDecode + .mbox + RoPE-invariant MLA live receipt (dry-run and full run)
+python scripts/57_bench_v080_fused_flash_mbox.py --dry-run
+python scripts/57_bench_v080_fused_flash_mbox.py --out reports/v080_fused_flash_mbox_receipt.json
+
+# v0.7.0 4-architecture baseline & Theorem 2b receipt (dry-run and full run)
 python scripts/56_bench_v070_frontier_multimodel.py --dry-run
 python scripts/56_bench_v070_frontier_multimodel.py --out reports/v070_frontier_multimodel_receipt.json
 

@@ -107,7 +107,19 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
             clone._m_mu_k = arch._m_mu_k.copy()
         if arch._m_mu_v is not None:
             clone._m_mu_v = arch._m_mu_v.copy()
-        if arch._moment_boxes is not None and arch._moment_n_blocks > 0:
+        if arch._mbox_on_disk and arch._moment_n_blocks > 0:
+            sub_m = 2048
+            for b0 in range(0, arch._moment_n_blocks, sub_m):
+                b1 = min(b0 + sub_m, arch._moment_n_blocks)
+                cnt = b1 - b0
+                m_plain, _ = arch._pread_mbox_range_plain(b0, cnt)
+                if clone._layer_cipher is not None:
+                    m_out = clone._layer_cipher.encrypt_records("mbox", b0, m_plain, clone._mbox_bytes)
+                else:
+                    m_out = m_plain
+                clone._pwrite_base_mbox(b0, m_out)
+            clone._moment_n_blocks = int(arch._moment_n_blocks)
+        elif arch._moment_boxes is not None and arch._moment_n_blocks > 0:
             clone._moment_boxes = arch._moment_boxes[: arch._moment_n_blocks].copy()
             clone._moment_pos_lo = arch._moment_pos_lo[: arch._moment_n_blocks].copy()
             clone._moment_pos_hi = arch._moment_pos_hi[: arch._moment_n_blocks].copy()
@@ -457,9 +469,7 @@ class HorizonGQACache:
         nst.K_ep_g = list(st.K_ep_g)
         nst.K_hh_g = list(st.K_hh_g)
         nst._l2_dirty = True
-        nst._l4_cache = None
-        nst._l4_cache_pos_sets = [set() for _ in range(self.n_kv)]
-        nst._l4_cache_age = 0
+        nst._clear_l4_cache()
         nst._rng = copy.deepcopy(st._rng)
         clone.layer_state = nst
         return clone
@@ -1339,9 +1349,7 @@ def prefill_gqa_layerwise_l4(
             st.t = T
             cache.offset = T
             st._l2_dirty = True
-            st._l4_cache = None
-            st._l4_cache_pos_sets = [set() for _ in range(n_kv)]
-            st._l4_cache_age = 0
+            st._clear_l4_cache()
             mx.eval(*st.eval_tensors())
 
             # 4. Exact causal Flash-SDPA + residual + MLP in chunk_q tiles, then free K_l/V_l immediately!
@@ -1562,12 +1570,20 @@ def _export_group_l4_archive(
     blk_dst = sdir / blk_rel
     box_dst = sdir / box_rel
     blk_dst.parent.mkdir(parents=True, exist_ok=True)
+    has_mbox_export = bool(getattr(arch, "enable_moment_residual", False) and getattr(arch, "_mbox_dtype", None) is not None)
+    mbox_rel = f"{rel_stem}.mbox" if has_mbox_export else None
+    mbox_dst = (sdir / mbox_rel) if mbox_rel is not None else None
 
     B, D = arch.box_block_size, arch.d_h
     sector_align = bool(getattr(arch, "sector_align", False))
     raw_blk_sz = dst_layer_cipher.disk_record_bytes(arch._blk_bytes) if dst_layer_cipher is not None else arch._blk_bytes
     dst_blk_sz = ((raw_blk_sz + 4095) // 4096) * 4096 if sector_align else raw_blk_sz
     dst_box_sz = dst_layer_cipher.disk_record_bytes(arch._box_bytes) if dst_layer_cipher is not None else arch._box_bytes
+    dst_mbox_sz = (
+        (dst_layer_cipher.disk_record_bytes(arch._mbox_bytes) if dst_layer_cipher is not None else arch._mbox_bytes)
+        if has_mbox_export
+        else 0
+    )
 
     def _pad_out(raw: bytes, cnt: int) -> bytes:
         if (not sector_align) or dst_blk_sz == raw_blk_sz or cnt <= 0:
@@ -1578,10 +1594,19 @@ def _export_group_l4_archive(
 
     tmp_blk = blk_dst.with_name(f".{blk_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     tmp_box = box_dst.with_name(f".{box_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+    tmp_mbox = (
+        mbox_dst.with_name(f".{mbox_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+        if mbox_dst is not None
+        else None
+    )
     bfd = os.open(str(tmp_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
     xfd = os.open(str(tmp_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    mfd = os.open(str(tmp_mbox), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600) if tmp_mbox is not None else -1
     _enable_nocache(bfd)
     _enable_nocache(xfd)
+    if mfd >= 0:
+        _enable_nocache(mfd)
+    moment_n_blocks = 0
     try:
         if arch.is_disk:
             n_blocks = int(arch._n_blocks)
@@ -1601,6 +1626,22 @@ def _export_group_l4_archive(
                     box_enc = box_plain
                 _pwrite_all(bfd, _pad_out(blk_enc, cnt), b0 * dst_blk_sz)
                 _pwrite_all(xfd, box_enc, b0 * dst_box_sz)
+            if has_mbox_export and mfd >= 0 and arch._moment_n_blocks > 0:
+                moment_n_blocks = int(arch._moment_n_blocks)
+                for b0 in range(0, moment_n_blocks, sub):
+                    b1 = min(b0 + sub, moment_n_blocks)
+                    cnt = b1 - b0
+                    if arch._mbox_on_disk:
+                        m_plain, _ = arch._pread_mbox_range_plain(b0, cnt)
+                    else:
+                        assert arch._moment_boxes is not None and arch._moment_pos_lo is not None and arch._moment_pos_hi is not None
+                        mrec = np.empty((cnt,), dtype=arch._mbox_dtype)
+                        mrec["mbox"] = arch._moment_boxes[b0:b1]
+                        mrec["pos_lo"] = arch._moment_pos_lo[b0:b1]
+                        mrec["pos_hi"] = arch._moment_pos_hi[b0:b1]
+                        m_plain = mrec.tobytes()
+                    m_enc = dst_layer_cipher.encrypt_records("mbox", b0, m_plain, arch._mbox_bytes) if dst_layer_cipher is not None else m_plain
+                    _pwrite_all(mfd, m_enc, b0 * dst_mbox_sz)
             if tail_n > 0:
                 arrays[f"{arr_prefix}_tk"] = np.array(arch._tail_k[:tail_n], copy=True)
                 arrays[f"{arr_prefix}_tv"] = np.array(arch._tail_v[:tail_n], copy=True)
@@ -1608,6 +1649,8 @@ def _export_group_l4_archive(
                 arrays[f"{arr_prefix}_tvs"] = np.array(arch._tail_vs[:tail_n], copy=True)
                 arrays[f"{arr_prefix}_tpos"] = np.array(arch._tail_pos[:tail_n], copy=True)
         else:
+            if has_mbox_export:
+                arch._ensure_ram_moment_boxes()
             n = int(arch.n_tok)
             n_blocks = n // B
             tail_n = n % B
@@ -1631,6 +1674,19 @@ def _export_group_l4_archive(
                     box_raw = dst_layer_cipher.encrypt_records("box", b0, box_raw, arch._box_bytes)
                 _pwrite_all(bfd, _pad_out(blk_raw, cnt), b0 * dst_blk_sz)
                 _pwrite_all(xfd, box_raw, b0 * dst_box_sz)
+            if has_mbox_export and mfd >= 0 and arch._moment_n_blocks > 0 and arch._moment_boxes is not None:
+                moment_n_blocks = int(arch._moment_n_blocks)
+                for b0 in range(0, moment_n_blocks, sub):
+                    b1 = min(b0 + sub, moment_n_blocks)
+                    cnt = b1 - b0
+                    mrec = np.empty((cnt,), dtype=arch._mbox_dtype)
+                    mrec["mbox"] = arch._moment_boxes[b0:b1]
+                    mrec["pos_lo"] = arch._moment_pos_lo[b0:b1]
+                    mrec["pos_hi"] = arch._moment_pos_hi[b0:b1]
+                    m_raw = mrec.tobytes()
+                    if dst_layer_cipher is not None:
+                        m_raw = dst_layer_cipher.encrypt_records("mbox", b0, m_raw, arch._mbox_bytes)
+                    _pwrite_all(mfd, m_raw, b0 * dst_mbox_sz)
             if tail_n > 0:
                 n_fl = n_blocks * B
                 arrays[f"{arr_prefix}_tk"] = np.array(arch._k[n_fl:n], copy=True)
@@ -1640,20 +1696,31 @@ def _export_group_l4_archive(
                 arrays[f"{arr_prefix}_tpos"] = np.array(arch._pos[n_fl:n], copy=True)
         os.fsync(bfd)
         os.fsync(xfd)
+        if mfd >= 0:
+            os.fsync(mfd)
         os.close(bfd)
         os.close(xfd)
+        if mfd >= 0:
+            os.close(mfd)
         bfd = -1
         xfd = -1
+        mfd = -1
         os.replace(tmp_blk, blk_dst)
         os.replace(tmp_box, box_dst)
+        if tmp_mbox is not None and mbox_dst is not None:
+            os.replace(tmp_mbox, mbox_dst)
         _fsync_dir(blk_dst.parent)
     except Exception:
         if bfd >= 0:
             os.close(bfd)
         if xfd >= 0:
             os.close(xfd)
+        if mfd >= 0:
+            os.close(mfd)
         tmp_blk.unlink(missing_ok=True)
         tmp_box.unlink(missing_ok=True)
+        if tmp_mbox is not None:
+            tmp_mbox.unlink(missing_ok=True)
         raise
 
     has_uo = (not arch._sorted) and (arch._uo_pos is not None) and (arch._uo_row is not None) and (arch._uo_n > 0)
@@ -1663,6 +1730,9 @@ def _export_group_l4_archive(
     if arch._wht_mu_k is not None and arch._wht_mu_v is not None:
         arrays[f"{arr_prefix}_wht_mu_k"] = arch._wht_mu_k.astype(np.float32).copy()
         arrays[f"{arr_prefix}_wht_mu_v"] = arch._wht_mu_v.astype(np.float32).copy()
+    if arch._m_mu_k is not None and arch._m_mu_v is not None:
+        arrays[f"{arr_prefix}_m_mu_k"] = arch._m_mu_k.astype(np.float32).copy()
+        arrays[f"{arr_prefix}_m_mu_v"] = arch._m_mu_v.astype(np.float32).copy()
 
     gmeta: dict[str, Any] = {
         "d_h": D,
@@ -1672,6 +1742,7 @@ def _export_group_l4_archive(
         "sector_align": sector_align,
         "cold_quant": str(getattr(arch, "cold_quant", "int8")),
         "enable_moment_residual": bool(getattr(arch, "enable_moment_residual", False)),
+        "moment_n_blocks": int(moment_n_blocks),
         "n_tok": int(arch.n_tok),
         "n_blocks": n_blocks,
         "tail_n": tail_n,
@@ -1682,6 +1753,8 @@ def _export_group_l4_archive(
         "blk_file": blk_rel,
         "box_file": box_rel,
     }
+    if mbox_rel is not None:
+        gmeta["mbox_file"] = mbox_rel
     if dst_layer_cipher is not None:
         gmeta["cipher_layer_id"] = int(dst_layer_cipher.layer_idx)
         gmeta["crypto_state"] = dst_layer_cipher.export_state()
@@ -1762,7 +1835,7 @@ def save_gqa_session(
                     for gm in plm.get("l4_groups", []):
                         if not isinstance(gm, dict):
                             continue
-                        for fk in ("blk_file", "box_file"):
+                        for fk in ("blk_file", "box_file", "mbox_file"):
                             fv_p = gm.get(fk)
                             if isinstance(fv_p, str) and fv_p and not fv_p.startswith("gen_"):
                                 prev_root_files.append(fv_p)
@@ -1807,6 +1880,15 @@ def save_gqa_session(
                 if has_l4_cache and st._l4_cache is not None:
                     for ci, carr in enumerate(st._l4_cache):
                         _put_mx(f"{l_prefix}_l4c_{ci}", carr)
+                has_l4_res = (
+                    st._l4_res_k is not None
+                    and st._l4_res_v is not None
+                    and st._l4_res_log_neff is not None
+                )
+                if has_l4_res:
+                    _put_mx(f"{l_prefix}_l4_res_k", st._l4_res_k)
+                    _put_mx(f"{l_prefix}_l4_res_v", st._l4_res_v)
+                    _put_mx(f"{l_prefix}_l4_res_log_neff", st._l4_res_log_neff)
 
                 for g in range(c.n_kv):
                     _put_mx(f"{l_prefix}_ep_k_{g}", st.ep_k[g])
@@ -1845,7 +1927,7 @@ def save_gqa_session(
                         arr_prefix=f"{l_prefix}_g{g:02d}",
                     )
                     group_metas.append(gmeta)
-                    for fk in ("blk_file", "box_file"):
+                    for fk in ("blk_file", "box_file", "mbox_file"):
                         if isinstance(gmeta.get(fk), str):
                             keep_rel_paths.append(gmeta[fk])
 
@@ -1879,6 +1961,7 @@ def save_gqa_session(
                         "l4_cache_len": len(st._l4_cache) if (has_l4_cache and st._l4_cache is not None) else 0,
                         "l4_cache_age": int(st._l4_cache_age),
                         "l4_cache_pos_sets": [sorted(ps) for ps in st._l4_cache_pos_sets],
+                        "has_l4_res": has_l4_res,
                         "l4_groups": group_metas,
                     }
                 )
@@ -2128,6 +2211,15 @@ def load_gqa_session(
                     raw_ps = lm.get("l4_cache_pos_sets")
                     if isinstance(raw_ps, list) and len(raw_ps) == c.n_kv:
                         st._l4_cache_pos_sets = [set(int(x) for x in ps) for ps in raw_ps]
+                if (
+                    bool(lm.get("has_l4_res", False))
+                    and f"{l_prefix}_l4_res_k" in npz
+                    and f"{l_prefix}_l4_res_v" in npz
+                    and f"{l_prefix}_l4_res_log_neff" in npz
+                ):
+                    st._l4_res_k = _get_mx(f"{l_prefix}_l4_res_k")
+                    st._l4_res_v = _get_mx(f"{l_prefix}_l4_res_v")
+                    st._l4_res_log_neff = _get_mx(f"{l_prefix}_l4_res_log_neff")
                 st.t = int(lm["offset"])
                 st.n_sink = int(lm["n_sink"])
                 for g in range(c.n_kv):
@@ -2156,6 +2248,11 @@ def load_gqa_session(
                         continue
                     blk_file = _resolve_session_relpath(sdir, str(gmeta["blk_file"]))
                     box_file = _resolve_session_relpath(sdir, str(gmeta["box_file"]))
+                    mbox_file = (
+                        _resolve_session_relpath(sdir, str(gmeta["mbox_file"]))
+                        if gmeta.get("mbox_file")
+                        else None
+                    )
                     cid = int(gmeta.get("cipher_layer_id", li * 256 + g))
                     lc = sc.for_layer(cid) if sc is not None else None
                     arch = GroupL4Archive(
@@ -2176,6 +2273,7 @@ def load_gqa_session(
                     if arch._layer_cipher is not None and gmeta.get("crypto_state"):
                         arch._layer_cipher.restore_state(gmeta["crypto_state"])
                     n_blocks = int(gmeta["n_blocks"])
+                    moment_n_blocks = int(gmeta.get("moment_n_blocks", 0))
                     if n_blocks > 0:
                         exp_blk = n_blocks * arch._disk_blk_bytes
                         exp_box = n_blocks * arch._disk_box_bytes
@@ -2187,15 +2285,28 @@ def load_gqa_session(
 
                                 raise L4IntegrityError(msg)
                             raise ValueError(msg)
+                    if moment_n_blocks > 0 and arch._mbox_on_disk and arch._disk_mbox_bytes > 0:
+                        exp_mbox = moment_n_blocks * arch._disk_mbox_bytes
+                        if (mbox_file is None) or (not mbox_file.exists()) or mbox_file.stat().st_size < exp_mbox:
+                            arch.close()
+                            msg = f"Missing or truncated GQA L4 mbox file: {mbox_file}"
+                            if sc is not None:
+                                from horizonkv.crypto import L4IntegrityError
+
+                                raise L4IntegrityError(msg)
+                            raise ValueError(msg)
                     arch._open_disk_files(
                         blk_file.with_suffix(""),
                         truncate=False,
                         readonly=True,
                         blk_file=blk_file,
                         box_file=box_file,
+                        mbox_file=mbox_file,
                     )
                     arch._n_blocks = n_blocks
                     arch._base_n_blocks = n_blocks
+                    arch._moment_n_blocks = moment_n_blocks
+                    arch._base_moment_n_blocks = moment_n_blocks
                     arch._tail_n = int(gmeta["tail_n"])
                     arch.n_tok = int(gmeta["n_tok"])
                     arch._sorted = bool(gmeta.get("sorted", True))
@@ -2204,6 +2315,9 @@ def load_gqa_session(
                     if f"{ap}_wht_mu_k" in npz and f"{ap}_wht_mu_v" in npz:
                         arch._wht_mu_k = np.array(npz[f"{ap}_wht_mu_k"], dtype=np.float32)
                         arch._wht_mu_v = np.array(npz[f"{ap}_wht_mu_v"], dtype=np.float32)
+                    if f"{ap}_m_mu_k" in npz and f"{ap}_m_mu_v" in npz:
+                        arch._m_mu_k = np.array(npz[f"{ap}_m_mu_k"], dtype=np.float32)
+                        arch._m_mu_v = np.array(npz[f"{ap}_m_mu_v"], dtype=np.float32)
                     if arch._tail_n > 0:
                         tn = arch._tail_n
                         arch._tail_k[:tn] = npz[f"{ap}_tk"]

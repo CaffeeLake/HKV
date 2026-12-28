@@ -255,6 +255,19 @@ _FLASH_DECODE_INT8_SRC = r"""
                 }
             }
         }
+        // 7. Fused 1-slot Zero-Drop Value Moment Residual merge (exact online log-sum-exp;
+        //    skipped in 1 branch when res_log_z[h] == -INFINITY)
+        float rlz = res_log_z[h];
+        if (isfinite(rlz)) {
+            float m_both = (l_glob > 0.0f) ? max(m_glob, rlz) : rlz;
+            float scale_e = (l_glob > 0.0f) ? exp(m_glob - m_both) : 0.0f;
+            float w_r = exp(rlz - m_both);
+            uint r_off = h * DK + d_off;
+            for (uint k = 0u; k < VEC; ++k) {
+                out_v[k] = out_v[k] * scale_e + res_v[r_off + k] * w_r;
+            }
+            l_glob = l_glob * scale_e + w_r;
+        }
         float inv_l = 1.0f / max(l_glob, 1e-12f);
         uint o_off = h * DK + d_off;
         for (uint k = 0u; k < VEC; ++k) {
@@ -264,7 +277,7 @@ _FLASH_DECODE_INT8_SRC = r"""
 """
 
 _FLASH_DECODE_INT8_KERNEL = mx.fast.metal_kernel(
-    name="palimpsest_flash_decode_int8_v3",
+    name="palimpsest_flash_decode_int8_v4",
     input_names=(
         "q",
         "sink_k", "sink_v",
@@ -273,6 +286,7 @@ _FLASH_DECODE_INT8_KERNEL = mx.fast.metal_kernel(
         "med_k", "med_v", "med_ks", "med_vs",
         "l2_k", "l2_v", "l2_ks", "l2_vs", "l2_pos", "l2_off",
         "l4_k", "l4_v", "l4_ks", "l4_vs", "l4_pos", "l4_off",
+        "res_v", "res_log_z",
         "meta",
         "scale_buf",
     ),
@@ -283,6 +297,17 @@ _FLASH_DECODE_INT8_KERNEL = mx.fast.metal_kernel(
 
 # Reusable tiny dummy arrays (zero extra allocations when a tier is empty)
 _DUMMY_CACHE: dict[tuple[int, int], tuple] = {}
+_RES_DUMMY_CACHE: dict[tuple[int, int], tuple[mx.array, mx.array]] = {}
+
+
+def _get_res_dummies(H: int, DK: int) -> tuple[mx.array, mx.array]:
+    key = (H, DK)
+    if key not in _RES_DUMMY_CACHE:
+        _RES_DUMMY_CACHE[key] = (
+            mx.zeros((H, DK), dtype=mx.float32),
+            mx.full((H,), -mx.inf, dtype=mx.float32),
+        )
+    return _RES_DUMMY_CACHE[key]
 
 
 def _get_dummies(G: int, DK: int) -> tuple:
@@ -330,8 +355,10 @@ def flash_decode_int8_metal(
     l4_pos: Optional[mx.array] = None,
     l4_off: Optional[mx.array] = None,
     scale: Optional[float] = None,
+    res_v: Optional[mx.array] = None,      # (H, D) float32 optional Zero-Drop Value Moment Residual
+    res_log_z: Optional[mx.array] = None,  # (H,) float32 log partition mass (-inf disables per head)
 ) -> mx.array:
-    """Fused single-dispatch Metal FlashDecoding over bf16 L0/L1_hot + int8 L1_med/L2/L4.
+    """Fused single-dispatch Metal FlashDecoding over bf16 L0/L1_hot + int8 L1_med/L2/L4 + optional 1-slot residual.
 
     Returns:
         out: (H, 1, D) float32
@@ -366,6 +393,12 @@ def flash_decode_int8_metal(
         l4_pos = d_l2_pos
         l4_off = d_off
 
+    if res_v is None or res_log_z is None:
+        res_v_in, res_lz_in = _get_res_dummies(H, DK)
+    else:
+        res_v_in = res_v.astype(mx.float32).reshape(H, DK)
+        res_lz_in = res_log_z.astype(mx.float32).reshape(H)
+
     meta = mx.array(
         [
             n_sk_eff,
@@ -392,6 +425,7 @@ def flash_decode_int8_metal(
             med_k, med_v, med_ks, med_vs,
             l2_k, l2_v, l2_ks, l2_vs, l2_pos, l2_off,
             l4_k, l4_v, l4_ks, l4_vs, l4_pos, l4_off,
+            res_v_in, res_lz_in,
             meta,
             scale_buf,
         ),

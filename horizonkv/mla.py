@@ -1760,22 +1760,33 @@ class HorizonMLACache:
         qc_mx = mx.array(qc_np, dtype=mx.float32)
         qpe_mx = mx.array(qpe_np, dtype=mx.float32)
         is_wht = self._wht_bits > 0 and cs_cand is None
+        qc_rot_mx = qpe_rot_mx = q_mu_bias_mx = None
         if is_wht:
-            from horizonkv.wht_quant import wht_dequantize_any
+            from horizonkv.wht_quant import rht_forward_any, wht_dequantize_any
+
+            # Score directly in orthogonal RHT-rotated space: rotate the few queries ONCE
+            # and unpack candidates with invert_rht=False (eliminates O(N D log D) inverse FWHTs!).
+            qc_rot_mx = mx.array(rht_forward_any(qc_np), dtype=mx.float32)
+            qpe_rot_mx = mx.array(rht_forward_any(qpe_np), dtype=mx.float32)
+            bias_np = np.zeros((int(qc_np.shape[0]),), dtype=np.float32)
+            if self._mu_c is not None:
+                bias_np = bias_np + (qc_np @ self._mu_c)
+            if self._mu_pe is not None:
+                bias_np = bias_np + (qpe_np @ self._mu_pe)
+            q_mu_bias_mx = mx.array(bias_np[:, None], dtype=mx.float32)
         top_vals: list[np.ndarray] = []
         top_idxs: list[np.ndarray] = []
         eff_chunk = min(chunk_toks, 4096) if is_wht else chunk_toks
         for s0 in range(0, nc, eff_chunk):
             s1 = min(s0 + eff_chunk, nc)
             if is_wht:
-                c_f = wht_dequantize_any(c_cand[s0:s1], dim=self.d_c, bits=self._wht_bits)
-                pe_f = wht_dequantize_any(pe_cand[s0:s1], dim=self.d_pe, bits=self._wht_bits)
-                if self._mu_c is not None:
-                    c_f = c_f + self._mu_c[None, :]
-                if self._mu_pe is not None:
-                    pe_f = pe_f + self._mu_pe[None, :]
-                lg = mx.matmul(qc_mx, mx.array(c_f, dtype=mx.float32).T) + mx.matmul(
-                    qpe_mx, mx.array(pe_f, dtype=mx.float32).T
+                c_rot = wht_dequantize_any(c_cand[s0:s1], dim=self.d_c, bits=self._wht_bits, invert_rht=False)
+                pe_rot = wht_dequantize_any(pe_cand[s0:s1], dim=self.d_pe, bits=self._wht_bits, invert_rht=False)
+                assert qc_rot_mx is not None and qpe_rot_mx is not None and q_mu_bias_mx is not None
+                lg = (
+                    mx.matmul(qc_rot_mx, mx.array(c_rot, dtype=mx.float32).T)
+                    + mx.matmul(qpe_rot_mx, mx.array(pe_rot, dtype=mx.float32).T)
+                    + q_mu_bias_mx
                 )
             else:
                 c_blk = mx.array(c_cand[s0:s1]).astype(mx.float32)
@@ -1927,16 +1938,11 @@ class HorizonMLACache:
         pe_res_np = np.where(valid[:, None], num_pe / safe_z[:, None], 0.0).astype(np.float32)
         log_z_np = np.where(valid, m_run + np.log(safe_z), -np.inf).astype(np.float32)
 
-        # Gibbs variational identity: log_z - s_res = log(B) + H(p) in [log(B), log(B * n_pruned_blks)]
-        s_res = (
-            np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1)
-            + np.sum(qp.astype(np.float64) * pe_res_np.astype(np.float64), axis=-1)
-        ) * sc
-        lo_n = math.log(float(B))
-        hi_n = math.log(float(B * n_pruned_blks))
-        log_neff_np = np.where(valid, np.clip(log_z_np.astype(np.float64) - s_res, lo_n, hi_n), -np.inf).astype(
-            np.float32
-        )
+        # RoPE-invariant content-only Gibbs calibration (v0.8.0): anchors log_neff against
+        # q_abs . c_res at t0 so intermediate decode steps (ri > 1) recalibrate smoothly without
+        # rotary phase oscillation from a fixed pe_res centroid.
+        s_c0 = np.sum(qc.astype(np.float64) * c_res_np.astype(np.float64), axis=-1) * sc
+        log_neff_np = np.where(valid, log_z_np.astype(np.float64) - s_c0, -np.inf).astype(np.float32)
         return (
             mx.array(c_res_np, dtype=mx.float32),
             mx.array(pe_res_np, dtype=mx.float32),
@@ -1950,7 +1956,7 @@ class HorizonMLACache:
         q_pe: mx.array,   # (B, H, 1, d_pe) or (H, 1, d_pe)
         scale: float,
     ) -> Optional[tuple[mx.array, mx.array]]:
-        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, Gibbs-calibrated between refreshes)."""
+        """Return `(c_res, log_z_res)` for the current `L == 1` step (exact on refresh, RoPE-invariant Gibbs between refreshes)."""
         if not self.value_residual or self._n_cold <= 0:
             return None
         if self._dec_res_fresh or self._dec_res_c is None:
@@ -1973,12 +1979,11 @@ class HorizonMLACache:
             self._dec_res_fresh = False
             return c_res, log_z
 
-        # Intermediate decode step between refreshes: 0 extra NVMe I/O via Gibbs variational recalibration!
-        if self._dec_res_c is None or self._dec_res_pe is None or self._dec_res_log_neff is None:
+        # Intermediate decode step between refreshes: 0 extra NVMe I/O via RoPE-invariant content Gibbs recalibration!
+        if self._dec_res_c is None or self._dec_res_log_neff is None:
             return None
         qc = q_abs.astype(mx.float32).reshape(-1, self.d_c)
-        qp = q_pe.astype(mx.float32).reshape(-1, self.d_pe)
-        s_t = (mx.sum(qc * self._dec_res_c, axis=-1) + mx.sum(qp * self._dec_res_pe, axis=-1)) * float(scale)
+        s_t = mx.sum(qc * self._dec_res_c, axis=-1) * float(scale)
         log_z_t = self._dec_res_log_neff + s_t
         return self._dec_res_c, log_z_t
 

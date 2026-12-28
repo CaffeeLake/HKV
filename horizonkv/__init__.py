@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -70,6 +70,7 @@ from horizonkv.wht_quant import (
     CenteredWHTBank,
     HorizonWHTColdArchive,
     rht_forward,
+    rht_forward_any,
     rht_inverse,
     wht_any_record_bytes,
     wht_dequantize,
@@ -114,6 +115,7 @@ __all__: list[str] = [
     "LogicalSpan",
     "SpanTombstoneRegistry",
     "rht_forward",
+    "rht_forward_any",
     "rht_inverse",
     "wht_dim_chunks",
     "wht_record_bytes",

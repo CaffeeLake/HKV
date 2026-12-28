@@ -1,8 +1,8 @@
 """Automated Receipt & README Integrity Checker (`scripts/verify_receipts.py`).
 
 Uses Python's standard library only. Strictly validates:
-  - Exact table count (22), column headers (including units), row count, and column count per row.
-  - Every cell in all 22 benchmark tables (v0.7.0 4-Architecture Real-Weights MLX MLA/MHA/GQA + PyTorch DeepSeek-V3 60L x 1M Cold Scaling + Live 8L DeepseekV3ForCausalLM MPS; v0.6.0 Qwen2.5-7B 16K Dense-Code Residual & WHT; v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O; v0.5.0
+  - Exact table count (23), column headers (including units), row count, and column count per row.
+  - Every cell in all 23 benchmark tables (v0.8.0 Fused Metal FlashDecode + Disk-Streamed .mbox + RoPE-Invariant MLA Gibbs; v0.7.0 4-Architecture Real-Weights MLX MLA/MHA/GQA + PyTorch DeepSeek-V3 60L x 1M Cold Scaling + Live 8L DeepseekV3ForCausalLM MPS; v0.6.0 Qwen2.5-7B 16K Dense-Code Residual & WHT; v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O; v0.5.0
     Zero-Drift Layerwise MLA/GQA, 3-Tier Host-RAM/NVMe Pareto, HF DeepseekV3 + vLLM MPS E2E; v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning; v0.3.0 1M /
     Decode A/B; KL/PPL; Coding Agent; DeepSeek MLX MLA; Community GPU/CPU Synthetic MLA across
     Apple CPU / AMD ROCm 7.2 / NVIDIA CUDA T4 / Windows RTX 5070; Offload H2H; Qwen3-30B;
@@ -45,7 +45,7 @@ class MarkdownTable(NamedTuple):
 CheckFn = Callable[[bool, str], None]
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_EXPECTED_TABLE_COUNT = 22
+_EXPECTED_TABLE_COUNT = 23
 
 
 def _load(reports_dir: Path, name: str) -> dict:
@@ -1375,6 +1375,62 @@ def _verify_prose_bullets(
     )
 
 
+def _verify_table_v080_fused(check: CheckFn, t: MarkdownTable, v80: dict) -> None:
+    headers = [
+        "Model & arm (v0.8.0 live unique dense code, 32 eval tok)",
+        "ri",
+        "Mean cos",
+        "Mean KL",
+        "Mean MAE",
+        "PPL",
+        "Top-1",
+        "GPU KV (MiB)",
+        "Host L4 (MiB)",
+        "NVMe .blk / .mbox / Total (MiB)",
+        "Decode (tok/s)",
+    ]
+    if not _check_table_shape(check, "V080_T0", t, headers, 18):
+        return
+    specs = (
+        ("real_mla_deepseek_v2_lite_16k", "mla_drop_int8", "DeepSeek-V2-Lite 16K MLA · mla_drop_int8"),
+        ("real_mla_deepseek_v2_lite_16k", "mla_res_int8", "DeepSeek-V2-Lite 16K MLA · mla_res_int8 (0 B res)"),
+        ("real_mla_deepseek_v2_lite_16k", "mla_res_wht4", "DeepSeek-V2-Lite 16K MLA · mla_res_wht4 (rot-WHT)"),
+        ("real_mla_deepseek_v2_lite_16k", "mla_res_wht3", "DeepSeek-V2-Lite 16K MLA · mla_res_wht3 (rot-WHT)"),
+        ("real_mla_deepseek_v2_lite_16k", "mla_drop_wht4_ri16", "DeepSeek-V2-Lite 16K MLA · mla_drop_wht4_ri16"),
+        ("real_mla_deepseek_v2_lite_16k", "mla_res_wht4_ri16", "DeepSeek-V2-Lite 16K MLA · mla_res_wht4_ri16 (RoPE-inv)"),
+        ("real_mha_phi35_mini_8k", "mha_drop_int8", "Phi-3.5 8K 32-Head MHA (d=96) · mha_drop_int8"),
+        ("real_mha_phi35_mini_8k", "mha_res_int8", "Phi-3.5 8K 32-Head MHA (d=96) · mha_res_int8 (fused+.mbox)"),
+        ("real_mha_phi35_mini_8k", "mha_res_wht4", "Phi-3.5 8K 32-Head MHA (d=96) · mha_res_wht4 (fused+.mbox)"),
+        ("real_mha_phi35_mini_8k", "mha_res_wht3", "Phi-3.5 8K 32-Head MHA (d=96) · mha_res_wht3 (fused+.mbox)"),
+        ("real_mha_phi35_mini_8k", "mha_drop_int8_ri1", "Phi-3.5 8K 32-Head MHA (d=96) · mha_drop_int8_ri1"),
+        ("real_mha_phi35_mini_8k", "mha_res_int8_ri1", "Phi-3.5 8K 32-Head MHA (d=96) · mha_res_int8_ri1"),
+        ("real_gqa_qwen25_7b_8k", "gqa_drop_int8", "Qwen2.5-7B 8K GQA · gqa_drop_int8"),
+        ("real_gqa_qwen25_7b_8k", "gqa_res_int8", "Qwen2.5-7B 8K GQA · gqa_res_int8 (fused+.mbox)"),
+        ("real_gqa_qwen25_7b_8k", "gqa_res_wht4", "Qwen2.5-7B 8K GQA · gqa_res_wht4 (fused+.mbox)"),
+        ("real_gqa_qwen25_7b_8k", "gqa_res_wht3", "Qwen2.5-7B 8K GQA · gqa_res_wht3 (fused+.mbox)"),
+        ("real_gqa_qwen25_7b_8k", "gqa_drop_int8_ri1", "Qwen2.5-7B 8K GQA · gqa_drop_int8_ri1"),
+        ("real_gqa_qwen25_7b_8k", "gqa_res_int8_ri1", "Qwen2.5-7B 8K GQA · gqa_res_int8_ri1"),
+    )
+    cols = ("arm", "ri", "cos", "kl", "mae", "ppl", "top1", "gpu", "host", "nvme", "tok_s")
+    for ri, (sec, key, label) in enumerate(specs):
+        a = v80[sec]["arms"][key]
+        exp = [
+            label,
+            f"{int(a['refresh_interval'])}",
+            f"{float(a['mean_logit_cosine']):.6f}",
+            f"{float(a['mean_kl_divergence']):.6f}",
+            f"{float(a['mean_logit_mae']):.4f}",
+            f"{float(a['ppl']):.4f}",
+            str(a["top1_match_vs_stock"]),
+            f"{float(a['gpu_kv_mib']):.2f}",
+            f"{float(a['host_l4_mib']):.2f}",
+            f"{float(a['nvme_blk_mib']):,.2f} / {float(a['nvme_mbox_mib']):,.2f} / {float(a['nvme_total_mib']):,.2f}",
+            f"{float(a['decode_tok_s']):.2f}",
+        ]
+        for ci, e in enumerate(exp):
+            _expect_exact(check, f"V080_T0.{key}.{cols[ci]}", t.rows[ri][ci], e)
+
+
 def _verify_table_v070_mlx_multimodel(check: CheckFn, t: MarkdownTable, v70: dict) -> None:
     headers = [
         "Model & arm (100% unique dense code, 32 eval tok)",
@@ -1548,6 +1604,7 @@ def verify_all(repo_root: Path) -> list[str]:
         if not cond:
             errors.append(msg)
 
+    v80_fm = _load(reports, "v080_fused_flash_mbox_receipt.json")
     v70_mm = _load(reports, "v070_frontier_multimodel_receipt.json")
     v60_dc = _load(reports, "v060_certified_eps_wht_dense_code_qwen25_7b_16k.json")
     v51_lg = _load(reports, "phase12_v051_qwen4_long_gen_io_receipt.json")
@@ -1819,6 +1876,42 @@ def verify_all(repo_root: Path) -> list[str]:
         "v0.5.0 tier_pareto ram_first_full ram_archive_capacity_mib exceeds host_ram_budget_mib",
     )
 
+    # v0.8.0 fused FlashDecode + disk .mbox + RoPE-invariant MLA receipt checks
+    check(int(v80_fm.get("corpus", {}).get("wraps", -1)) == 0, "v0.8.0 receipt corpus.wraps != 0")
+    check(
+        float(v80_fm.get("rotated_wht_max_err", 1.0)) < 1e-4,
+        "v0.8.0 receipt rotated_wht_max_err >= 1e-4",
+    )
+    for sec in ("real_mla_deepseek_v2_lite_16k", "real_mha_phi35_mini_8k", "real_gqa_qwen25_7b_8k"):
+        check(int(v80_fm[sec].get("corpus_wraps", -1)) == 0, f"v0.8.0 {sec}.corpus_wraps != 0")
+        for ak, av in v80_fm[sec]["arms"].items():
+            check(int(av.get("dropped_kv_tokens", -1)) == 0, f"v0.8.0 {sec}.{ak} dropped_kv_tokens != 0")
+    check(
+        float(v80_fm["real_mla_deepseek_v2_lite_16k"]["arms"]["mla_res_wht4_ri16"]["mean_kl_divergence"])
+        < float(v80_fm["real_mla_deepseek_v2_lite_16k"]["arms"]["mla_drop_wht4_ri16"]["mean_kl_divergence"]),
+        "v0.8.0 MLA ri=16 RoPE-invariant Gibbs did not reduce KL vs drop",
+    )
+    check(
+        float(v80_fm["real_mha_phi35_mini_8k"]["arms"]["mha_res_int8_ri1"]["mean_kl_divergence"])
+        < float(v80_fm["real_mha_phi35_mini_8k"]["arms"]["mha_drop_int8_ri1"]["mean_kl_divergence"]),
+        "v0.8.0 Phi-3.5 MHA ri=1 residual did not reduce KL vs drop",
+    )
+    check(
+        float(v80_fm["real_gqa_qwen25_7b_8k"]["arms"]["gqa_res_int8_ri1"]["mean_kl_divergence"])
+        < float(v80_fm["real_gqa_qwen25_7b_8k"]["arms"]["gqa_drop_int8_ri1"]["mean_kl_divergence"]),
+        "v0.8.0 Qwen2.5-7B GQA ri=1 residual did not reduce KL vs drop",
+    )
+    check(
+        float(v80_fm["real_gqa_qwen25_7b_8k"]["arms"]["gqa_res_int8"]["host_l4_mib"]) < 1.0
+        and float(v80_fm["real_gqa_qwen25_7b_8k"]["arms"]["gqa_res_int8"]["nvme_mbox_mib"]) > 20.0,
+        "v0.8.0 Qwen2.5-7B disk .mbox failed Host RAM reduction check",
+    )
+    check(
+        float(v80_fm["real_mha_phi35_mini_8k"]["arms"]["mha_res_int8"]["host_l4_mib"]) < 5.0
+        and float(v80_fm["real_mha_phi35_mini_8k"]["arms"]["mha_res_int8"]["nvme_mbox_mib"]) > 150.0,
+        "v0.8.0 Phi-3.5 disk .mbox failed Host RAM reduction check",
+    )
+
     # v0.7.0 4-architecture frontier receipt checks
     check(int(v70_mm.get("corpus", {}).get("wraps", -1)) == 0, "v0.7.0 receipt corpus.wraps != 0")
     t2b = v70_mm.get("theorem2b", {})
@@ -1870,32 +1963,33 @@ def verify_all(repo_root: Path) -> list[str]:
         "v0.6.0 live attach value_residual=True did not reduce KL vs False",
     )
 
-    # 2. Exact structural & cell-by-cell validation for all 22 benchmark tables
+    # 2. Exact structural & cell-by-cell validation for all 23 benchmark tables
     tables = parse_markdown_tables(readme)
     check(len(tables) == _EXPECTED_TABLE_COUNT, f"Expected {_EXPECTED_TABLE_COUNT} README benchmark tables, found {len(tables)}")
     if len(tables) == _EXPECTED_TABLE_COUNT:
-        _verify_table_v070_mlx_multimodel(check, tables[0], v70_mm)
-        _verify_table_v070_torch_scale(check, tables[1], v70_mm)
-        _verify_table_v070_torch_hf_live(check, tables[2], v70_mm)
-        _verify_table_v060_dense_code(check, tables[3], v60_dc)
-        _verify_table_v051_long_gen(check, tables[4], v51_lg)
-        _verify_table_v050_layerwise(check, tables[5], v5_lw)
-        _verify_table_v050_tier_pareto(check, tables[6], v5_tp)
-        _verify_table_v050_hf_mps(check, tables[7], v5_hf)
-        _verify_table_v040_sbox(check, tables[8], sb)
-        _verify_table_v040_crypto(check, tables[9], vc, zc, v3_mm, v4_mm)
-        _verify_table_v040_dense(check, tables[10], dn)
-        _verify_table1_qwen4_1m(check, tables[11], stock_1m, hkv_1m, v3)
-        _verify_table2_v030_decode_ab(check, tables[12], v3)
-        _verify_table_qwen4_kl(check, tables[13], p9)
-        _verify_table_coding_agent(check, tables[14], ca)
-        _verify_table4_mla(check, tables[15], mla)
-        _verify_table_gpu_mla(check, tables[16], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
-        _verify_table5_offload(check, tables[17], p9)
-        _verify_table6_qwen3(check, tables[18], q3, p9)
-        _verify_table7_gqa(check, tables[19], l8, q7)
-        _verify_table8_antisat(check, tables[20], anti, nvme500)
-        _verify_table9_longbench(check, tables[21], l8)
+        _verify_table_v080_fused(check, tables[0], v80_fm)
+        _verify_table_v070_mlx_multimodel(check, tables[1], v70_mm)
+        _verify_table_v070_torch_scale(check, tables[2], v70_mm)
+        _verify_table_v070_torch_hf_live(check, tables[3], v70_mm)
+        _verify_table_v060_dense_code(check, tables[4], v60_dc)
+        _verify_table_v051_long_gen(check, tables[5], v51_lg)
+        _verify_table_v050_layerwise(check, tables[6], v5_lw)
+        _verify_table_v050_tier_pareto(check, tables[7], v5_tp)
+        _verify_table_v050_hf_mps(check, tables[8], v5_hf)
+        _verify_table_v040_sbox(check, tables[9], sb)
+        _verify_table_v040_crypto(check, tables[10], vc, zc, v3_mm, v4_mm)
+        _verify_table_v040_dense(check, tables[11], dn)
+        _verify_table1_qwen4_1m(check, tables[12], stock_1m, hkv_1m, v3)
+        _verify_table2_v030_decode_ab(check, tables[13], v3)
+        _verify_table_qwen4_kl(check, tables[14], p9)
+        _verify_table_coding_agent(check, tables[15], ca)
+        _verify_table4_mla(check, tables[16], mla)
+        _verify_table_gpu_mla(check, tables[17], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
+        _verify_table5_offload(check, tables[18], p9)
+        _verify_table6_qwen3(check, tables[19], q3, p9)
+        _verify_table7_gqa(check, tables[20], l8, q7)
+        _verify_table8_antisat(check, tables[21], anti, nvme500)
+        _verify_table9_longbench(check, tables[22], l8)
 
     # 3. Exact unique validation for receipt-backed prose bullets
     _verify_prose_bullets(check, readme, reports, v5_lw, v5_tp, mla, q3, l8, p9, sk, qb, t4_32_mla)
@@ -1993,6 +2087,7 @@ def verify_all(repo_root: Path) -> list[str]:
         "reports/phase11_v040_torch_mla_sbox_receipt.json",
         "reports/phase11_v040_dense_quality_receipt.json",
         "reports/phase11_v040_multiturn_soak_receipt.json",
+        "reports/v080_fused_flash_mbox_receipt.json",
         "reports/v070_frontier_multimodel_receipt.json",
         "reports/v060_certified_eps_wht_dense_code_qwen25_7b_16k.json",
         "reports/phase11_v040_clustered_qbox_receipt.json",

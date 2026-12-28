@@ -14,6 +14,7 @@ Supports:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import math
 from pathlib import Path
@@ -34,6 +35,15 @@ from palimpsest.mlx_x0.l4_archive import GroupL4Archive, L4Config, select_l4_gro
 
 NovMode = Literal["kept", "sm_lev", "reservoir", "none"]
 SlotSpec = Union[list[int], list[list[int]]]
+
+_L4_RES_EXECUTOR: Optional[ThreadPoolExecutor] = None
+
+
+def _get_l4_res_executor() -> ThreadPoolExecutor:
+    global _L4_RES_EXECUTOR
+    if _L4_RES_EXECUTOR is None:
+        _L4_RES_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="hkv_mbox")
+    return _L4_RES_EXECUTOR
 
 
 @dataclass
@@ -492,6 +502,10 @@ class X0LayerState:
         self._l4_cache = None
         self._l4_cache_pos_sets: list[set[int]] = [set() for _ in range(n_kv)]
         self._l4_cache_age: int = 0
+        # v0.8.0: GPU-resident Gibbs variational residual working set (O(H*D) = tiny registers, refreshed every ri steps)
+        self._l4_res_k: Optional[mx.array] = None         # (H, D) float32
+        self._l4_res_v: Optional[mx.array] = None         # (H, D) float32
+        self._l4_res_log_neff: Optional[mx.array] = None  # (H,) float32
 
         # L3: recurrent delta states (stored in delta_state_dtype; Metal kernel computes fp32 in registers)
         self.use_delta = bool(cfg.use_delta and params.delta_scale > 0.0)
@@ -566,10 +580,22 @@ class X0LayerState:
         self.t = 0
 
     def working_set_bytes(self) -> int:
-        """Exact GPU VRAM bytes currently held by the paged-in L4 decode working set (`_l4_cache`)."""
-        if self._l4_cache is None:
-            return 0
-        return int(sum(int(arr.nbytes) for arr in self._l4_cache if arr is not None))
+        """Exact GPU VRAM bytes currently held by the paged-in L4 decode working set (`_l4_cache` + Gibbs residual)."""
+        total = 0
+        if self._l4_cache is not None:
+            total += sum(int(arr.nbytes) for arr in self._l4_cache if arr is not None)
+        for arr in (self._l4_res_k, self._l4_res_v, self._l4_res_log_neff):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return int(total)
+
+    def _clear_l4_cache(self) -> None:
+        self._l4_cache = None
+        self._l4_cache_pos_sets = [set() for _ in range(self.n_kv)]
+        self._l4_cache_age = 0
+        self._l4_res_k = None
+        self._l4_res_v = None
+        self._l4_res_log_neff = None
 
     def base_state_bytes(self) -> int:
         """Exact honest byte count of every fixed persistent state tensor (excluding transient `_l4_cache`)."""
@@ -733,6 +759,7 @@ class X0LayerState:
         self,
         q_rot: mx.array,  # (H, C_q, D)
         top_tokens: int,
+        q_np: Optional[np.ndarray] = None,
     ) -> Optional[tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]]:
         """Demand-page top L4 cold tokens for active retrieval groups, packed for Metal FlashDecode."""
         if not self.has_l4:
@@ -741,7 +768,8 @@ class X0LayerState:
         any_toks = any(a is not None and a.n_tokens() > 0 for a in self.l4_archives)
         if not any_toks:
             return None
-        q_np = np.array(q_rot.astype(mx.float32))
+        if q_np is None:
+            q_np = np.array(q_rot.astype(mx.float32))
         l4_cfg = self.cfg.l4_cfg
         elo = int(l4_cfg.expand_lo) if l4_cfg is not None else 0
         ehi = int(l4_cfg.expand_hi) if l4_cfg is not None else 0
@@ -776,6 +804,63 @@ class X0LayerState:
             mx.array(np.concatenate(vs_l, axis=0)),
             mx.array(np.concatenate(pos_l, axis=0)),
             mx.array(offs, dtype=mx.int32),
+        )
+
+    def _compute_l4_residual_packed(
+        self,
+        q_rot: mx.array,  # (H, 1, D)
+        dedupe_cut: int,
+        attn_scale: float,
+        q_np: Optional[np.ndarray] = None,
+    ) -> Optional[tuple[mx.array, mx.array, mx.array, mx.array]]:
+        """Compute per-head `(res_k, res_v, res_log_z_t0, res_log_neff)` for Fused Metal FlashDecode."""
+        if not self.has_l4:
+            return None
+        G, N_REP, H, D = self.n_kv, self.n_rep, self.n_q, self.d_h
+        if q_np is None:
+            q_np = np.array(q_rot.astype(mx.float32))  # (H, 1, D)
+        res_k = np.zeros((H, D), dtype=np.float32)
+        res_v = np.zeros((H, D), dtype=np.float32)
+        res_lz = np.full((H,), -np.inf, dtype=np.float32)
+        res_lneff = np.full((H,), -np.inf, dtype=np.float32)
+
+        def _eval_group(g: int) -> tuple[int, Optional[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]]:
+            arch = self.l4_archives[g]
+            if arch is None or arch.n_tokens() == 0:
+                return g, None
+            pos_s = self._l4_cache_pos_sets[g] if g < len(self._l4_cache_pos_sets) else None
+            fetched_p = np.fromiter(pos_s, dtype=np.int32, count=len(pos_s)) if pos_s else None
+            qg = q_np[g * N_REP : (g + 1) * N_REP]  # (N_REP, 1, D)
+            return g, arch.compute_pruned_tail_residual_gibbs(
+                qg,
+                fetched_p,
+                dedupe_cut=dedupe_cut,
+                attn_scale=attn_scale,
+            )
+
+        if G >= 8:
+            results = list(_get_l4_res_executor().map(_eval_group, range(G)))
+        else:
+            results = [_eval_group(g) for g in range(G)]
+
+        any_valid = False
+        for g, tup in results:
+            if tup is None:
+                continue
+            kg, vg, lzg, lneg = tup
+            hs = slice(g * N_REP, (g + 1) * N_REP)
+            res_k[hs] = kg[:, 0, :]
+            res_v[hs] = vg[:, 0, :]
+            res_lz[hs] = lzg[:, 0, 0]
+            res_lneff[hs] = lneg[:, 0, 0]
+            any_valid = True
+        if not any_valid:
+            return None
+        return (
+            mx.array(res_k, dtype=mx.float32),
+            mx.array(res_v, dtype=mx.float32),
+            mx.array(res_lz, dtype=mx.float32),
+            mx.array(res_lneff, dtype=mx.float32),
         )
 
     def _compute_novelty(self, k_raw: mx.array) -> mx.array:
@@ -913,11 +998,11 @@ class X0LayerState:
         use_sharp = self.cfg.use_sharp and (p.eta is not None)
 
         use_val_res = bool(self.has_l4 and self.cfg.l4_cfg is not None and getattr(self.cfg.l4_cfg, "value_residual", False))
-        # FAST PATH: Single-dispatch Fused Metal int8 FlashDecoding on C==1 (bypassed when a custom mask or value_residual is active)!
+        # FAST PATH (v0.8.0): Single-dispatch Fused Metal int8 FlashDecoding on C==1 INCLUDING
+        # native 1-slot Zero-Drop Value Moment Residual + Gibbs Variational Calibration!
         can_flash = (
             C == 1
             and custom_mask is None
-            and not use_val_res
             and self.cfg.use_flash_decode
             and self.l2_bits == 8
             and self.sdtype == mx.bfloat16
@@ -930,13 +1015,43 @@ class X0LayerState:
         if can_flash:
             dedupe_cut_int = max(0, t0 - n_rg - n_med)
             self._ensure_l2_packed()
+            res_v_in: Optional[mx.array] = None
+            res_lz_in: Optional[mx.array] = None
             if self.has_l4 and self.cfg.l4_cfg is not None:
                 ref_int = max(1, int(self.cfg.l4_cfg.refresh_interval))
+                did_refresh = False
+                q_np_shared: Optional[np.ndarray] = None
                 if self._l4_cache is None or self._l4_cache_age >= ref_int:
-                    self._l4_cache = self._query_l4_packed(q_rot, top_tokens=self.cfg.l4_cfg.effective_top_tokens())
+                    q_np_shared = np.array(q_rot.astype(mx.float32))
+                    self._l4_cache = self._query_l4_packed(
+                        q_rot, top_tokens=self.cfg.l4_cfg.effective_top_tokens(), q_np=q_np_shared
+                    )
                     self._l4_cache_age = 0
+                    did_refresh = True
                 l4_pack = self._l4_cache
                 self._l4_cache_age += 1
+                if use_val_res:
+                    if did_refresh or self._l4_res_v is None:
+                        rtup = self._compute_l4_residual_packed(
+                            q_rot, dedupe_cut=dedupe_cut_int, attn_scale=attn_scale, q_np=q_np_shared
+                        )
+                        if rtup is not None:
+                            rk, rv, rlz, rlneff = rtup
+                            self._l4_res_k = rk
+                            self._l4_res_v = rv
+                            self._l4_res_log_neff = rlneff
+                            res_v_in = rv
+                            res_lz_in = rlz
+                        else:
+                            self._l4_res_k = None
+                            self._l4_res_v = None
+                            self._l4_res_log_neff = None
+                    elif self._l4_res_k is not None and self._l4_res_v is not None and self._l4_res_log_neff is not None:
+                        # Intermediate decode step between refreshes: 0 CPU syncs, 0 NVMe reads, 100% GPU Gibbs recalibration!
+                        q_f32 = q_rot[:, 0, :].astype(mx.float32)
+                        s_t = mx.sum(q_f32 * self._l4_res_k, axis=-1) * attn_scale
+                        res_v_in = self._l4_res_v
+                        res_lz_in = self._l4_res_log_neff + s_t
             else:
                 l4_pack = None
             l2_k_in = self._l2_k if self._l2_k is not None else mx.zeros((0, d), dtype=mx.int8)
@@ -963,6 +1078,8 @@ class X0LayerState:
                 l4_pos=l4_pack[4] if l4_pack is not None else None,
                 l4_off=l4_pack[5] if l4_pack is not None else None,
                 scale=attn_scale,
+                res_v=res_v_in,
+                res_log_z=res_lz_in,
             )
             chunk_hh = mx.zeros((G, 1), dtype=mx.float32)
         else:
@@ -1501,9 +1618,7 @@ class X0LayerState:
                                 np.concatenate(sp_p, axis=0) if len(sp_p) > 1 else sp_p[0],
                             )
                 if l4_invalidated:
-                    self._l4_cache = None
-                    self._l4_cache_pos_sets = [set() for _ in range(G)]
-                    self._l4_cache_age = 0
+                    self._clear_l4_cache()
 
             self.ring_k = comb_k[:, n_exit:, :]
             self.ring_v = comb_v[:, n_exit:, :]
@@ -1570,17 +1685,15 @@ class X0LayerState:
                         mx.array(offs, dtype=mx.int32),
                     )
                     self._l4_cache_age = 0
+                    self._l4_res_k = None
+                    self._l4_res_v = None
+                    self._l4_res_log_neff = None
                 else:
-                    self._l4_cache = None
-                    self._l4_cache_age = 0
+                    self._clear_l4_cache()
             else:
-                self._l4_cache = None
-                self._l4_cache_pos_sets = [set() for _ in range(G)]
-                self._l4_cache_age = 0
+                self._clear_l4_cache()
         elif C > 1 and not query_l4 and self._l4_cache is not None:
-            self._l4_cache = None
-            self._l4_cache_pos_sets = [set() for _ in range(G)]
-            self._l4_cache_age = 0
+            self._clear_l4_cache()
 
         if delta_out is not None:
             if self.cfg.delta_rel_cap > 0.0:
