@@ -117,3 +117,83 @@ def test_direct_io_runtime_fallback_preserves_size(tmp_path: Path, monkeypatch: 
             assert f.is_o_direct is False
 
     assert os.stat(p).st_size == len(data)
+
+
+def test_direct_io_buffer_pool_reuses_and_grows(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import horizonkv.direct_io as dio_mod
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("anonymous mmap O_DIRECT buffer pool is Linux-only")
+
+    # Reset thread-local buffer on current thread so allocation counts are deterministic
+    prev_buf = getattr(dio_mod._TLS_ODIRECT, "buf", None)
+    if prev_buf is not None and not getattr(prev_buf, "closed", False):
+        prev_buf.close()
+    dio_mod._TLS_ODIRECT.buf = None
+    dio_mod._TLS_ODIRECT.cap = 0
+    dio_mod._TLS_ODIRECT.in_use = False
+
+    alloc_sizes: list[int] = []
+    orig_alloc = dio_mod._alloc_aligned
+
+    def _counting_alloc(sz: int):
+        alloc_sizes.append(sz)
+        return orig_alloc(sz)
+
+    monkeypatch.setattr(dio_mod, "_alloc_aligned", _counting_alloc)
+
+    # Multiple borrows within 256 KiB allocate once and reuse the exact same mmap object
+    with dio_mod._borrow_aligned(4096, pooled=True) as b1:
+        id1 = id(b1)
+        assert len(b1) >= 256 * 1024
+    with dio_mod._borrow_aligned(132 * 1024, pooled=True) as b2:
+        assert id(b2) == id1
+    assert len(alloc_sizes) == 1
+
+    # Exceeding capacity grows geometrically once, then reuses again
+    with dio_mod._borrow_aligned(300 * 1024, pooled=True) as b3:
+        id3 = id(b3)
+        assert len(b3) >= 512 * 1024
+    with dio_mod._borrow_aligned(400 * 1024, pooled=True) as b4:
+        assert id(b4) == id3
+    assert len(alloc_sizes) == 2
+
+    # Re-entrant borrow must allocate an independent one-shot buffer without clobbering outer
+    with dio_mod._borrow_aligned(4096, pooled=True) as outer:
+        outer[:4] = b"OUTR"
+        with dio_mod._borrow_aligned(4096, pooled=True) as inner:
+            assert id(inner) != id(outer)
+            inner[:4] = b"INNR"
+        assert outer[:4] == b"OUTR"
+    assert len(alloc_sizes) == 3
+
+    # pooled=False bypasses the pool and closes after exit
+    with dio_mod._borrow_aligned(8192, pooled=False) as unpooled:
+        assert id(unpooled) != id3
+    assert unpooled.closed
+    assert len(alloc_sizes) == 4
+
+
+def test_direct_io_concurrent_pooled_reads_match_payload(tmp_path: Path) -> None:
+    import concurrent.futures
+
+    p = tmp_path / "concurrent_pool.bin"
+    total_bytes = 512 * 1024
+    payload = bytes(((i * 73 + (i >> 8) * 19) & 0xFF) for i in range(total_bytes))
+
+    with DirectIOFile(p, truncate=True, use_o_direct=True, use_buffer_pool=True) as f:
+        assert f.pwrite(payload, 0) == total_bytes
+        f.fdatasync()
+
+        spans = [
+            ((k * 4099) % (total_bytes - 135168), sz)
+            for k, sz in enumerate([4096, 16384, 65536, 135168, 777, 131072] * 16)
+        ]
+
+        def _check(off: int, sz: int) -> bool:
+            return f.pread(sz, off) == payload[off : off + sz]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+            futs = [pool.submit(_check, off, sz) for off, sz in spans]
+            assert all(fut.result(timeout=15.0) for fut in futs)

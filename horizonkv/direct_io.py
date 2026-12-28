@@ -9,6 +9,7 @@ buffered I/O + ``POSIX_FADV_DONTNEED`` when ``O_DIRECT`` is unsupported.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import errno
 try:
     import fcntl
@@ -20,7 +21,7 @@ import sys
 import threading
 import uuid
 from pathlib import Path
-from typing import Optional, Sequence, Union
+from typing import Iterator, Optional, Sequence, Union
 
 __all__ = [
     "SECTOR_SIZE",
@@ -49,10 +50,58 @@ def _align_up(value: int, align: int = SECTOR_SIZE) -> int:
     return (value + align - 1) & ~(align - 1)
 
 
+_TLS_ODIRECT = threading.local()
+_TLS_ODIRECT_MAX_BYTES = 8 * 1024 * 1024  # Retain up to 8 MiB per thread
+
+
 def _alloc_aligned(size: int) -> mmap.mmap:
     """Allocate a 4 KiB page-aligned anonymous buffer suitable for O_DIRECT."""
     aligned = max(SECTOR_SIZE, _align_up(size))
     return mmap.mmap(-1, aligned, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+
+
+@contextlib.contextmanager
+def _borrow_aligned(size: int, *, pooled: bool = True) -> Iterator[mmap.mmap]:
+    """Borrow a 4 KiB-aligned anonymous mmap buffer from a per-thread pool.
+
+    Reusing a thread-local buffer eliminates per-call ``mmap``/``munmap``
+    syscalls, ``mmap_lock`` contention, page faults, and TLB shootdowns under
+    concurrent Linux ``O_DIRECT`` reads and writes. Oversized or re-entrant
+    borrows safely fall back to a one-shot allocation.
+    """
+    aligned = max(SECTOR_SIZE, _align_up(size))
+    if (not pooled) or aligned > _TLS_ODIRECT_MAX_BYTES or getattr(_TLS_ODIRECT, "in_use", False):
+        buf = _alloc_aligned(aligned)
+        try:
+            yield buf
+        finally:
+            buf.close()
+        return
+
+    buf: Optional[mmap.mmap] = getattr(_TLS_ODIRECT, "buf", None)
+    cap: int = getattr(_TLS_ODIRECT, "cap", 0)
+    if buf is None or getattr(buf, "closed", False) or cap < aligned:
+        if buf is not None and not getattr(buf, "closed", False):
+            try:
+                buf.close()
+            except Exception:
+                pass
+        # Grow geometrically (min 256 KiB) to amortize allocations across block sizes.
+        new_cap = max(aligned, 256 * 1024)
+        if new_cap <= _TLS_ODIRECT_MAX_BYTES:
+            p2 = SECTOR_SIZE
+            while p2 < new_cap and p2 < _TLS_ODIRECT_MAX_BYTES:
+                p2 <<= 1
+            new_cap = min(max(new_cap, p2), _TLS_ODIRECT_MAX_BYTES)
+        buf = _alloc_aligned(new_cap)
+        _TLS_ODIRECT.buf = buf
+        _TLS_ODIRECT.cap = new_cap
+
+    _TLS_ODIRECT.in_use = True
+    try:
+        yield buf
+    finally:
+        _TLS_ODIRECT.in_use = False
 
 
 def supports_o_direct(directory: Union[str, Path]) -> bool:
@@ -116,6 +165,7 @@ class DirectIOFile:
         read_only: bool = False,
         truncate: bool = False,
         use_o_direct: bool = True,
+        use_buffer_pool: bool = True,
         mode: int = 0o600,
     ) -> None:
         self.path = Path(path)
@@ -123,6 +173,7 @@ class DirectIOFile:
         self._mode = int(mode)
         self._fd: int = -1
         self._o_direct: bool = False
+        self._use_buffer_pool: bool = bool(use_buffer_pool)
         self._logical_size: int = 0
         self._write_lock = threading.Lock()
 
@@ -184,8 +235,7 @@ class DirectIOFile:
                 pass
 
     def _preadv_aligned_slice(self, aligned_off: int, aligned_len: int, lead: int, size: int) -> bytes:
-        buf = _alloc_aligned(aligned_len)
-        try:
+        with _borrow_aligned(aligned_len, pooled=self._use_buffer_pool) as buf:
             got = 0
             with memoryview(buf) as full_mv:
                 while got < aligned_len:
@@ -209,14 +259,11 @@ class DirectIOFile:
                         f"(got {max(0, got - lead)})"
                     )
                 return bytes(full_mv[lead : lead + size])
-        finally:
-            buf.close()
 
     def _preadv_aligned_raw(
         self, aligned_off: int, aligned_len: int, expected_existing: int
     ) -> bytearray:
-        buf = _alloc_aligned(aligned_len)
-        try:
+        with _borrow_aligned(aligned_len, pooled=self._use_buffer_pool) as buf:
             got = 0
             with memoryview(buf) as full_mv:
                 while got < aligned_len:
@@ -240,14 +287,11 @@ class DirectIOFile:
                         f"Short O_DIRECT RMW read: got {got} bytes < expected {expected_existing}",
                     )
                 return bytearray(full_mv[:got])
-        finally:
-            buf.close()
 
     def _pwritev_aligned(self, aligned_off: int, payload: memoryview) -> None:
         total = len(payload)
         assert aligned_off % SECTOR_SIZE == 0 and total % SECTOR_SIZE == 0
-        buf = _alloc_aligned(total)
-        try:
+        with _borrow_aligned(total, pooled=self._use_buffer_pool) as buf:
             buf[:total] = payload
             written = 0
             with memoryview(buf) as full_mv:
@@ -257,8 +301,6 @@ class DirectIOFile:
                     if n <= 0:
                         raise OSError(f"Short O_DIRECT pwritev at offset {aligned_off + written}")
                     written += n
-        finally:
-            buf.close()
 
     def _pread_buffered(self, size: int, offset: int, drop_cache: bool) -> bytes:
         if _IS_WINDOWS:
