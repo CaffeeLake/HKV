@@ -3624,7 +3624,7 @@ def test_prefill_qwen4_layerwise_l4_validation_and_dispatch(tmp_path: Path, monk
         close_qwen4_cache,
         prefill_qwen4_layerwise_l4,
     )
-    import horizonkv.attach as attach_mod
+    import horizonkv
 
     c = HorizonQwen4LayerCache(
         n_kv_heads=1,
@@ -3646,7 +3646,16 @@ def test_prefill_qwen4_layerwise_l4_validation_and_dispatch(tmp_path: Path, monk
             )
         c.offset = 0
 
-        # Dispatch from horizonkv.attach.prefill(..., mode="layerwise") reaches prefill_qwen4_layerwise_l4
+        # Non-empty linear cache must also be rejected
+        non_empty_lin = type("_Lin", (), {"offset": 4})()
+        with pytest.raises(ValueError, match="fresh empty caches"):
+            prefill_qwen4_layerwise_l4(
+                type("_M", (), {"layers": [object(), object()]})(),
+                mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+                [non_empty_lin, c],
+            )
+
+        # Dispatch from horizonkv.prefill(..., mode="layerwise") reaches prefill_qwen4_layerwise_l4
         called: dict[str, Any] = {}
 
         def _fake_q4_layerwise(model, ids, caches, *, q_chunk=1024, **kwargs):
@@ -3659,7 +3668,7 @@ def test_prefill_qwen4_layerwise_l4_validation_and_dispatch(tmp_path: Path, monk
             "palimpsest.mlx_x0.qwen4_hkv.prefill_qwen4_layerwise_l4",
             _fake_q4_layerwise,
         )
-        out = attach_mod.prefill(
+        out = horizonkv.prefill(
             object(),
             [10, 11, 12, 13],
             [c],
@@ -3669,7 +3678,7 @@ def test_prefill_qwen4_layerwise_l4_validation_and_dispatch(tmp_path: Path, monk
         mx.eval(out)
         assert out.shape == (1, 1, 8)
         assert called == {"shape": (1, 4), "q_chunk": 64, "n_caches": 1}
-        assert c.io_read_bytes == 0
+        assert c.l4_io_stats()["l4_read_bytes"] == 0
     finally:
         close_qwen4_cache([c])
 

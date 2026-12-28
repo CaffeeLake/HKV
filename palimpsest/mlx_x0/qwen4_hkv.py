@@ -4270,13 +4270,26 @@ def prefill_qwen4_layerwise_l4(
     if T <= 0:
         raise ValueError("prefill_qwen4_layerwise_l4 requires non-empty input_ids")
 
+    q_chunk = int(q_chunk)
+    archive_chunk_tokens = int(archive_chunk_tokens)
+    if q_chunk <= 0:
+        raise ValueError(f"q_chunk must be >= 1, got {q_chunk}")
+    if archive_chunk_tokens <= 0:
+        raise ValueError(f"archive_chunk_tokens must be >= 1, got {archive_chunk_tokens}")
+
     inner = model.model if hasattr(model, "model") else model
     layers = inner.layers
     if len(caches) != len(layers):
         raise ValueError(f"Expected {len(layers)} layer caches, got {len(caches)}")
     for c in caches:
-        if isinstance(c, HorizonQwen4LayerCache) and c.offset != 0:
-            raise ValueError("prefill_qwen4_layerwise_l4 requires fresh empty caches (offset == 0)")
+        if isinstance(c, HorizonQwen4LayerCache):
+            if c.offset != 0:
+                raise ValueError("prefill_qwen4_layerwise_l4 requires fresh empty caches (offset == 0)")
+        elif c is not None:
+            off = getattr(c, "offset", 0)
+            empty_fn = getattr(c, "empty", None)
+            if (isinstance(off, int) and off != 0) or (callable(empty_fn) and not empty_fn()):
+                raise ValueError("prefill_qwen4_layerwise_l4 requires fresh empty caches (offset == 0)")
 
     # Build initial hyper-connection hidden states: (1, T, hc * hidden_size)
     h_embed_chunks: list[mx.array] = []

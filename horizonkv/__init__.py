@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.8.1"
+__version__ = "0.8.2"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -183,7 +183,10 @@ try:
         prefill_mla_layerwise_l4,
         save_mla_session,
     )
-    from palimpsest.mlx_x0.qwen4_hkv import register_qwen4_mlx as register_qwen4
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        prefill_qwen4_layerwise_l4,
+        register_qwen4_mlx as register_qwen4,
+    )
     # Auto-register Qwen4 model aliases (qwen4_moe / qwen4_moe_text -> qwen4_exp) when mlx_lm is present
     # so the documented Python quickstart (`import horizonkv; from mlx_lm import load; load(...)`) works directly.
     try:
@@ -206,6 +209,7 @@ try:
         "save_mla_session",
         "load_mla_session",
         "prefill_mla_layerwise_l4",
+        "prefill_qwen4_layerwise_l4",
         "HorizonMLACache",
         "HorizonMLAAttention",
         "HorizonGQACache",

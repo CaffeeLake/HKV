@@ -2464,6 +2464,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
         for active in list(self._active_save_sessions.values()):
             active.session.close()
         self._active_save_sessions.clear()
+        self._inflight_prefill.clear()
         self._step_loaded_req_ids.clear()
         self._staged_layer_outputs.clear()
         self._completed_full_restore_stats.clear()
