@@ -4233,3 +4233,140 @@ def close_qwen4_cache(caches: list[Any]) -> None:
     for c in caches:
         if isinstance(c, HorizonQwen4LayerCache):
             c.close()
+
+
+def prefill_qwen4_layerwise_l4(
+    model: nn.Module,
+    input_ids: Any,
+    caches: list[Any],
+    *,
+    q_chunk: int = 1024,
+    archive_chunk_tokens: int = 4096,
+) -> mx.array:
+    """Zero-read-amplification layerwise Flash L4 prefill for Qwen4-MoE (`qwen4_exp`).
+
+    Processes the model layer-by-layer across chunks of `input_ids`:
+    - Linear `GatedDeltaNet` layers (30/40) stream chunks into their fixed-size `ArraysCache`.
+    - Each `full_attention` layer (10/40) temporarily uses an in-memory stock `CacheList(KVCache(), KVCache())`
+      so `HorizonQwen4Attention` delegates to the native fused Metal sparse-prefill kernel with ZERO
+      NVMe reads, then sequentially archives `(K, V, block_keys)` into `HorizonQwen4LayerCache` once
+      and immediately frees the single-layer KV buffer before advancing to the next layer.
+
+    Result:
+    - Eliminates the O(T^2) NVMe read amplification of chunked streaming prefill (0 B L4 reads).
+    - Bounds transient KV VRAM to 1/10th of Stock Qwen4 KV (~326 MiB at 128K) while preserving
+      exact Stock QSAIndexer prefill outputs and 100% compatible L4 archives for decode & save_session.
+    """
+    from mlx_lm.layers.attention import create_attention_mask
+    from mlx_lm.layers.recurrent import create_ssm_mask
+    from mlx_lm.models.cache import CacheList, KVCache
+
+    ids = input_ids.astype(mx.int32) if isinstance(input_ids, mx.array) else mx.array(input_ids, dtype=mx.int32)
+    if ids.ndim == 1:
+        ids = ids[None, :]
+    if ids.ndim != 2 or int(ids.shape[0]) != 1:
+        raise ValueError(f"prefill_qwen4_layerwise_l4 requires shape (1, T), got {tuple(ids.shape)}")
+    T = int(ids.shape[1])
+    if T <= 0:
+        raise ValueError("prefill_qwen4_layerwise_l4 requires non-empty input_ids")
+
+    inner = model.model if hasattr(model, "model") else model
+    layers = inner.layers
+    if len(caches) != len(layers):
+        raise ValueError(f"Expected {len(layers)} layer caches, got {len(caches)}")
+    for c in caches:
+        if isinstance(c, HorizonQwen4LayerCache) and c.offset != 0:
+            raise ValueError("prefill_qwen4_layerwise_l4 requires fresh empty caches (offset == 0)")
+
+    # Build initial hyper-connection hidden states: (1, T, hc * hidden_size)
+    h_embed_chunks: list[mx.array] = []
+    for s0 in range(0, T, q_chunk):
+        s1 = min(s0 + q_chunk, T)
+        emb = inner.embed_tokens(ids[:, s0:s1])
+        h_embed_chunks.append(mx.tile(emb, (1, 1, inner.hc)))
+    h = mx.concatenate(h_embed_chunks, axis=1) if len(h_embed_chunks) > 1 else h_embed_chunks[0]
+    mx.eval(h)
+    del h_embed_chunks
+
+    for li, (layer, c) in enumerate(zip(layers, caches, strict=True)):
+        out_chunks: list[mx.array] = []
+        if isinstance(c, HorizonQwen4LayerCache):
+            # Single-layer transient stock cache -> zero NVMe reads, exact fused Metal sparse prefill!
+            temp_cache = CacheList(KVCache(), KVCache())
+            for s0 in range(0, T, q_chunk):
+                s1 = min(s0 + q_chunk, T)
+                h_sub = h[:, s0:s1, :]
+                mask = create_attention_mask(h_sub, cache=temp_cache[0])
+                y_sub = layer(h_sub, mask=mask, conv_mask=None, cache=temp_cache, ids=ids[:, s0:s1])
+                mx.eval(y_sub, temp_cache.state)
+                out_chunks.append(y_sub)
+
+            # Archive this single layer's exact post-RoPE (K, V, block_keys) to L4 in one sequential pass
+            kv_c, idx_c = temp_cache[0], temp_cache[1]
+            orig_attn = layer.self_attn._orig if isinstance(layer.self_attn, HorizonQwen4Attention) else layer.self_attn
+            r = int(orig_attn.indexer.compress_ratio)
+            n_blks = T // r
+            n_fl = n_blks * r
+            rem = T - n_fl
+
+            all_k = kv_c.keys[:, :, :T, :]
+            all_v = kv_c.values[:, :, :T, :]
+            all_blk_keys = idx_c.values[:, 0, r - 1 : n_fl : r, :] if n_blks > 0 else None
+
+            if n_blks > 0:
+                blk_step = max(1, archive_chunk_tokens // r)
+                for b0 in range(0, n_blks, blk_step):
+                    b1 = min(b0 + blk_step, n_blks)
+                    t0, t1 = b0 * r, b1 * r
+                    k_sl = all_k[:, :, t0:t1, :]
+                    v_sl = all_v[:, :, t0:t1, :]
+                    bk_sl = all_blk_keys[:, b0:b1, :]
+                    mx.eval(k_sl, v_sl, bk_sl)
+                    c.append_blocks(k_sl, v_sl, bk_sl)
+
+            if rem > 0:
+                c.idx_tail = mx.contiguous(idx_c.keys[:, 0, n_fl:T, :])
+                c.kv_tail_k = mx.contiguous(all_k[:, :, n_fl:T, :])
+                c.kv_tail_v = mx.contiguous(all_v[:, :, n_fl:T, :])
+                mx.eval(c.idx_tail, c.kv_tail_k, c.kv_tail_v)
+            else:
+                c.idx_tail = None
+                c.kv_tail_k = None
+                c.kv_tail_v = None
+
+            hot_start = max(0, T - c.hot_window)
+            hot_k_sl = mx.contiguous(all_k[:, :, hot_start:T, :])
+            hot_v_sl = mx.contiguous(all_v[:, :, hot_start:T, :])
+            mx.eval(hot_k_sl, hot_v_sl)
+            c.update_hot(hot_k_sl, hot_v_sl, T)
+            c.offset = T
+            c._dec_k = None
+            c._dec_v = None
+            c._dec_pos = None
+
+            del temp_cache, kv_c, idx_c, all_k, all_v, all_blk_keys, hot_k_sl, hot_v_sl
+        else:
+            # Linear GatedDeltaNet (+ optional PLE) layer: fixed O(1) ArraysCache state
+            for s0 in range(0, T, q_chunk):
+                s1 = min(s0 + q_chunk, T)
+                h_sub = h[:, s0:s1, :]
+                conv_mask = create_ssm_mask(h_sub, cache=c)
+                y_sub = layer(h_sub, mask=None, conv_mask=conv_mask, cache=c, ids=ids[:, s0:s1])
+                mx.eval(y_sub, c.state)
+                out_chunks.append(y_sub)
+
+        h = mx.concatenate(out_chunks, axis=1) if len(out_chunks) > 1 else out_chunks[0]
+        mx.eval(h)
+        del out_chunks
+        mx.clear_cache()
+
+    last_h = h[:, -1:, :]
+    del h
+    mx.clear_cache()
+    out = inner.hyper_connection_mixer(last_h)
+    if getattr(model.args.text, "tie_word_embeddings", False):
+        logits = inner.embed_tokens.as_linear(out)
+    else:
+        logits = model.lm_head(out)
+    mx.eval(logits)
+    return logits

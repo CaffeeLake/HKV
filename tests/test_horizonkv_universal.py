@@ -3617,3 +3617,60 @@ def test_qwen4_session_preserves_custom_phases_and_legacy_fallback(tmp_path: Pat
             close_qwen4_cache(legacy)
 
 
+def test_prefill_qwen4_layerwise_l4_validation_and_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify Qwen4 layerwise prefill input guards and `attach.prefill(..., mode='layerwise')` dispatch."""
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        prefill_qwen4_layerwise_l4,
+    )
+    import horizonkv.attach as attach_mod
+
+    c = HorizonQwen4LayerCache(
+        n_kv_heads=1,
+        head_dim=16,
+        idx_dim=8,
+        compress_ratio=4,
+        disk_path=tmp_path / "L00",
+        hot_window=16,
+        refresh_interval=8,
+    )
+    try:
+        # Non-empty cache must be rejected by prefill_qwen4_layerwise_l4
+        c.offset = 16
+        with pytest.raises(ValueError, match="fresh empty caches"):
+            prefill_qwen4_layerwise_l4(
+                type("_M", (), {"layers": [object()]})(),
+                mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+                [c],
+            )
+        c.offset = 0
+
+        # Dispatch from horizonkv.attach.prefill(..., mode="layerwise") reaches prefill_qwen4_layerwise_l4
+        called: dict[str, Any] = {}
+
+        def _fake_q4_layerwise(model, ids, caches, *, q_chunk=1024, **kwargs):
+            called["shape"] = tuple(ids.shape)
+            called["q_chunk"] = q_chunk
+            called["n_caches"] = len(caches)
+            return mx.zeros((1, 1, 8), dtype=mx.float32)
+
+        monkeypatch.setattr(
+            "palimpsest.mlx_x0.qwen4_hkv.prefill_qwen4_layerwise_l4",
+            _fake_q4_layerwise,
+        )
+        out = attach_mod.prefill(
+            object(),
+            [10, 11, 12, 13],
+            [c],
+            mode="layerwise",
+            q_chunk=64,
+        )
+        mx.eval(out)
+        assert out.shape == (1, 1, 8)
+        assert called == {"shape": (1, 4), "q_chunk": 64, "n_caches": 1}
+        assert c.io_read_bytes == 0
+    finally:
+        close_qwen4_cache([c])
+
+
