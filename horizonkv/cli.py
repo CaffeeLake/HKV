@@ -980,6 +980,58 @@ def format_info() -> str:
     return "\n".join(lines)
 
 
+def _cmd_verify_handoff(args: argparse.Namespace) -> int:
+    import json
+    from horizonkv.handoff import compare_session_handoff, validate_session_handoff
+
+    try:
+        if args.reference is not None:
+            rep = compare_session_handoff(
+                args.session_dir,
+                args.reference,
+                expected_family=args.family,
+                expected_model_fingerprint=args.model_fingerprint,
+                hot_rtol=float(args.hot_rtol),
+                hot_atol=float(args.hot_atol),
+                strict=False,
+            )
+            if args.json:
+                print(json.dumps(rep, indent=2, sort_keys=True))
+            else:
+                status = "MATCH" if rep["exact_match"] else "MISMATCH"
+                print(
+                    f"[HorizonKV verify-handoff] {status} | family={rep['family']} "
+                    f"version={rep['format_version']} offset={rep['offset']} "
+                    f"cold_files={rep['cold_files_compared']} cold_bytes={rep['cold_bytes_compared']} "
+                    f"hot_max_abs_diff={rep['hot_max_abs_diff']:.6g}"
+                )
+                for m in rep["mismatches"]:
+                    print(f"  - {m}", file=sys.stderr)
+            return 0 if rep["exact_match"] else 1
+
+        rep = validate_session_handoff(
+            args.session_dir,
+            expected_family=args.family,
+            expected_model_fingerprint=args.model_fingerprint,
+        )
+        if args.json:
+            print(json.dumps(rep, indent=2, sort_keys=True))
+        else:
+            print(
+                f"[HorizonKV verify-handoff] VALID | family={rep['family']} "
+                f"version={rep['format_version']} layers={rep['num_layers']} offset={rep['offset']} "
+                f"files={rep['files_checked']} bytes={rep['total_payload_bytes']} "
+                f"model_hash={rep['model_hash'] or 'none'}"
+            )
+        return 0
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"valid": False, "error": str(exc)}, indent=2, sort_keys=True))
+        else:
+            print(f"[HorizonKV verify-handoff] INVALID: {exc}", file=sys.stderr)
+        return 1
+
+
 def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--nvme-dir",
@@ -1073,6 +1125,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_tf.add_argument("--bin", type=str, default="mlx_tf", help="TensorFold binary name or path (default: mlx_tf).")
     p_tf.add_argument("--nvme-dir", type=str, default=None, help="NVMe directory passed to `--horizon-kv`.")
 
+    # hkv verify-handoff
+    p_vh = sub.add_parser(
+        "verify-handoff",
+        help="Validate a HorizonKV session directory (and optionally compare bit-for-bit against a reference session).",
+    )
+    p_vh.add_argument("session_dir", type=str, help="Candidate session directory to validate.")
+    p_vh.add_argument(
+        "--reference",
+        type=str,
+        default=None,
+        help="Optional reference session directory written by HorizonKV for bit-for-bit handoff comparison.",
+    )
+    p_vh.add_argument(
+        "--family",
+        type=str,
+        default=None,
+        choices=("qwen4", "torch_mla", "mla", "gqa", "delta_softmax"),
+        help="Expected session family.",
+    )
+    p_vh.add_argument(
+        "--model-fingerprint",
+        type=str,
+        default=None,
+        help="Expected SHA-256 model fingerprint (64-char hex or sha256:<hex>).",
+    )
+    p_vh.add_argument("--hot-rtol", type=float, default=0.0, help="Optional relative tolerance for hot/recurrent state tensors (default: 0.0 bit-exact).")
+    p_vh.add_argument("--hot-atol", type=float, default=0.0, help="Optional absolute tolerance for hot/recurrent state tensors (default: 0.0 bit-exact).")
+    p_vh.add_argument("--json", action="store_true", help="Emit JSON report to stdout.")
+
     # hkv info
     sub.add_parser("info", help="Show HorizonKV version, MLX/Metal status, and supported engine adapters.")
 
@@ -1124,6 +1205,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.command == "info":
         print(format_info())
         return 0
+    if args.command == "verify-handoff":
+        return _cmd_verify_handoff(args)
     if args.command == "run":
         if not _require_mlx("run"):
             return 1

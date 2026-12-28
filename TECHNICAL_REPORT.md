@@ -475,4 +475,5 @@ python scripts/55_bench_v060_certified_eps_real.py --out reports/v060_certified_
 - Xiao et al. (2026). *OasisKV*. arXiv:2608.08097.
 - Zandieh et al. (2025). *QJL: 1-Bit Quantized JL Transform for KV Cache Quantization with Zero Overhead* and *TurboQuant*.
 - Zhang et al. (2023). *H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models*. NeurIPS 2023.
+- Zhang et al. (2026). *O(1) KV Cache / Query-Compiled Cache (QCC-Transformer)*. alphaXiv:2612.qcc (`https://github.com/Marchematics/qcc-transformer`). Concurrent training-free bounded-VRAM KV system focusing on output-aware mid-generation lookahead, lexical anchors, and RoPE-remapped prefix replay, orthogonal to HorizonKV's query-aware tiered RAM/NVMe storage, Zero-Drop Value Moment Residuals, WHT/QJL codecs, and Theorem 2b certificates.
 - Zheng et al. (2024). *SGLang: Efficient Execution of Structured Language Model Programs (RadixAttention)*. NeurIPS 2024.

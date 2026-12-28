@@ -419,3 +419,165 @@ def test_gqa_and_delta_softmax_model_fingerprint_roundtrip(tmp_path: Path) -> No
             horizonkv.load_session(ddir, expected_model_fingerprint=fp_bad)
     finally:
         dc.close()
+
+
+def test_compare_session_handoff_torch_mla_and_cli(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from horizonkv.cli import main as cli_main
+    from horizonkv.handoff import compare_session_handoff
+    from horizonkv.torch_mla import TorchHorizonMLACache
+
+    torch.manual_seed(830)
+    c_in = torch.randn((44, 16), dtype=torch.float32)
+    pe_in = torch.randn((44, 8), dtype=torch.float32)
+    fp = compute_model_fingerprint({"arch": "deepseek_v3", "kv_lora_rank": 16, "qk_rope_head_dim": 8})
+
+    dir_a = tmp_path / "mla_ref"
+    dir_b = tmp_path / "mla_cand"
+    for idx, out_dir in enumerate((dir_a, dir_b)):
+        c = TorchHorizonMLACache(
+            kv_lora_rank=16,
+            qk_rope_head_dim=8,
+            sink=4,
+            hot_window=8,
+            device="cpu",
+            dtype=torch.float32,
+            disk_path=tmp_path / f"live_{idx}",
+            box_block_size=8,
+            sbox_size=4,
+        )
+        try:
+            c.update(c_in.clone(), pe_in.clone())
+            c.save_session(out_dir, model_fingerprint=fp)
+        finally:
+            c.close()
+
+    rep = compare_session_handoff(
+        dir_b, dir_a, expected_family="torch_mla", expected_model_fingerprint=fp
+    )
+    assert rep["exact_match"] is True
+    assert rep["cold_files_compared"] >= 2
+    assert rep["hot_max_abs_diff"] == 0.0
+
+    # CLI verify-handoff (validate-only and reference comparison)
+    assert cli_main(["verify-handoff", str(dir_b), "--family", "torch_mla", "--model-fingerprint", fp["sha256"]]) == 0
+    assert cli_main(["verify-handoff", str(dir_b), "--reference", str(dir_a), "--json"]) == 0
+
+    # Corrupt 1 byte in a cold .mla.blk payload -> strict comparison and CLI must both reject
+    meta = json.loads((dir_b / "session_meta.json").read_text(encoding="utf-8"))
+    blk_p = dir_b / meta["layer"]["blk_file"]
+    raw = bytearray(blk_p.read_bytes())
+    raw[0] ^= 0x01
+    blk_p.write_bytes(bytes(raw))
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        compare_session_handoff(dir_b, dir_a, expected_family="torch_mla")
+    assert cli_main(["verify-handoff", str(dir_b), "--reference", str(dir_a)]) == 1
+
+
+def test_compare_session_handoff_qwen4_bit_exact_and_drift_detection(tmp_path: Path) -> None:
+    mx = pytest.importorskip("mlx.core")
+    from horizonkv.handoff import compare_session_handoff
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        save_qwen4_session,
+    )
+
+    mx.random.seed(831)
+    k_cold = mx.random.normal((1, 2, 16, 32)).astype(mx.bfloat16)
+    v_cold = mx.random.normal((1, 2, 16, 32)).astype(mx.bfloat16)
+    bk_cold = mx.random.normal((1, 4, 16)).astype(mx.float16)
+    k_hot = mx.random.normal((1, 2, 8, 32)).astype(mx.bfloat16)
+    v_hot = mx.random.normal((1, 2, 8, 32)).astype(mx.bfloat16)
+    fp_q4 = compute_model_fingerprint({"arch": "qwen4_exp", "head_dim": 32, "idx_dim": 16})
+
+    dir_ref = tmp_path / "q4_ref"
+    dir_cand = tmp_path / "q4_cand"
+    for idx, sdir in enumerate((dir_ref, dir_cand)):
+        c = HorizonQwen4LayerCache(
+            n_kv_heads=2,
+            head_dim=32,
+            idx_dim=16,
+            compress_ratio=4,
+            disk_path=tmp_path / f"q4_live_{idx}",
+            hot_window=8,
+            async_prefetch=False,
+        )
+        try:
+            c.append_blocks(k_cold, v_cold, bk_cold)
+            c.update_hot(k_hot, v_hot, 8)
+            c.offset = 24
+            save_qwen4_session([c], sdir, model_id="example/qwen4-tiny", model_fingerprint=fp_q4)
+        finally:
+            close_qwen4_cache([c])
+
+    rep = compare_session_handoff(
+        dir_cand, dir_ref, expected_family="qwen4", expected_model_fingerprint=fp_q4
+    )
+    assert rep["exact_match"] is True
+    assert rep["cold_files_compared"] == 3  # .kv, .idx, .sbox
+
+    # Flip 1 byte in .idx and confirm bit-exact comparison catches it
+    meta = json.loads((dir_cand / "meta.json").read_text(encoding="utf-8"))
+    idx_p = dir_cand / f"{meta['layers'][0]['rel_disk_prefix']}.idx"
+    raw = bytearray(idx_p.read_bytes())
+    raw[-1] ^= 0xFF
+    idx_p.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        compare_session_handoff(dir_cand, dir_ref, expected_family="qwen4")
+
+
+def test_native_c_header_matches_all_zig_exports() -> None:
+    """Every `pub export fn` in horizonkv/_native/*.zig must match horizonkv/_native/hkv_native.h."""
+    import re
+    import shutil
+    import subprocess
+
+    native_dir = Path(__file__).resolve().parent.parent / "horizonkv" / "_native"
+    header_path = native_dir / "hkv_native.h"
+    assert header_path.is_file(), f"Missing C ABI header: {header_path}"
+    header_text = header_path.read_text(encoding="utf-8")
+
+    # Parse all `pub export fn <name>(<params>)` across all .zig sources
+    zig_exports: dict[str, int] = {}
+    zig_fn_re = re.compile(r"pub\s+export\s+fn\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)", re.MULTILINE | re.DOTALL)
+    for zig_path in sorted(native_dir.glob("*.zig")):
+        src = zig_path.read_text(encoding="utf-8")
+        for m in zig_fn_re.finditer(src):
+            name = m.group(1)
+            params_raw = [p.strip() for p in m.group(2).split(",") if p.strip()]
+            zig_exports[name] = len(params_raw)
+
+    assert len(zig_exports) >= 20, f"Unexpectedly few Zig exports found: {zig_exports}"
+
+    # Parse C declarations in hkv_native.h
+    c_fn_re = re.compile(
+        r"^(?:int|ptrdiff_t|uint32_t|size_t|void)\s+(hkv_[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*;",
+        re.MULTILINE | re.DOTALL,
+    )
+    c_decls: dict[str, int] = {}
+    for m in c_fn_re.finditer(header_text):
+        name = m.group(1)
+        body = m.group(2).strip()
+        if body in ("", "void"):
+            c_decls[name] = 0
+        else:
+            c_decls[name] = len([p.strip() for p in body.split(",") if p.strip()])
+
+    assert set(c_decls.keys()) == set(zig_exports.keys()), (
+        f"Header/Zig export mismatch: missing_in_h={sorted(set(zig_exports) - set(c_decls))}, "
+        f"extra_in_h={sorted(set(c_decls) - set(zig_exports))}"
+    )
+    for name, z_argc in zig_exports.items():
+        assert c_decls[name] == z_argc, f"Arity mismatch for {name}: header={c_decls[name]} vs zig={z_argc}"
+
+    # Optional C99 syntax check when a host C compiler is available
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if cc is not None:
+        proc = subprocess.run(
+            [cc, "-x", "c", "-std=c99", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", str(header_path)],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"C99 header syntax check failed:\n{proc.stderr}"

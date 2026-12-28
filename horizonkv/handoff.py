@@ -636,6 +636,277 @@ def validate_session_handoff(
     }
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_session_files(sdir: Path, family: str, manifest: Mapping[str, Any]) -> tuple[Optional[str], list[tuple[str, str]]]:
+    """Return `(hot_rel_path, [(logical_key, rel_path), ...])` for deterministic cross-session comparison."""
+    cold: list[tuple[str, str]] = []
+    if family == "torch_mla":
+        hot_rel = str(manifest["hot_state_file"])
+        stype = manifest.get("session_type")
+        layers = [manifest["layer"]] if stype == "single_layer" else list(manifest.get("layers", []))
+        for idx, lm in enumerate(layers):
+            li = lm.get("layer_idx", idx)
+            for fk in ("blk_file", "box_file", "sbox_file"):
+                rel = lm.get(fk)
+                if rel is not None:
+                    cold.append((f"L{li}:{fk}", str(rel)))
+        return hot_rel, cold
+
+    if family == "qwen4":
+        encrypted = manifest.get("encryption") is not None
+        hot_rel = str(manifest.get("state_file", "state.npz.enc" if encrypted else "state.npz"))
+        for idx, lm in enumerate(manifest.get("layers", [])):
+            if not isinstance(lm, dict) or lm.get("type") != "hkv_full_attn":
+                continue
+            rel_prefix = lm.get("rel_disk_prefix")
+            if rel_prefix is None:
+                continue
+            li = lm.get("layer_idx", idx)
+            for ext in (".kv", ".idx", ".sbox"):
+                cold.append((f"L{li}{ext}", f"{rel_prefix}{ext}"))
+        return hot_rel, cold
+
+    hot_key = "state_file" if family == "mla" else "hot_state_file"
+    hot_raw = manifest.get(hot_key)
+    hot_rel = str(hot_raw) if isinstance(hot_raw, str) and hot_raw else None
+    for idx, lm in enumerate(manifest.get("layers", [])):
+        if not isinstance(lm, dict):
+            continue
+        li = lm.get("layer_idx", idx)
+        for fk in ("blk_file", "box_file", "sbox_file", "mbox_file"):
+            rel = lm.get(fk)
+            if isinstance(rel, str) and rel:
+                cold.append((f"L{li}:{fk}", rel))
+        groups = lm.get("groups")
+        if isinstance(groups, list):
+            for gi, gm in enumerate(groups):
+                if not isinstance(gm, dict):
+                    continue
+                for fk in ("blk_file", "box_file", "mbox_file"):
+                    rel = gm.get(fk)
+                    if isinstance(rel, str) and rel:
+                        cold.append((f"L{li}:G{gi}:{fk}", rel))
+    return hot_rel, cold
+
+
+def _compare_hot_state_files(
+    cand_path: Path,
+    ref_path: Path,
+    *,
+    encrypted: bool,
+    hot_rtol: float,
+    hot_atol: float,
+) -> tuple[bool, float, Optional[str]]:
+    """Compare hot/recurrent state containers bit-for-bit or within `(hot_rtol, hot_atol)`.
+
+    First checks raw-file SHA-256. If raw container bytes differ (e.g. zip timestamps in `.npz`
+    or pickle metadata in `.pt` written by two different engines), parses unencrypted `.npz`
+    or `.pt` containers and compares every tensor/value recursively.
+    """
+    cand_sha = _sha256_file(cand_path)
+    ref_sha = _sha256_file(ref_path)
+    if hmac.compare_digest(cand_sha, ref_sha):
+        return True, 0.0, None
+    if encrypted:
+        return False, float("inf"), f"Encrypted hot state SHA-256 differs ({cand_sha[:12]} vs {ref_sha[:12]})"
+
+    suffix = cand_path.suffix.lower()
+    if suffix == ".npz" and ref_path.suffix.lower() == ".npz":
+        import numpy as np
+
+        with np.load(cand_path, allow_pickle=False) as ca, np.load(ref_path, allow_pickle=False) as ra:
+            ck = sorted(ca.files)
+            rk = sorted(ra.files)
+            if ck != rk:
+                return False, float("inf"), f".npz keys differ: candidate={ck} vs reference={rk}"
+            max_diff = 0.0
+            for k in ck:
+                a, b = ca[k], ra[k]
+                if a.shape != b.shape or a.dtype != b.dtype:
+                    return False, float("inf"), f".npz array {k!r} shape/dtype mismatch: {a.shape}/{a.dtype} vs {b.shape}/{b.dtype}"
+                if np.array_equal(a, b, equal_nan=True):
+                    continue
+                if hot_rtol == 0.0 and hot_atol == 0.0:
+                    diff = float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0
+                    return False, diff, f".npz array {k!r} differs (max_abs_diff={diff:.6g})"
+                if not np.allclose(a, b, rtol=hot_rtol, atol=hot_atol, equal_nan=True):
+                    diff = float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))) if a.size else 0.0
+                    return False, diff, f".npz array {k!r} exceeded tolerance (max_abs_diff={diff:.6g})"
+                if a.size:
+                    max_diff = max(max_diff, float(np.max(np.abs(a.astype(np.float64) - b.astype(np.float64)))))
+            return True, max_diff, None
+
+    if suffix == ".pt" and ref_path.suffix.lower() == ".pt":
+        try:
+            import torch
+        except ImportError:
+            return False, float("inf"), f".pt raw SHA-256 differs ({cand_sha[:12]} vs {ref_sha[:12]}) and torch is unavailable"
+        ca_obj = torch.load(cand_path, map_location="cpu", weights_only=False)
+        ra_obj = torch.load(ref_path, map_location="cpu", weights_only=False)
+        max_diff = 0.0
+
+        def _cmp_obj(a: Any, b: Any, path_s: str) -> Optional[str]:
+            nonlocal max_diff
+            if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+                if a.shape != b.shape or a.dtype != b.dtype:
+                    return f"{path_s}: shape/dtype mismatch {tuple(a.shape)}/{a.dtype} vs {tuple(b.shape)}/{b.dtype}"
+                if torch.equal(a, b):
+                    return None
+                if a.numel() == 0:
+                    return None
+                diff = float((a.to(torch.float64) - b.to(torch.float64)).abs().max().item())
+                if hot_rtol == 0.0 and hot_atol == 0.0:
+                    return f"{path_s}: tensor differs (max_abs_diff={diff:.6g})"
+                if not torch.allclose(a.to(torch.float64), b.to(torch.float64), rtol=hot_rtol, atol=hot_atol):
+                    return f"{path_s}: tensor exceeded tolerance (max_abs_diff={diff:.6g})"
+                max_diff = max(max_diff, diff)
+                return None
+            if isinstance(a, dict) and isinstance(b, dict):
+                if sorted(a.keys()) != sorted(b.keys()):
+                    return f"{path_s}: dict keys differ ({sorted(a.keys())} vs {sorted(b.keys())})"
+                for k in sorted(a.keys()):
+                    err = _cmp_obj(a[k], b[k], f"{path_s}.{k}")
+                    if err is not None:
+                        return err
+                return None
+            if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+                if len(a) != len(b):
+                    return f"{path_s}: length mismatch ({len(a)} vs {len(b)})"
+                for i, (xa, xb) in enumerate(zip(a, b)):
+                    err = _cmp_obj(xa, xb, f"{path_s}[{i}]")
+                    if err is not None:
+                        return err
+                return None
+            if a != b:
+                return f"{path_s}: value mismatch ({a!r} vs {b!r})"
+            return None
+
+        err = _cmp_obj(ca_obj, ra_obj, "hot_state")
+        if err is not None:
+            return False, float("inf"), err
+        return True, max_diff, None
+
+    return False, float("inf"), f"Hot state raw SHA-256 differs ({cand_sha[:12]} vs {ref_sha[:12]})"
+
+
+def compare_session_handoff(
+    candidate_dir: Union[str, Path],
+    reference_dir: Union[str, Path],
+    *,
+    expected_family: Optional[str] = None,
+    expected_model_fingerprint: Optional[Union[str, Mapping[str, Any], Any]] = None,
+    hot_rtol: float = 0.0,
+    hot_atol: float = 0.0,
+    strict: bool = True,
+) -> dict[str, Any]:
+    """Compare a foreign-written HorizonKV session against a reference session (Issue #27).
+
+    Validates both directories with `validate_session_handoff()`, then checks exact parity of:
+      1. `family`, `format_version`, `offset`, `layer_schema`, `model_hash`, and `encrypted`.
+      2. Every cold binary payload file (`.kv`, `.idx`, `.sbox`, `.mla.blk`, `.mla.box`, `.mla.sbox`,
+         `.blk`, `.box`, `.mbox`) byte-for-byte by SHA-256 digest.
+      3. Hot/recurrent state container (`state.npz` / `hot_state.pt`), bit-for-bit by default
+         (`hot_rtol=0.0, hot_atol=0.0`) or within optional tolerance.
+
+    When `strict=True` (default), raises `ValueError` on any mismatch; otherwise returns the
+    structured report with `exact_match=False` and `mismatches=[...]`.
+    """
+    cdir = Path(candidate_dir)
+    rdir = Path(reference_dir)
+    c_val = validate_session_handoff(
+        cdir,
+        expected_family=expected_family,
+        expected_model_fingerprint=expected_model_fingerprint,
+    )
+    r_val = validate_session_handoff(
+        rdir,
+        expected_family=expected_family,
+        expected_model_fingerprint=expected_model_fingerprint,
+    )
+
+    mismatches: list[str] = []
+    for field in ("family", "format_version", "num_layers", "offset", "model_hash", "encrypted", "layer_schema"):
+        if c_val[field] != r_val[field]:
+            mismatches.append(f"{field} mismatch: candidate={c_val[field]!r} vs reference={r_val[field]!r}")
+
+    c_manifest = json.loads((cdir / ("session_meta.json" if (cdir / "session_meta.json").is_file() else "meta.json")).read_text(encoding="utf-8"))
+    r_manifest = json.loads((rdir / ("session_meta.json" if (rdir / "session_meta.json").is_file() else "meta.json")).read_text(encoding="utf-8"))
+
+    c_hot, c_cold = _collect_session_files(cdir, c_val["family"], c_manifest)
+    r_hot, r_cold = _collect_session_files(rdir, r_val["family"], r_manifest)
+
+    c_cold_map = dict(c_cold)
+    r_cold_map = dict(r_cold)
+    if sorted(c_cold_map.keys()) != sorted(r_cold_map.keys()):
+        mismatches.append(
+            f"Cold payload file set differs: candidate={sorted(c_cold_map.keys())} vs reference={sorted(r_cold_map.keys())}"
+        )
+
+    cold_files_compared = 0
+    cold_bytes_compared = 0
+    for key in sorted(set(c_cold_map.keys()) & set(r_cold_map.keys())):
+        cp = _resolve_strict_relpath(cdir, c_cold_map[key])
+        rp = _resolve_strict_relpath(rdir, r_cold_map[key])
+        csz = cp.stat().st_size
+        rsz = rp.stat().st_size
+        cold_files_compared += 1
+        cold_bytes_compared += csz
+        if csz != rsz:
+            mismatches.append(f"Cold file {key} size mismatch: candidate={csz} B vs reference={rsz} B")
+            continue
+        csha = _sha256_file(cp)
+        rsha = _sha256_file(rp)
+        if not hmac.compare_digest(csha, rsha):
+            mismatches.append(f"Cold file {key} SHA-256 mismatch: candidate={csha[:16]} vs reference={rsha[:16]}")
+
+    hot_max_abs_diff = 0.0
+    if (c_hot is None) != (r_hot is None):
+        mismatches.append(f"Hot state presence mismatch: candidate={c_hot!r} vs reference={r_hot!r}")
+    elif c_hot is not None and r_hot is not None:
+        chp = _resolve_strict_relpath(cdir, c_hot)
+        rhp = _resolve_strict_relpath(rdir, r_hot)
+        ok_hot, hot_max_abs_diff, hot_err = _compare_hot_state_files(
+            chp,
+            rhp,
+            encrypted=bool(c_val["encrypted"] or r_val["encrypted"]),
+            hot_rtol=float(hot_rtol),
+            hot_atol=float(hot_atol),
+        )
+        if not ok_hot and hot_err is not None:
+            mismatches.append(hot_err)
+
+    exact_match = len(mismatches) == 0
+    report = {
+        "exact_match": exact_match,
+        "family": c_val["family"],
+        "format_version": c_val["format_version"],
+        "offset": c_val["offset"],
+        "model_hash": c_val["model_hash"],
+        "cold_files_compared": cold_files_compared,
+        "cold_bytes_compared": cold_bytes_compared,
+        "hot_max_abs_diff": hot_max_abs_diff,
+        "mismatches": mismatches,
+        "candidate": c_val,
+        "reference": r_val,
+    }
+    if strict and not exact_match:
+        raise ValueError(
+            f"Session handoff comparison failed between {cdir} and {rdir}:\n  - "
+            + "\n  - ".join(mismatches)
+        )
+    return report
+
+
 __all__ = [
     "compute_model_fingerprint",
     "normalize_model_fingerprint",
@@ -643,4 +914,5 @@ __all__ = [
     "compute_layer_schema_hash",
     "require_session_model_fingerprint",
     "validate_session_handoff",
+    "compare_session_handoff",
 ]

@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.8.2"
+__version__ = "0.8.3"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -29,6 +29,7 @@ from horizonkv.eps_attention import (
     score_moment_boxes,
 )
 from horizonkv.handoff import (
+    compare_session_handoff,
     compute_layer_schema_hash,
     compute_model_fingerprint,
     model_fingerprint_bytes32,
@@ -133,6 +134,7 @@ __all__: list[str] = [
     "compute_layer_schema_hash",
     "require_session_model_fingerprint",
     "validate_session_handoff",
+    "compare_session_handoff",
     "RadixColdStore",
     "RadixNodePin",
     "RadixNodeRecord",
