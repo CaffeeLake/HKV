@@ -2234,6 +2234,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
         self._matched_sessions: dict[str, tuple[SessionEntry, int, int]] = {}
         self._pending_loads: dict[str, RequestLoadSpec] = {}
         self._pending_saves: dict[str, RequestSaveSpec] = {}
+        self._inflight_prefill: dict[str, dict[str, Any]] = {}
 
         # Worker-side state
         self._loaded_sessions: dict[str, TorchHorizonMLASession] = {}
@@ -2440,6 +2441,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
         if finished_req_ids:
             for raw_id in finished_req_ids:
                 req_id = _extract_request_id(raw_id) if not isinstance(raw_id, str) else raw_id
+                self._inflight_prefill.pop(req_id, None)
                 self.release_session(req_id)
                 active = self._active_save_sessions.pop(req_id, None)
                 if active is not None:
@@ -2687,6 +2689,16 @@ class HorizonKVConnector(KVConnectorBase_V1):
         insertion order, since worker-side batch ordering (`attn_metadata.req_ids`
         and `query_start_loc`) may differ from scheduler dict order.
         """
+        finished_ids = (
+            scheduler_output.get("finished_req_ids")
+            if isinstance(scheduler_output, dict)
+            else getattr(scheduler_output, "finished_req_ids", None)
+        )
+        if finished_ids and self._inflight_prefill:
+            for raw_fid in finished_ids:
+                fid = _extract_request_id(raw_fid) if not isinstance(raw_fid, str) else raw_fid
+                self._inflight_prefill.pop(fid, None)
+
         sched_nst = (
             scheduler_output.get("num_scheduled_tokens")
             if isinstance(scheduler_output, dict)
@@ -2761,6 +2773,18 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 nst = sched_counts[req_id]
             if not toks or req_id in loads or req_id in saves:
                 continue
+            # Real vLLM v1 chunked prefill: when this first step only schedules a partial
+            # prefix chunk (nct + nst < len(toks)), accumulate block_ids across chunks and
+            # trigger the atomic full-prefix save on the final prefill chunk.
+            if nst is not None and (nct + int(nst)) < len(toks) and blks:
+                self._inflight_prefill[req_id] = {
+                    "token_ids": list(toks),
+                    "block_ids": list(blks),
+                    "session_id": sid,
+                    "lora_id": req_lora,
+                    "mm_hash": req_mm,
+                }
+                continue
             saves[req_id] = self._make_save_spec(
                 req_id,
                 toks,
@@ -2773,6 +2797,51 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 lora_id=req_lora,
                 mm_hash=req_mm,
             )
+
+        # Advance multi-step chunked prefill requests tracked in scheduled_cached_reqs
+        cached_reqs = (
+            scheduler_output.get("scheduled_cached_reqs")
+            if isinstance(scheduler_output, dict)
+            else getattr(scheduler_output, "scheduled_cached_reqs", None)
+        )
+        if cached_reqs is not None and self._inflight_prefill:
+            c_req_ids = (
+                cached_reqs.get("req_ids")
+                if isinstance(cached_reqs, dict)
+                else getattr(cached_reqs, "req_ids", None)
+            ) or []
+            c_new_blks = (
+                cached_reqs.get("new_block_ids")
+                if isinstance(cached_reqs, dict)
+                else getattr(cached_reqs, "new_block_ids", None)
+            ) or []
+            c_nct_list = (
+                cached_reqs.get("num_computed_tokens")
+                if isinstance(cached_reqs, dict)
+                else getattr(cached_reqs, "num_computed_tokens", None)
+            ) or []
+            for idx, raw_rid in enumerate(c_req_ids):
+                rid = str(raw_rid)
+                state = self._inflight_prefill.get(rid)
+                if state is None:
+                    continue
+                if idx < len(c_new_blks) and c_new_blks[idx] is not None:
+                    state["block_ids"].extend(_extract_block_ids(c_new_blks[idx]))
+                cur_nct = int(c_nct_list[idx]) if idx < len(c_nct_list) else 0
+                cur_nst = sched_counts.get(rid, 0)
+                if cur_nst > 0 and (cur_nct + cur_nst) >= len(state["token_ids"]):
+                    self._inflight_prefill.pop(rid, None)
+                    if rid not in loads and rid not in saves:
+                        saves[rid] = self._make_save_spec(
+                            rid,
+                            state["token_ids"],
+                            block_ids=list(state["block_ids"]),
+                            session_id=state["session_id"],
+                            num_computed_tokens=cur_nct,
+                            num_scheduled_tokens=cur_nst,
+                            lora_id=state["lora_id"],
+                            mm_hash=state["mm_hash"],
+                        )
 
     def _make_save_spec(
         self,
@@ -3796,6 +3865,14 @@ class HorizonKVConnector(KVConnectorBase_V1):
         if bound_saves:
             return list(bound_saves.values())
 
+        # In real vLLM v1, save_kv_layer() is invoked on every layer for every step,
+        # including decode steps and intermediate chunked-prefill steps whose bound
+        # HorizonConnectorMetadata intentionally has requests_to_save == {}.
+        if self.has_connector_metadata() and isinstance(
+            self._get_connector_metadata(), HorizonConnectorMetadata
+        ):
+            return []
+
         if len(self._active_save_sessions) == 1:
             return [next(iter(self._active_save_sessions.values())).spec]
 
@@ -4138,14 +4215,15 @@ class HorizonKVConnector(KVConnectorBase_V1):
         if eff_computed > 0:
             block_size = int(kv_3d.shape[1])
             full_len = 0
-            if slot_mapping is not None:
+            if spec.num_scheduled_tokens is not None and int(spec.num_scheduled_tokens) > 0:
+                full_len = eff_computed + int(spec.num_scheduled_tokens)
+                if spec.token_ids:
+                    full_len = min(full_len, len(spec.token_ids))
+            elif slot_mapping is not None:
                 sm_tail = _slice_slot_mapping()
                 n_sched = int(sm_tail.numel())
                 if n_sched > 0:
                     full_len = eff_computed + n_sched
-            elif spec.num_scheduled_tokens is not None:
-                if int(spec.num_scheduled_tokens) > 0:
-                    full_len = eff_computed + int(spec.num_scheduled_tokens)
             elif num_tokens > eff_computed:
                 full_len = num_tokens
 
