@@ -207,6 +207,7 @@ def attach(
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
     max_pages: Optional[int] = None,
     exact_select: bool = False,
+    value_residual: bool = False,
 ) -> nn.Module:
     """1-line universal HorizonKV bolt-on for any loaded MLX model.
 
@@ -287,6 +288,7 @@ def attach(
             "family": "qwen4",
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "value_residual": bool(value_residual),
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
             "encrypt_l4": eff_encrypt,
@@ -315,6 +317,7 @@ def attach(
             "family": "mla",
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "value_residual": bool(value_residual),
             "hot_window": int(hot_window),
             "refresh_interval": int(refresh_interval),
             "encrypt_l4": eff_encrypt,
@@ -343,6 +346,7 @@ def attach(
             "family": "delta_softmax",
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "value_residual": bool(value_residual),
             "max_pages": int(max_pages) if max_pages is not None else None,
             "refresh_interval": int(refresh_interval),
             "sector_align": bool(sector_align),
@@ -460,6 +464,7 @@ def attach(
                         sector_align=bool(sector_align),
                         inv_freq=inv_freq,
                         encrypt_l4=layer_enc,
+                        value_residual=bool(value_residual),
                         _session_cipher=gqa_sc if layer_enc else None,
                     )
                     hc._session_health = shared_health
@@ -483,6 +488,7 @@ def attach(
             "gated_q_proj": has_gated,
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
+            "value_residual": bool(value_residual),
             "hot_window": int(hot_window),
             "l2_slots": int(l2_slots),
             "l4_frac": float(l4_frac),

@@ -31,6 +31,8 @@ _LIB_PATH: Optional[Path] = None
 _NATIVE_DIR = Path(__file__).resolve().parent / "_native"
 _SRC_FILE = _NATIVE_DIR / "hkv_native.zig"
 _HAS_RADIX = False
+_HAS_WHT = False
+_HAS_EPS = False
 
 
 def _latest_src_mtime() -> float:
@@ -76,7 +78,7 @@ def _default_lib_paths() -> list[Path]:
     arch = platform.machine() or "unknown"
     return [
         _NATIVE_DIR / name,
-        Path.home() / ".cache" / "horizonkv" / f"zig_native_v054_{sys.platform}_{arch}" / name,
+        Path.home() / ".cache" / "horizonkv" / f"zig_native_v060_{sys.platform}_{arch}" / name,
     ]
 
 
@@ -96,7 +98,7 @@ def build_native(output_path: Optional[Path] = None, *, force: bool = False) -> 
             target = cand
         else:
             arch = platform.machine() or "unknown"
-            target = Path.home() / ".cache" / "horizonkv" / f"zig_native_v054_{sys.platform}_{arch}" / _lib_filename()
+            target = Path.home() / ".cache" / "horizonkv" / f"zig_native_v060_{sys.platform}_{arch}" / _lib_filename()
 
     if target.is_file() and not force:
         try:
@@ -289,9 +291,54 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.hkv_radix_score_xq_bounds.restype = ctypes.c_int
 
+    if hasattr(lib, "hkv_wht_abi_version"):
+        lib.hkv_wht_abi_version.argtypes = []
+        lib.hkv_wht_abi_version.restype = ctypes.c_int
+
+        lib.hkv_wht_rht_forward.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64]
+        lib.hkv_wht_rht_forward.restype = ctypes.c_int
+
+        lib.hkv_wht_rht_inverse.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64]
+        lib.hkv_wht_rht_inverse.restype = ctypes.c_int
+
+        lib.hkv_wht_quantize_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_int,
+            ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.hkv_wht_quantize_batch.restype = ctypes.c_int
+
+        lib.hkv_wht_dequantize_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        lib.hkv_wht_dequantize_batch.restype = ctypes.c_int
+
+        lib.hkv_wht_score_keys.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_uint64, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
+        ]
+        lib.hkv_wht_score_keys.restype = ctypes.c_int
+
+    if hasattr(lib, "hkv_eps_abi_version"):
+        lib.hkv_eps_abi_version.argtypes = []
+        lib.hkv_eps_abi_version.restype = ctypes.c_int
+
+        lib.hkv_eps_score_moment_boxes.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_double, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lib.hkv_eps_score_moment_boxes.restype = ctypes.c_int
+
+        lib.hkv_eps_accumulate_value_residual.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+        ]
+        lib.hkv_eps_accumulate_value_residual.restype = ctypes.c_int
+
 
 def _load_once() -> Optional[ctypes.CDLL]:
-    global _LIB, _LOADED, _HAS_AEAD, _HAS_SIMD, _HAS_RADIX, _LIB_PATH
+    global _LIB, _LOADED, _HAS_AEAD, _HAS_SIMD, _HAS_RADIX, _HAS_WHT, _HAS_EPS, _LIB_PATH
     if _LOADED:
         return _LIB
     with _LOCK:
@@ -324,11 +371,19 @@ def _load_once() -> Optional[ctypes.CDLL]:
                     _HAS_RADIX = bool(
                         hasattr(lib, "hkv_radix_abi_version") and int(lib.hkv_radix_abi_version()) >= 1
                     )
+                    _HAS_WHT = bool(
+                        hasattr(lib, "hkv_wht_abi_version") and int(lib.hkv_wht_abi_version()) >= 1
+                    )
+                    _HAS_EPS = bool(
+                        hasattr(lib, "hkv_eps_abi_version") and int(lib.hkv_eps_abi_version()) >= 1
+                    )
             except Exception:
                 _LIB = None
                 _HAS_AEAD = False
                 _HAS_SIMD = False
                 _HAS_RADIX = False
+                _HAS_WHT = False
+                _HAS_EPS = False
         _LOADED = True
         return _LIB
 
@@ -352,6 +407,10 @@ def native_info() -> dict[str, Any]:
         "aead": bool(_HAS_AEAD),
         "radix": bool(_HAS_RADIX),
         "radix_abi": int(lib.hkv_radix_abi_version()) if (lib is not None and _HAS_RADIX) else 0,
+        "wht": bool(_HAS_WHT),
+        "wht_abi": int(lib.hkv_wht_abi_version()) if (lib is not None and _HAS_WHT) else 0,
+        "eps": bool(_HAS_EPS),
+        "eps_abi": int(lib.hkv_eps_abi_version()) if (lib is not None and _HAS_EPS) else 0,
         "path": str(_LIB_PATH) if _LIB_PATH is not None else None,
     }
 
@@ -817,6 +876,226 @@ def native_radix_score_xq_bounds(
     return lo, hi
 
 
+def native_wht_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_WHT
+
+
+def native_eps_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_EPS
+
+
+def native_wht_rht(arr_f32: np.ndarray, seed: int, *, inverse: bool = False) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    out = np.array(arr_f32, dtype=np.float32, copy=True, order="C")
+    if out.ndim == 1:
+        n_rows, dim = 1, int(out.shape[0])
+    elif out.ndim == 2:
+        n_rows, dim = int(out.shape[0]), int(out.shape[1])
+    else:
+        return None
+    fn = lib.hkv_wht_rht_inverse if inverse else lib.hkv_wht_rht_forward
+    rc = int(fn(int(out.ctypes.data), n_rows, dim, int(seed) & 0xFFFFFFFFFFFFFFFF))
+    if rc != 0:
+        return None
+    return out
+
+
+def native_wht_quantize_batch(
+    in_f32: np.ndarray,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    qjl_seed: int = 0,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    arr = np.ascontiguousarray(in_f32, dtype=np.float32)
+    if arr.ndim != 2:
+        return None
+    n_rows, dim = int(arr.shape[0]), int(arr.shape[1])
+    if n_rows == 0:
+        return b""
+    payload_b = (dim * int(bits) + 7) // 8
+    rec_stride = 2 + payload_b + ((2 + dim // 8) if with_qjl else 0)
+    out = np.empty((n_rows * rec_stride,), dtype=np.uint8)
+    rc = int(
+        lib.hkv_wht_quantize_batch(
+            int(arr.ctypes.data),
+            n_rows,
+            dim,
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            int(qjl_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(out.ctypes.data),
+            int(out.nbytes),
+        )
+    )
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_wht_dequantize_batch(
+    raw_bytes: bytes | bytearray | memoryview | np.ndarray,
+    n_rows: int,
+    dim: int,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    invert_rht: bool = True,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    if n_rows == 0:
+        return np.empty((0, int(dim)), dtype=np.float32)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_bytes)
+    out = np.empty((int(n_rows), int(dim)), dtype=np.float32)
+    rc = int(
+        lib.hkv_wht_dequantize_batch(
+            ptr,
+            nlen,
+            int(n_rows),
+            int(dim),
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            1 if invert_rht else 0,
+            int(out.ctypes.data),
+        )
+    )
+    del keep
+    if rc != 0:
+        return None
+    return out
+
+
+def native_wht_score_keys(
+    q_in: np.ndarray,
+    raw_bytes: bytes | bytearray | memoryview | np.ndarray,
+    n_keys: int,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    qjl_seed: int = 0,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    q_c = np.ascontiguousarray(q_in, dtype=np.float32)
+    if q_c.ndim != 2:
+        return None
+    n_q, dim = int(q_c.shape[0]), int(q_c.shape[1])
+    if n_q == 0 or n_keys == 0:
+        return np.empty((n_q, int(n_keys)), dtype=np.float32)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_bytes)
+    out = np.empty((n_q, int(n_keys)), dtype=np.float32)
+    rc = int(
+        lib.hkv_wht_score_keys(
+            int(q_c.ctypes.data),
+            n_q,
+            dim,
+            ptr,
+            nlen,
+            int(n_keys),
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            int(qjl_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(out.ctypes.data),
+        )
+    )
+    del keep, q_c
+    if rc != 0:
+        return None
+    return out
+
+
+def native_eps_score_moment_boxes(
+    q: np.ndarray,
+    raw_boxes: bytes | bytearray | memoryview | np.ndarray,
+    rec_stride: int,
+    n_blocks: int,
+    attn_scale: float,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    lib = _load_once()
+    if lib is None or not _HAS_EPS:
+        return None
+    if n_blocks <= 0:
+        e = np.empty((0,), dtype=np.float64)
+        return e, e.copy(), e.copy()
+    q_c = np.ascontiguousarray(q, dtype=np.float32).reshape(-1)
+    dim = int(q_c.size)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_boxes)
+    if nlen < int(n_blocks) * int(rec_stride):
+        return None
+    ub = np.empty((int(n_blocks),), dtype=np.float64)
+    lb = np.empty((int(n_blocks),), dtype=np.float64)
+    rv = np.empty((int(n_blocks),), dtype=np.float64)
+    rc = int(
+        lib.hkv_eps_score_moment_boxes(
+            int(q_c.ctypes.data),
+            dim,
+            ptr,
+            int(rec_stride),
+            int(n_blocks),
+            float(attn_scale),
+            int(ub.ctypes.data),
+            int(lb.ctypes.data),
+            int(rv.ctypes.data),
+        )
+    )
+    del keep, q_c
+    if rc != 0:
+        return None
+    return ub, lb, rv
+
+
+def native_eps_accumulate_value_residual(
+    raw_boxes: bytes | bytearray | memoryview | np.ndarray,
+    rec_stride: int,
+    dim: int,
+    pruned_ids: np.ndarray,
+    w_tilde: np.ndarray,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_EPS:
+        return None
+    pids = np.ascontiguousarray(pruned_ids, dtype=np.int32).reshape(-1)
+    wt = np.ascontiguousarray(w_tilde, dtype=np.float64).reshape(-1)
+    if pids.size == 0:
+        return np.zeros((int(dim),), dtype=np.float64)
+    if pids.size != wt.size:
+        return None
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_boxes)
+    out = np.zeros((int(dim),), dtype=np.float64)
+    rc = int(
+        lib.hkv_eps_accumulate_value_residual(
+            ptr,
+            nlen,
+            int(rec_stride),
+            int(dim),
+            int(pids.ctypes.data),
+            int(wt.ctypes.data),
+            int(pids.size),
+            int(out.ctypes.data),
+        )
+    )
+    del keep, pids, wt
+    if rc != 0:
+        return None
+    return out
+
+
 def native_sbox_score_qwen4(
     q_f: np.ndarray,
     raw_sboxes: np.ndarray | bytes | memoryview,
@@ -1096,3 +1375,223 @@ def native_radix_score_xq_bounds(
     if rc != 0:
         return None
     return lo, hi
+
+
+def native_wht_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_WHT
+
+
+def native_eps_available() -> bool:
+    _load_once()
+    return _LIB is not None and _HAS_EPS
+
+
+def native_wht_rht(arr_f32: np.ndarray, seed: int, *, inverse: bool = False) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    out = np.array(arr_f32, dtype=np.float32, copy=True, order="C")
+    if out.ndim == 1:
+        n_rows, dim = 1, int(out.shape[0])
+    elif out.ndim == 2:
+        n_rows, dim = int(out.shape[0]), int(out.shape[1])
+    else:
+        return None
+    fn = lib.hkv_wht_rht_inverse if inverse else lib.hkv_wht_rht_forward
+    rc = int(fn(int(out.ctypes.data), n_rows, dim, int(seed) & 0xFFFFFFFFFFFFFFFF))
+    if rc != 0:
+        return None
+    return out
+
+
+def native_wht_quantize_batch(
+    in_f32: np.ndarray,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    qjl_seed: int = 0,
+) -> Optional[bytes]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    arr = np.ascontiguousarray(in_f32, dtype=np.float32)
+    if arr.ndim != 2:
+        return None
+    n_rows, dim = int(arr.shape[0]), int(arr.shape[1])
+    if n_rows == 0:
+        return b""
+    payload_b = (dim * int(bits) + 7) // 8
+    rec_stride = 2 + payload_b + ((2 + dim // 8) if with_qjl else 0)
+    out = np.empty((n_rows * rec_stride,), dtype=np.uint8)
+    rc = int(
+        lib.hkv_wht_quantize_batch(
+            int(arr.ctypes.data),
+            n_rows,
+            dim,
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            int(qjl_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(out.ctypes.data),
+            int(out.nbytes),
+        )
+    )
+    if rc != 0:
+        return None
+    return out.tobytes()
+
+
+def native_wht_dequantize_batch(
+    raw_bytes: bytes | bytearray | memoryview | np.ndarray,
+    n_rows: int,
+    dim: int,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    invert_rht: bool = True,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    if n_rows == 0:
+        return np.empty((0, int(dim)), dtype=np.float32)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_bytes)
+    out = np.empty((int(n_rows), int(dim)), dtype=np.float32)
+    rc = int(
+        lib.hkv_wht_dequantize_batch(
+            ptr,
+            nlen,
+            int(n_rows),
+            int(dim),
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            1 if invert_rht else 0,
+            int(out.ctypes.data),
+        )
+    )
+    del keep
+    if rc != 0:
+        return None
+    return out
+
+
+def native_wht_score_keys(
+    q_in: np.ndarray,
+    raw_bytes: bytes | bytearray | memoryview | np.ndarray,
+    n_keys: int,
+    bits: int,
+    seed: int,
+    *,
+    with_qjl: bool = False,
+    qjl_seed: int = 0,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_WHT:
+        return None
+    q_c = np.ascontiguousarray(q_in, dtype=np.float32)
+    if q_c.ndim != 2:
+        return None
+    n_q, dim = int(q_c.shape[0]), int(q_c.shape[1])
+    if n_q == 0 or n_keys == 0:
+        return np.empty((n_q, int(n_keys)), dtype=np.float32)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_bytes)
+    out = np.empty((n_q, int(n_keys)), dtype=np.float32)
+    rc = int(
+        lib.hkv_wht_score_keys(
+            int(q_c.ctypes.data),
+            n_q,
+            dim,
+            ptr,
+            nlen,
+            int(n_keys),
+            int(bits),
+            int(seed) & 0xFFFFFFFFFFFFFFFF,
+            1 if with_qjl else 0,
+            int(qjl_seed) & 0xFFFFFFFFFFFFFFFF,
+            int(out.ctypes.data),
+        )
+    )
+    del keep, q_c
+    if rc != 0:
+        return None
+    return out
+
+
+def native_eps_score_moment_boxes(
+    q: np.ndarray,
+    raw_boxes: bytes | bytearray | memoryview | np.ndarray,
+    rec_stride: int,
+    n_blocks: int,
+    attn_scale: float,
+) -> Optional[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    lib = _load_once()
+    if lib is None or not _HAS_EPS:
+        return None
+    if n_blocks <= 0:
+        e = np.empty((0,), dtype=np.float64)
+        return e, e.copy(), e.copy()
+    q_c = np.ascontiguousarray(q, dtype=np.float32).reshape(-1)
+    dim = int(q_c.size)
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_boxes)
+    if nlen < int(n_blocks) * int(rec_stride):
+        return None
+    ub = np.empty((int(n_blocks),), dtype=np.float64)
+    lb = np.empty((int(n_blocks),), dtype=np.float64)
+    rv = np.empty((int(n_blocks),), dtype=np.float64)
+    rc = int(
+        lib.hkv_eps_score_moment_boxes(
+            int(q_c.ctypes.data),
+            dim,
+            ptr,
+            int(rec_stride),
+            int(n_blocks),
+            float(attn_scale),
+            int(ub.ctypes.data),
+            int(lb.ctypes.data),
+            int(rv.ctypes.data),
+        )
+    )
+    del keep, q_c
+    if rc != 0:
+        return None
+    return ub, lb, rv
+
+
+def native_eps_accumulate_value_residual(
+    raw_boxes: bytes | bytearray | memoryview | np.ndarray,
+    rec_stride: int,
+    dim: int,
+    pruned_ids: np.ndarray,
+    w_tilde: np.ndarray,
+) -> Optional[np.ndarray]:
+    lib = _load_once()
+    if lib is None or not _HAS_EPS:
+        return None
+    pids = np.ascontiguousarray(pruned_ids, dtype=np.int32).reshape(-1)
+    wt = np.ascontiguousarray(w_tilde, dtype=np.float64).reshape(-1)
+    if pids.size == 0:
+        return np.zeros((int(dim),), dtype=np.float64)
+    if pids.size != wt.size:
+        return None
+    keep, ptr, nlen = _ptr_from_bytes_or_buf(raw_boxes)
+    out = np.zeros((int(dim),), dtype=np.float64)
+    rc = int(
+        lib.hkv_eps_accumulate_value_residual(
+            ptr,
+            nlen,
+            int(rec_stride),
+            int(dim),
+            int(pids.ctypes.data),
+            int(wt.ctypes.data),
+            int(pids.size),
+            int(out.ctypes.data),
+        )
+    )
+    del keep, pids, wt
+    if rc != 0:
+        return None
+    return out

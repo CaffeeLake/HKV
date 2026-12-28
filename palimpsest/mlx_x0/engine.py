@@ -466,6 +466,7 @@ class X0LayerState:
                             box_block_size=bbsz,
                             box_top_blocks=btblks,
                             sector_align=bool(getattr(cfg.l4_cfg, "sector_align", False)),
+                            enable_moment_residual=bool(getattr(cfg.l4_cfg, "value_residual", False)),
                             _session_cipher=l4_sc,
                             _layer_cipher=l4_sc.for_layer(cid) if l4_sc is not None else None,
                             cipher_layer_id=cid,
@@ -910,10 +911,12 @@ class X0LayerState:
         n_rg = self.ring_k.shape[1]
         use_sharp = self.cfg.use_sharp and (p.eta is not None)
 
-        # FAST PATH: Single-dispatch Fused Metal int8 FlashDecoding on C==1 (bypassed when a custom mask is supplied)!
+        use_val_res = bool(self.has_l4 and self.cfg.l4_cfg is not None and getattr(self.cfg.l4_cfg, "value_residual", False))
+        # FAST PATH: Single-dispatch Fused Metal int8 FlashDecoding on C==1 (bypassed when a custom mask or value_residual is active)!
         can_flash = (
             C == 1
             and custom_mask is None
+            and not use_val_res
             and self.cfg.use_flash_decode
             and self.l2_bits == 8
             and self.sdtype == mx.bfloat16
@@ -1029,7 +1032,7 @@ class X0LayerState:
             med_hh_new = []
             ring_hh_new = []
             chunk_hh_list = []
-            fast_bf16_attn = bool(self.cfg.fast_bf16_backbone and not use_sharp and C > 1 and custom_mask is None)
+            fast_bf16_attn = bool(self.cfg.fast_bf16_backbone and not use_sharp and C > 1 and custom_mask is None and not use_val_res)
             kv_len_cur = t0 + C
             cm_hm = int(custom_mask.shape[1]) if custom_mask is not None else 0
             cm_sm = int(custom_mask.shape[2]) if custom_mask is not None else 0
@@ -1175,6 +1178,25 @@ class X0LayerState:
                     og = mx.matmul(A.astype(mx.bfloat16), Vg.astype(mx.bfloat16)).astype(mx.float32)
                 else:
                     og = mx.matmul(A, Vg)  # (N_REP, C, d)
+                if use_val_res and custom_mask is None and self.l4_archives[g] is not None and self.l4_archives[g].n_tokens() > 0:
+                    arch_g = self.l4_archives[g]
+                    fetched_p = l4_chunk_pages[g][4] if l4_chunk_pages[g] is not None else None
+                    res_tup = arch_g.compute_pruned_tail_residual(
+                        np.array(qg),
+                        fetched_p,
+                        dedupe_cut=max(0, t0 - n_rg - n_med),
+                        attn_scale=attn_scale,
+                    )
+                    if res_tup is not None:
+                        v_res_np, log_z_res_np = res_tup
+                        lse_gpu = mx.logsumexp(safe_logits, axis=-1, keepdims=True)  # (N_REP, C, 1)
+                        lse_gpu = mx.where(any_valid, lse_gpu, -mx.inf)
+                        log_z_mx = mx.array(log_z_res_np)
+                        v_res_mx = mx.array(v_res_np)
+                        m_merge = mx.maximum(lse_gpu, log_z_mx)
+                        w_gpu = mx.where(mx.isfinite(m_merge), mx.exp(lse_gpu - m_merge), 0.0)
+                        w_res = mx.where(mx.isfinite(m_merge), mx.exp(log_z_mx - m_merge), 0.0)
+                        og = (w_gpu * og + w_res * v_res_mx) / mx.maximum(w_gpu + w_res, 1e-30)
                 if use_sharp and p.w_mass is not None:
                     mu = mx.sigmoid(mx.sum(q_raw.astype(mx.float32)[hs] * p.w_mass[hs][:, None, :], axis=-1) * (d ** -0.5) + p.b_mass[hs][:, None])
                     og = og * mu[:, :, None]

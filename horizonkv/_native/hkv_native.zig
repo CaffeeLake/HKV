@@ -24,8 +24,12 @@ const math = std.math;
 const Thread = std.Thread;
 
 pub const radix = @import("hkv_radix.zig");
+pub const wht = @import("hkv_wht.zig");
+pub const eps_attn = @import("hkv_eps.zig");
 comptime {
     _ = radix;
+    _ = wht;
+    _ = eps_attn;
 }
 
 extern "c" fn pread(fd: c_int, buf: [*]u8, count: usize, offset: i64) isize;
@@ -40,7 +44,7 @@ const MAX_SCORE_THREADS: usize = 12;
 // ---------------------------------------------------------------------------
 
 pub export fn hkv_native_version() c_int {
-    return 504; // v0.5.4 (adds hkv_radix.zig chained-key radix cold tier & SIMD .xq bounds)
+    return 600; // v0.6.0 (adds hkv_wht.zig RHT 2/3/4-bit + QJL & hkv_eps.zig certified eps-exact moment residual)
 }
 
 pub export fn hkv_has_simd() c_int {

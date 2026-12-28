@@ -2,7 +2,7 @@
 
 Uses Python's standard library only. Strictly validates:
   - Exact table count (18), column headers (including units), row count, and column count per row.
-  - Every cell in all 18 benchmark tables (v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O; v0.5.0
+  - Every cell in all 19 benchmark tables (v0.6.0 Qwen2.5-7B 16K Dense-Code Residual & WHT; v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O; v0.5.0
     Zero-Drift Layerwise MLA/GQA, 3-Tier Host-RAM/NVMe Pareto, HF DeepseekV3 + vLLM MPS E2E; v0.4.0 SBOX-8 / Zig Crypto / Dense Reasoning; v0.3.0 1M /
     Decode A/B; KL/PPL; Coding Agent; DeepSeek MLX MLA; Community GPU/CPU Synthetic MLA across
     Apple CPU / AMD ROCm 7.2 / NVIDIA CUDA T4 / Windows RTX 5070; Offload H2H; Qwen3-30B;
@@ -45,7 +45,7 @@ class MarkdownTable(NamedTuple):
 CheckFn = Callable[[bool, str], None]
 _CODE_SPAN_RE = re.compile(r"(`[^`]+`)")
 _SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
-_EXPECTED_TABLE_COUNT = 18
+_EXPECTED_TABLE_COUNT = 19
 
 
 def _load(reports_dir: Path, name: str) -> dict:
@@ -1375,6 +1375,45 @@ def _verify_prose_bullets(
     )
 
 
+def _verify_table_v060_dense_code(check: CheckFn, t: MarkdownTable, v60: dict) -> None:
+    headers = [
+        "Arm (Qwen2.5-7B-1M-4bit, 16K unique dense code, 32 eval tok)",
+        "Cold vs fp16",
+        "Cold blks/head",
+        "Mean logit cos",
+        "Mean KL",
+        "Mean logit MAE",
+        "Eval PPL",
+        "Top-1 vs Stock",
+    ]
+    if not _check_table_shape(check, "V060_T0", t, headers, 6):
+        return
+    arms = v60["arms"]
+    order = (
+        ("stock_full_kv", "stock_full_kv (Exact full KV)"),
+        ("fixed_drop_int8", "fixed_drop_int8 (Quest / HKV v0.5 baseline)"),
+        ("fixed_moment_res_int8", "fixed_moment_res_int8 (v0.6.0 Zero-Drop Residual)"),
+        ("adaptive_moment_res_int8", "adaptive_moment_res_int8 (v0.6.0 Adaptive + Residual)"),
+        ("adaptive_moment_res_cwht4", "adaptive_moment_res_cwht4 (v0.6.0 Centered WHT-4 + Residual)"),
+        ("adaptive_moment_res_cwht3", "adaptive_moment_res_cwht3 (v0.6.0 Centered WHT-3 + Residual)"),
+    )
+    cols = ("arm", "comp", "blks", "cos", "kl", "mae", "ppl", "top1")
+    for ri, (key, label) in enumerate(order):
+        a = arms[key]
+        exp = [
+            label,
+            f"{float(a['cold_compression_vs_fp16']):.2f}×",
+            f"{float(a['avg_cold_blocks_per_head']):.1f}",
+            f"{float(a['mean_logit_cosine']):.6f}",
+            f"{float(a['mean_kl_divergence']):.5f}",
+            f"{float(a['mean_logit_mae']):.4f}",
+            f"{float(a['ppl']):.4f}",
+            str(a["top1_match_vs_stock"]),
+        ]
+        for ci, e in enumerate(exp):
+            _expect_exact(check, f"V060_T0.{key}.{cols[ci]}", t.rows[ri][ci], e)
+
+
 def verify_all(repo_root: Path) -> list[str]:
     reports = repo_root / "reports"
     readme = (repo_root / "README.md").read_text(encoding="utf-8")
@@ -1384,6 +1423,7 @@ def verify_all(repo_root: Path) -> list[str]:
         if not cond:
             errors.append(msg)
 
+    v60_dc = _load(reports, "v060_certified_eps_wht_dense_code_qwen25_7b_16k.json")
     v51_lg = _load(reports, "phase12_v051_qwen4_long_gen_io_receipt.json")
     v5_lw = _load(reports, "phase12_v050_layerwise_gqa_mla_receipt.json")
     v5_tp = _load(reports, "phase12_v050_tier_pareto_receipt.json")
@@ -1653,28 +1693,41 @@ def verify_all(repo_root: Path) -> list[str]:
         "v0.5.0 tier_pareto ram_first_full ram_archive_capacity_mib exceeds host_ram_budget_mib",
     )
 
-    # 2. Exact structural & cell-by-cell validation for all 18 benchmark tables
+    # v0.6.0 dense-code receipt checks
+    check(int(v60_dc.get("context_tokens", 0)) == 16384, "v0.6.0 dense-code context_tokens != 16384")
+    check(int(v60_dc.get("eval_tokens", 0)) == 32, "v0.6.0 dense-code eval_tokens != 32")
+    th2 = v60_dc.get("theorem2_real_heads", {})
+    check(int(th2.get("passed", 0)) == int(th2.get("total", -1)) and int(th2.get("total", 0)) >= 20, "v0.6.0 Theorem 2 real-head hold check failed")
+    la_v60 = v60_dc.get("live_attach_verification", {})
+    check(
+        float(la_v60.get("value_residual_true", {}).get("mean_kl_divergence", 1e9))
+        < float(la_v60.get("value_residual_false", {}).get("mean_kl_divergence", 0.0)),
+        "v0.6.0 live attach value_residual=True did not reduce KL vs False",
+    )
+
+    # 2. Exact structural & cell-by-cell validation for all 19 benchmark tables
     tables = parse_markdown_tables(readme)
     check(len(tables) == _EXPECTED_TABLE_COUNT, f"Expected {_EXPECTED_TABLE_COUNT} README benchmark tables, found {len(tables)}")
     if len(tables) == _EXPECTED_TABLE_COUNT:
-        _verify_table_v051_long_gen(check, tables[0], v51_lg)
-        _verify_table_v050_layerwise(check, tables[1], v5_lw)
-        _verify_table_v050_tier_pareto(check, tables[2], v5_tp)
-        _verify_table_v050_hf_mps(check, tables[3], v5_hf)
-        _verify_table_v040_sbox(check, tables[4], sb)
-        _verify_table_v040_crypto(check, tables[5], vc, zc, v3_mm, v4_mm)
-        _verify_table_v040_dense(check, tables[6], dn)
-        _verify_table1_qwen4_1m(check, tables[7], stock_1m, hkv_1m, v3)
-        _verify_table2_v030_decode_ab(check, tables[8], v3)
-        _verify_table_qwen4_kl(check, tables[9], p9)
-        _verify_table_coding_agent(check, tables[10], ca)
-        _verify_table4_mla(check, tables[11], mla)
-        _verify_table_gpu_mla(check, tables[12], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
-        _verify_table5_offload(check, tables[13], p9)
-        _verify_table6_qwen3(check, tables[14], q3, p9)
-        _verify_table7_gqa(check, tables[15], l8, q7)
-        _verify_table8_antisat(check, tables[16], anti, nvme500)
-        _verify_table9_longbench(check, tables[17], l8)
+        _verify_table_v060_dense_code(check, tables[0], v60_dc)
+        _verify_table_v051_long_gen(check, tables[1], v51_lg)
+        _verify_table_v050_layerwise(check, tables[2], v5_lw)
+        _verify_table_v050_tier_pareto(check, tables[3], v5_tp)
+        _verify_table_v050_hf_mps(check, tables[4], v5_hf)
+        _verify_table_v040_sbox(check, tables[5], sb)
+        _verify_table_v040_crypto(check, tables[6], vc, zc, v3_mm, v4_mm)
+        _verify_table_v040_dense(check, tables[7], dn)
+        _verify_table1_qwen4_1m(check, tables[8], stock_1m, hkv_1m, v3)
+        _verify_table2_v030_decode_ab(check, tables[9], v3)
+        _verify_table_qwen4_kl(check, tables[10], p9)
+        _verify_table_coding_agent(check, tables[11], ca)
+        _verify_table4_mla(check, tables[12], mla)
+        _verify_table_gpu_mla(check, tables[13], cpu_mla, rocm1_mla, rocm60_mla, t4_1_mla, t4_32_mla, win5070_mla)
+        _verify_table5_offload(check, tables[14], p9)
+        _verify_table6_qwen3(check, tables[15], q3, p9)
+        _verify_table7_gqa(check, tables[16], l8, q7)
+        _verify_table8_antisat(check, tables[17], anti, nvme500)
+        _verify_table9_longbench(check, tables[18], l8)
 
     # 3. Exact unique validation for receipt-backed prose bullets
     _verify_prose_bullets(check, readme, reports, v5_lw, v5_tp, mla, q3, l8, p9, sk, qb, t4_32_mla)
@@ -1772,6 +1825,7 @@ def verify_all(repo_root: Path) -> list[str]:
         "reports/phase11_v040_torch_mla_sbox_receipt.json",
         "reports/phase11_v040_dense_quality_receipt.json",
         "reports/phase11_v040_multiturn_soak_receipt.json",
+        "reports/v060_certified_eps_wht_dense_code_qwen25_7b_16k.json",
         "reports/phase11_v040_clustered_qbox_receipt.json",
         "reports/phase9_torch_mla_610k_rocm_receipt.json",
         "reports/phase9_torch_mla_610k_60l_rocm_receipt.json",

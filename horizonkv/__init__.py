@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.5.4"
+__version__ = "0.6.0"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -19,6 +19,15 @@ from horizonkv.direct_io import (
     DirectIOFile,
     supports_o_direct,
 )
+from horizonkv.eps_attention import (
+    CertifiedEpsResult,
+    accumulate_value_residual,
+    allocate_adaptive_head_blocks,
+    certified_eps_exact_attention,
+    moment_box_dtype,
+    pack_moment_boxes,
+    score_moment_boxes,
+)
 from horizonkv.handoff import (
     compute_layer_schema_hash,
     compute_model_fingerprint,
@@ -27,7 +36,20 @@ from horizonkv.handoff import (
     require_session_model_fingerprint,
     validate_session_handoff,
 )
-from horizonkv.native import native_available, native_info, native_radix_available
+from horizonkv.kv_folding import (
+    FoldedKVBlock,
+    LogicalSpan,
+    SpanTombstoneRegistry,
+    fold_kv_log_mass,
+    folded_attention,
+)
+from horizonkv.native import (
+    native_available,
+    native_eps_available,
+    native_info,
+    native_radix_available,
+    native_wht_available,
+)
 from horizonkv.qbox import (
     ClusteredBallBoxIndex,
     build_clustered_ball_box_index,
@@ -43,6 +65,16 @@ from horizonkv.radix import (
     radix_chain_pages,
     radix_root_key,
     score_xq_bounds,
+)
+from horizonkv.wht_quant import (
+    CenteredWHTBank,
+    HorizonWHTColdArchive,
+    rht_forward,
+    rht_inverse,
+    wht_dequantize,
+    wht_quantize,
+    wht_record_bytes,
+    wht_score_keys,
 )
 
 __all__: list[str] = [
@@ -63,6 +95,28 @@ __all__: list[str] = [
     "native_available",
     "native_info",
     "native_radix_available",
+    "native_wht_available",
+    "native_eps_available",
+    "moment_box_dtype",
+    "pack_moment_boxes",
+    "score_moment_boxes",
+    "accumulate_value_residual",
+    "CertifiedEpsResult",
+    "certified_eps_exact_attention",
+    "allocate_adaptive_head_blocks",
+    "FoldedKVBlock",
+    "fold_kv_log_mass",
+    "folded_attention",
+    "LogicalSpan",
+    "SpanTombstoneRegistry",
+    "rht_forward",
+    "rht_inverse",
+    "wht_record_bytes",
+    "wht_quantize",
+    "wht_dequantize",
+    "wht_score_keys",
+    "CenteredWHTBank",
+    "HorizonWHTColdArchive",
     "compute_model_fingerprint",
     "normalize_model_fingerprint",
     "model_fingerprint_bytes32",

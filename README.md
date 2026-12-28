@@ -1,12 +1,20 @@
 # HorizonKV (HKV)
 
-![HorizonKV v0.5.4](assets/horizonkv_v040_banner.png)
+![HorizonKV v0.6.0](assets/horizonkv_v040_banner.png)
 
-**Adaptive tiered KV cache offloading for frozen Transformers, Sparse MoEs, Hybrid QSA and Gated-DeltaNet models, Delta-Softmax Reasoning caches, and Multi-Head Latent Attention (MLA): bounded `O(1)` active GPU KV working set, adaptive Host-RAM / NVMe auto-tiering (`tier_policy="nvme"|"ram_first"|"auto"`), universal zero-drift layerwise Flash L4 prefill (`horizonkv.prefill()`), a shared pure-Zig native SIMD + AES-256-GCM engine, Level-2 MLA Super-Box indexing, opt-in certified exact Qwen4 INT8 decode selection, staggered async NVMe decode prefetch, and optional per-session AEAD encryption with crypto-shredding.**
+**Adaptive tiered KV cache offloading and certified cold-tail attention for frozen Transformers, Sparse MoEs, Hybrid QSA and Gated-DeltaNet models, Delta-Softmax Reasoning caches, and Multi-Head Latent Attention (MLA): bounded `O(1)` active GPU KV working set, Zero-Drop Value Moment Residuals with Theorem 2 deterministic L2 error certificates, Mean-Centered Fast Walsh-Hadamard 2/3/4-bit + QJL cold KV quantization, online log-mass KV folding and agent span supersession, chained-key Zig radix cold storage, adaptive Host-RAM / NVMe auto-tiering, universal zero-drift layerwise Flash L4 prefill, and optional per-session AEAD encryption with crypto-shredding.**
 
-HorizonKV (`v0.5.4`, MIT) attaches to frozen pretrained models with zero weight retraining. It keeps GPU KV memory flat (for example `51.83 MiB` active full-attention GPU KV at `1,048,576` tokens on `Qwen4-35B-A3B` vs `25.00 GiB` stock), runs zero-drift layer-by-layer Flash L4 prefill across GQA (Llama, Qwen2/3, Mistral, Gemma3, Cohere, OLMo2), Qwen3.5 hybrid, DeepSeek MLA, and Qwen4 (`2,301.7 tok/s`, `8/8` recall, `0` dropped tokens on `Qwen2.5-7B-Instruct-1M-4bit` at `32K`), adapts cold storage smoothly across Host RAM and NVMe SSD (`0 B` Host RAM in `nvme` mode up to `282.1 ms` 0-SSD-I/O RAM-tier `SBOX-8` queries in `ram_first` mode with exact allocated capacity budgeting and live lazy RAM-to-NVMe spill), hides `83 ms` NVMe decode refresh stalls behind staggered 1-step-ahead async prefetch (`p99 = 15.60 ms`, `82.98 tok/s` sustained at `1M`), and encrypts every cold NVMe block and manifest with per-session AES-256-GCM AEAD ([`SECURITY.md`](SECURITY.md)). Persistent cold Host RAM stays `0 B` on chronological NVMe streams including resumed sessions (`<32 KiB/layer` live tail off block boundaries; unordered streaming GQA `L2->L4` eviction allocates an `8 B/tok` `O(T)` position map, eliminated by chronological `prefill(mode="layerwise")`).
+HorizonKV (`v0.6.0`, MIT) attaches to frozen pretrained models with zero weight retraining. It keeps GPU KV memory flat (for example `51.83 MiB` active full-attention GPU KV at `1,048,576` tokens on `Qwen4-35B-A3B` vs `25.00 GiB` stock), adds Zero-Drop Value Moment Residuals and Mean-Centered WHT 4-bit/3-bit cold KV (cutting dense-code KL divergence by `6.84×` live through `horizonkv.attach(..., value_residual=True)` and beating `int8` fixed-drop even at `5.12×` cold compression vs `fp16` on `16K` real unique Python/Zig code in Section 1a), runs zero-drift layer-by-layer Flash L4 prefill across GQA (Llama, Qwen2/3, Mistral, Gemma3, Cohere, OLMo2), Qwen3.5 hybrid, DeepSeek MLA, and Qwen4 (`2,301.7 tok/s`, `8/8` recall, `0` dropped tokens on `Qwen2.5-7B-Instruct-1M-4bit` at `32K`), adapts cold storage smoothly across Host RAM and NVMe SSD (`0 B` Host RAM in `nvme` mode up to `282.1 ms` 0-SSD-I/O RAM-tier `SBOX-8` queries in `ram_first` mode with exact allocated capacity budgeting and live lazy RAM-to-NVMe spill), hides `83 ms` NVMe decode refresh stalls behind staggered 1-step-ahead async prefetch (`p99 = 15.60 ms`, `82.98 tok/s` sustained at `1M`), and encrypts every cold NVMe block and manifest with per-session AES-256-GCM AEAD ([`SECURITY.md`](SECURITY.md)). Persistent cold Host RAM stays `0 B` on chronological NVMe streams including resumed sessions (`<32 KiB/layer` live tail off block boundaries; unordered streaming GQA `L2->L4` eviction allocates an `8 B/tok` `O(T)` position map, eliminated by chronological `prefill(mode="layerwise")`; opt-in `value_residual=True` retains compact per-block moment boxes in Host RAM, reported honestly in `host_bytes()`).
 
-## What is new in `v0.5.4`
+## What is new in `v0.6.0`
+
+Algorithmic and native Zig SIMD release targeting the dense-context retrieval ceiling and `int8` cold storage ceiling of frozen-model KV offloading:
+
+1. **Zero-Drop Value Moment Residuals & Certified Epsilon-Exact Adaptive Attention** ([`horizonkv/_native/hkv_eps.zig`](horizonkv/_native/hkv_eps.zig), [`horizonkv/eps_attention.py`](horizonkv/eps_attention.py), [`palimpsest/mlx_x0/l4_archive.py`](palimpsest/mlx_x0/l4_archive.py), [`palimpsest/mlx_x0/engine.py`](palimpsest/mlx_x0/engine.py)): replaces naive pruned-block zeroing with per-block Box-cap-Ball upper bounds, exact Jensen partition lower bounds, and compact centered value moments (`v_bar`, `rho_v`). Provides a deterministic output L2 error certificate (`20/20` hold across real `Qwen2.5-7B` heads) and merges all pruned cold blocks into GPU softmax via an exact 1-slot online log-sum-exp residual merge (`horizonkv.attach(..., value_residual=True)`). On live `Qwen2.5-7B-Instruct-1M-4bit` at `8,192` unique dense-code tokens, `value_residual=True` cuts KL divergence vs Stock Full KV by `6.84×` (`0.03034 -> 0.00443`), cuts logit MAE by `2.28×` (`0.2152 -> 0.0944`), and cuts max logit diff by `1.88×` (`1.246 -> 0.664`).
+2. **Mean-Centered Fast Walsh-Hadamard (RHT) 2/3/4-bit + 1-bit QJL Cold KV** ([`horizonkv/_native/hkv_wht.zig`](horizonkv/_native/hkv_wht.zig), [`horizonkv/wht_quant.py`](horizonkv/wht_quant.py)): pure-Zig `@Vector(4, f32)` SIMD randomized Hadamard butterfly transforms + optimal Gaussian Lloyd-Max 2/3/4-bit codecs + optional 1-bit QJL unbiased inner-product residual. Streaming per-group mean centering (frozen from the first 64 cold tokens) removes massive model key-bias spikes (`39.5×` `||mu_K||/||dK||` on real `Qwen2.5-7B` layers 0 and 27) via exact softmax shift-invariance. On `16,384` unique dense Python/Zig code tokens (`16/991 = 1.61%` cold blocks read), Centered WHT-4 (`3.88×` smaller than `fp16`) cuts KL by `1.85×` and MAE by `41.2%` vs `int8` fixed-drop, and even Centered WHT-3 (`5.12×` smaller than `fp16`, `2.64×` smaller than `int8`) still beats `int8` fixed-drop on cosine, KL, and MAE (Section 1a).
+3. **Online Log-Mass KV Folding & Agent Span Supersession** ([`horizonkv/kv_folding.py`](horizonkv/kv_folding.py), [`HorizonWHTColdArchive`](horizonkv/wht_quant.py)): folds near-duplicate keys with exact softmax-preserving `log(w)` multiplicity (`0.0` key error and bit-exact softmax on exact duplicates) and tracks named logical spans (`file:*`, `think:*`, `tool:*`) so superseded file versions and closed reasoning drafts physically reclaim NVMe cold blocks via `supersede_span()` + `compact()` (`12.41×` vs `fp16` on a 5-file multi-edit + closed-`<think>` agent trace).
+
+### `v0.5.4` milestones (retained in `v0.6.0`)
 
 Patch release delivering the HorizonKV-side building blocks for community RFCs `#27` (cross-engine CUDA/MLX prefill handoff) and `#28` (native Zig chained-key radix cold tier for TensorFold):
 
@@ -140,11 +148,27 @@ connector = HorizonKVConnector(config=cfg, role=KVConnectorRole.WORKER)
 
 ## Receipted hardware results
 
-All 18 benchmark tables and receipt-backed bullets below resolve to JSON receipts in [`reports/`](reports/), checked cell-by-cell by [`scripts/verify_receipts.py`](scripts/verify_receipts.py). All Apple Silicon MLX and MPS receipts were measured on an Apple M5 Max (128 GiB unified memory). Legacy pre-v0.2.1 receipts and pre-SBOX-8 GPU receipts are tagged explicitly.
+All 19 benchmark tables and receipt-backed bullets below resolve to JSON receipts in [`reports/`](reports/), checked cell-by-cell by [`scripts/verify_receipts.py`](scripts/verify_receipts.py). All Apple Silicon MLX and MPS receipts were measured on an Apple M5 Max (128 GiB unified memory). Legacy pre-v0.2.1 receipts and pre-SBOX-8 GPU receipts are tagged explicitly.
 
-### 1. `v0.5.1` Long-generation quality & SSD I/O, universal zero-drift `prefill()`, 3-Tier Pareto, and HF PyTorch + vLLM `mps` E2E
+### 1. `v0.6.0` Dense-code Value Moment Residuals & Mean-Centered WHT, `v0.5.1` Long-generation quality & SSD I/O, universal zero-drift `prefill()`, 3-Tier Pareto, and HF PyTorch + vLLM `mps` E2E
 
-#### 1a. `Qwen4-35B-A3B` 32K long-generation quality (`362–691` tok, `max 1,024`), sync-vs-async fidelity, SSD I/O & early-edit resume (Issue `#19`)
+#### 1a. `v0.6.0` Zero-Drop Value Moment Residuals & Mean-Centered WHT on 100% unique `16K` dense code (`Qwen2.5-7B-Instruct-1M-4bit`)
+
+Receipt: [`reports/v060_certified_eps_wht_dense_code_qwen25_7b_16k.json`](reports/v060_certified_eps_wht_dense_code_qwen25_7b_16k.json) (`scripts/55_bench_v060_certified_eps_real.py`). Evaluates frozen `mlx-community/Qwen2.5-7B-Instruct-1M-4bit` (28 layers) across `16,384` tokens of 100% unique, non-repeating repository Python and Zig source code (`32` consecutive unseen continuation tokens, `n_sink=16`, `hot_window=512`, `991` cold blocks of `B=16`, reading only `16/991 = 1.61%` of cold blocks per head; streaming per-group mean frozen from the first `64` cold tokens, max key-bias ratio `39.5×`):
+
+| Arm (`Qwen2.5-7B-1M-4bit`, `16K` unique dense code, `32` eval tok) | Cold vs `fp16` | Cold blks/head | Mean logit cos | Mean KL | Mean logit MAE | Eval PPL | Top-1 vs Stock |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `stock_full_kv` (Exact full KV) | `1.00×` | `991.0` | `1.000000` | `0.00000` | `0.0000` | `1.1355` | `32/32` |
+| `fixed_drop_int8` (Quest / HKV v0.5 baseline) | `1.94×` | `16.0` | `0.882160` | `0.00751` | `1.1438` | `1.1237` | `32/32` |
+| **`fixed_moment_res_int8` (v0.6.0 Zero-Drop Residual)** | `1.94×` | `16.0` | **`0.935027`** | **`0.00248`** | **`0.6650`** | `1.1435` | **`32/32`** |
+| `adaptive_moment_res_int8` (v0.6.0 Adaptive + Residual) | `1.94×` | `16.0` | `0.902033` | `0.00293` | `0.6848` | `1.1429` | `32/32` |
+| **`adaptive_moment_res_cwht4` (v0.6.0 Centered WHT-4 + Residual)** | **`3.88×`** | `16.0` | **`0.916081`** | **`0.00406`** | **`0.6721`** | **`1.1377`** | **`32/32`** |
+| **`adaptive_moment_res_cwht3` (v0.6.0 Centered WHT-3 + Residual)** | **`5.12×`** | `16.0` | **`0.901190`** | **`0.00510`** | **`0.8206`** | `1.1232` | **`32/32`** |
+
+- Live `horizonkv.attach(..., l4_frac=1.0)` on `8,192` unique dense-code tokens: enabling `value_residual=True` cut KL divergence vs Stock Full KV by `6.84×` (`0.03034 -> 0.00443`), cut mean logit MAE by `2.28×` (`0.2152 -> 0.0944`), cut max logit diff by `1.88×` (`1.2461 -> 0.6641`), and raised logit cosine from `0.995536` to `0.999127` (`dropped_kv_tokens=0`; moment boxes add `27.56 MiB` Host RAM vs `0.34 MiB` without residual).
+- Theorem 2 deterministic output L2 error certificate held on `20/20` (`100%`) audited real `Qwen2.5-7B` heads; NVMe `HorizonWHTColdArchive` span supersession + `compact()` reclaimed `44/64` superseded file/reasoning blocks for `12.41×` cold NVMe compression vs `fp16` (`6.40×` vs `int8`), and `fold_kv_log_mass()` achieved `4.00×` bit-exact folding (`max_key_radius=0.0`) on duplicate keys.
+
+#### 1b. `Qwen4-35B-A3B` 32K long-generation quality (`362–691` tok, `max 1,024`), sync-vs-async fidelity, SSD I/O & early-edit resume (Issue `#19`)
 
 Receipt: [`reports/phase12_v051_qwen4_long_gen_io_receipt.json`](reports/phase12_v051_qwen4_long_gen_io_receipt.json) (captured prior to committing `scripts/54_eval_qwen4_long_gen_io.py`, recorded `git_sha: 834bea0`). Evaluates frozen `mlx-community/Qwen4-35B-A3B-4bit-text` (`32,768` context tokens, `max_new_tokens=1024`, actual clean-EOS lengths `362–691` tokens across the 18 runs: `645–691` on Task 1, `362–629` on Task 2 with 5 of 6 runs finishing under 512 tokens at EOS, `518–633` on Task 3; isolated subprocess per arm with `mx.set_cache_limit(2 GiB)`) across three free-running tasks on the same technical repository haystack: executed Python module unit tests (`6/6` assertions via `subprocess.run`), multi-hop policy erratum correction (`6/6`, verifying active `19`, `ap-northeast-1`, `900`, `backoff_cap=76` without citing stale `v1` values as active), and cross-section deployment runbook JSON synthesis (`6/6`).
 
@@ -160,7 +184,7 @@ Receipt: [`reports/phase12_v051_qwen4_long_gen_io_receipt.json`](reports/phase12
 - Sync vs 1-step-ahead async fidelity (`q_{t-1}` prefetch): At `ri=16`, sync and async both scored `18/18` (`3/3` EOS, matching greedy prefix `123 / 69 / 23` tokens across the 3 tasks before wording diverged). At `ri=32`, sync scored `18/18` while async scored `17/18` (`101 / 115 / 50` matching prefix tokens, writing `"checksum_modulus": 97` instead of `997` on Task 3), confirming a real 1-step lag tradeoff at `ri=32` and validating `ri=16` as the default.
 - Exact-prefix resume vs 10%-depth edit (`Part B`, `32,768` tok): Exact-prefix cold resume (`load_session=21.75 ms`, follow-up `252.79 ms`) finished in `274.54 ms` (`57.83×` faster than full re-prefill, `207.74 MiB` read / `0.46 MiB` write, `ORBIT-4419` exact hit). Editing 1 line at 10% depth (`ORBIT-4419 -> ORBIT-9827`) and loading a 10% prefix checkpoint (`29.33 ms`) still re-prefilled the 90% downstream suffix (`29,491` tok) in `15,659.81 ms` (`1.014×` vs full `15,878.06 ms`, `5,779.04 MiB` read / `309.01 MiB` write, zero stale ghosting) because Qwen4's 30 `GatedDeltaNet` recurrent SSM layers are non-trimmable.
 
-#### 1b. Zero-calibration `horizonkv.attach()` + `horizonkv.prefill()` on real MLX MLA and GQA
+#### 1c. Zero-calibration `horizonkv.attach()` + `horizonkv.prefill()` on real MLX MLA and GQA
 
 Receipt: [`reports/phase12_v050_layerwise_gqa_mla_receipt.json`](reports/phase12_v050_layerwise_gqa_mla_receipt.json). Evaluates frozen pretrained `DeepSeek-Coder-V2-Lite-Instruct-4bit-mlx` (`16,384` tokens, 27L MLA) and `Qwen2.5-7B-Instruct-1M-4bit` (`32,768` tokens, 28L GQA, `l4_frac=1.0`, `dropped_kv_tokens=0`) across 8 planted passkeys (`5%..95%` depths) with zero calibration and zero precomputed tomography. Each arm runs in an isolated child process with `mx.set_cache_limit(2 GiB)`.
 
@@ -175,7 +199,7 @@ Receipt: [`reports/phase12_v050_layerwise_gqa_mla_receipt.json`](reports/phase12
 
 - Cold `save_session()` / `load_session()` on the layerwise caches: `Qwen2.5-7B-Instruct-1M-4bit` (`32,768` tok) saved in `577.33 ms`, reopened cold in `69.21 ms`, and recalled `604819` (`hit=True`) at `65.2 tok/s` mean probe decode (`75.1 tok/s` Stock); `DeepSeek-Coder-V2-Lite-4bit` (`16,384` tok) saved in `178.58 ms`, reopened cold in `9.82 ms`, and reproduced the live layerwise prediction byte-for-byte on probe #3 (`emerald-lynx-412`, missed by both Stock and layerwise on the 16B base model).
 
-#### 1c. Adaptive 3-tier Host-RAM / NVMe memory Pareto (`32L × 610,000`-token MLA `SBOX-8`)
+#### 1d. Adaptive 3-tier Host-RAM / NVMe memory Pareto (`32L × 610,000`-token MLA `SBOX-8`)
 
 Receipt: [`reports/phase12_v050_tier_pareto_receipt.json`](reports/phase12_v050_tier_pareto_receipt.json).
 - Methodology caveat: Reuses one synthetic `32L × 610,000`-token absorbed-MLA `SBOX-8` session (`20.94 GiB` dense fp16 equivalent, `12.08 GiB` NVMe, `256` planted needles, CPU lookup microbenchmark with width-debiased Stage-1a `SBOX-8` and exact allocated-buffer RAM capacity accounting, zero Transformer layer compute) across all three `tier_policy` settings, plus a live `1L × 32,768`-token lazy RAM-to-NVMe spill check. On `ram_first`, `ram_archive_capacity_mib` matches `host_ram_mib` (`12,373.95 MiB`, strictly inside the `16,384 MiB` budget with zero spare doubling overhead on reopen).
@@ -188,7 +212,7 @@ Receipt: [`reports/phase12_v050_tier_pareto_receipt.json`](reports/phase12_v050_
 
 - Live lazy RAM-to-NVMe spill (`1L × 32,768` tok, `8.0 MiB` RAM cap): started in `ram` at `4,096` tokens (`2.208 MiB` RAM, `0.000 MiB` NVMe), spilled automatically to `nvme_ram_index` past the cap (`0.007 MiB` RAM, `20.698 MiB` NVMe at `32,768` tokens), and recalled the pre-spill needle (`needle_recalled_post_spill=True`).
 
-#### 1d. End-to-end `DeepseekV3ForCausalLM` and `vLLM v1` connector on `mps`
+#### 1e. End-to-end `DeepseekV3ForCausalLM` and `vLLM v1` connector on `mps`
 
 Receipt: [`reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json`](reports/phase12_v050_hf_torch_mla_mps_e2e_receipt.json).
 - Methodology caveat: Runs full multi-layer `transformers.DeepseekV3ForCausalLM` forward passes (8 layers, `H=8`, `hidden=512`, `kv_lora_rank=256`, `qk_rope_head_dim=32`, synthetic random weights in `float32` on Apple Silicon `mps` GPU to avoid a Stock HF `transformers 5.27.1` MPS `bfloat16` causal-mask bug) plus `HorizonKVConnector(vllm_config=...)` on `mps`. On NVIDIA/AMD GPUs, pass `--device cuda --model deepseek-ai/DeepSeek-V2-Lite-Chat` to [`scripts/53_bench_hf_torch_mla_e2e.py`](scripts/53_bench_hf_torch_mla_e2e.py).
@@ -476,7 +500,7 @@ Ran in **Host RAM `L4` mode** (`282 MiB` mean, not NVMe) with learned admission 
 pytest -q
 HKV_DISABLE_NATIVE=1 pytest -q
 
-# Verify all 18 README benchmark tables and receipt-backed bullets cell-by-cell
+# Verify all 19 README benchmark tables and receipt-backed bullets cell-by-cell
 python scripts/verify_receipts.py
 
 # 0. v0.5.1 Qwen4-35B 32K long-generation quality, sync vs async fidelity, SSD I/O & early-edit resume (Issue #19)

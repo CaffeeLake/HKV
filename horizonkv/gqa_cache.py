@@ -176,6 +176,7 @@ class HorizonGQACache:
         state_dtype: mx.Dtype = mx.bfloat16,
         encrypt_l4: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
+        value_residual: bool = False,
         _session_cipher: Optional[Any] = None,
     ):
         self.n_q = int(n_q)
@@ -207,6 +208,7 @@ class HorizonGQACache:
             encrypt_l4=bool(encrypt_l4),
             encryption_key=encryption_key,
             sector_align=bool(sector_align),
+            value_residual=bool(value_residual),
         )
         if _session_cipher is not None:
             l4_cfg._shared_session_cipher = _session_cipher  # type: ignore[attr-defined]

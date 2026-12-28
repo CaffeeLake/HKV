@@ -27,6 +27,7 @@ import concurrent.futures
 import contextlib
 import errno
 import fcntl
+import math
 import os
 import resource
 import sys
@@ -423,6 +424,7 @@ class L4Config:
     encrypt_l4: bool = False        # optional hardware AES-256-GCM AEAD encryption + crypto-shredding for NVMe L4
     encryption_key: Optional[bytes | bytearray | memoryview | str] = None
     sector_align: bool = False      # optional 4 KiB sector-aligned NVMe block records for F_NOCACHE/USB4 SSDs
+    value_residual: bool = False    # v0.6.0: Zero-Drop Value Moment Residual for pruned cold blocks
 
     def effective_top_tokens(self) -> int:
         if self.top_tokens > 0:
@@ -448,6 +450,7 @@ class GroupL4Archive:
         _layer_cipher: Optional[Any] = None,
         cipher_layer_id: int = 0,
         _open_existing: bool = False,
+        enable_moment_residual: bool = False,
     ):
         self.d_h = int(d_h)
         self.page_size = int(page_size)
@@ -456,6 +459,13 @@ class GroupL4Archive:
         self.box_top_blocks = int(box_top_blocks)
         self._unlink_on_close = bool(unlink_on_close)
         self.sector_align = bool(sector_align)
+        self.enable_moment_residual: bool = bool(enable_moment_residual)
+        self._m_mu_k: Optional[np.ndarray] = None
+        self._m_mu_v: Optional[np.ndarray] = None
+        self._moment_boxes: Optional[np.ndarray] = None
+        self._moment_pos_lo: Optional[np.ndarray] = None
+        self._moment_pos_hi: Optional[np.ndarray] = None
+        self._moment_n_blocks: int = 0
 
         self._cap: int = 0
         self.n_tok: int = 0
@@ -932,6 +942,116 @@ class GroupL4Archive:
             with _L4_FD_POOL.lease(self._box_slot) as xfd:
                 _pwrite_all(xfd, box_raw, box_off)
         self._n_blocks += nb
+        if self.enable_moment_residual:
+            self._append_moment_boxes_from_int8(k_b, v_b, ks_b, vs_b, pos_b)
+
+    def _append_moment_boxes_from_int8(
+        self,
+        k_b: np.ndarray,    # (nb, B, D) int8
+        v_b: np.ndarray,    # (nb, B, D) int8
+        ks_b: np.ndarray,   # (nb, B) f16
+        vs_b: np.ndarray,   # (nb, B) f16
+        pos_b: np.ndarray,  # (nb, B) i32
+    ) -> None:
+        from horizonkv.eps_attention import pack_moment_boxes
+
+        nb = int(k_b.shape[0])
+        if nb == 0:
+            return
+        kf = k_b.astype(np.float32) * ks_b.astype(np.float32)[:, :, None]
+        vf = v_b.astype(np.float32) * vs_b.astype(np.float32)[:, :, None]
+        if self._m_mu_k is None:
+            self._m_mu_k = kf.mean(axis=(0, 1), dtype=np.float64).astype(np.float32)
+            self._m_mu_v = vf.mean(axis=(0, 1), dtype=np.float64).astype(np.float32)
+        mboxes = pack_moment_boxes(kf - self._m_mu_k[None, None, :], vf - self._m_mu_v[None, None, :])
+        plo = pos_b.min(axis=1).astype(np.int32)
+        phi = pos_b.max(axis=1).astype(np.int32)
+        if self._moment_boxes is None or self._moment_n_blocks == 0:
+            self._moment_boxes = mboxes
+            self._moment_pos_lo = plo
+            self._moment_pos_hi = phi
+            self._moment_n_blocks = nb
+        else:
+            self._moment_boxes = np.concatenate([self._moment_boxes[: self._moment_n_blocks], mboxes], axis=0)
+            self._moment_pos_lo = np.concatenate([self._moment_pos_lo[: self._moment_n_blocks], plo], axis=0)
+            self._moment_pos_hi = np.concatenate([self._moment_pos_hi[: self._moment_n_blocks], phi], axis=0)
+            self._moment_n_blocks += nb
+
+    def _ensure_ram_moment_boxes(self) -> None:
+        if self.is_disk or not self.enable_moment_residual:
+            return
+        B = self.box_block_size
+        full_nb = self.n_tok // B
+        if full_nb <= self._moment_n_blocks:
+            return
+        b0 = self._moment_n_blocks
+        s0, s1 = b0 * B, full_nb * B
+        nb = full_nb - b0
+        self._append_moment_boxes_from_int8(
+            self._k[s0:s1].reshape(nb, B, self.d_h),
+            self._v[s0:s1].reshape(nb, B, self.d_h),
+            self._ks[s0:s1].reshape(nb, B),
+            self._vs[s0:s1].reshape(nb, B),
+            self._pos[s0:s1].reshape(nb, B),
+        )
+
+    def compute_pruned_tail_residual(
+        self,
+        q_heads: np.ndarray,                  # (N_REP, C, D) float32
+        fetched_positions: Optional[np.ndarray],  # (P_l4,) int32 or None
+        dedupe_cut: int,
+        attn_scale: float,
+    ) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Compute exact 1-slot Zero-Drop Value Moment Residual `(v_res, log_z_res)` for pruned cold blocks.
+
+        Returns `(v_res: (N_REP, C, D) f32, log_z_res: (N_REP, C, 1) f32)` or `None` if no blocks are pruned.
+        """
+        if not self.enable_moment_residual:
+            return None
+        if not self.is_disk:
+            self._ensure_ram_moment_boxes()
+        nb = self._moment_n_blocks
+        if nb <= 0 or self._moment_boxes is None or self._m_mu_k is None or self._m_mu_v is None:
+            return None
+
+        from horizonkv.eps_attention import accumulate_value_residual
+
+        boxes = self._moment_boxes[:nb]
+        plo = self._moment_pos_lo[:nb]
+        phi = self._moment_pos_hi[:nb]
+        eligible = phi < int(dedupe_cut)
+        if fetched_positions is not None and fetched_positions.size > 0:
+            fp_sorted = np.sort(np.asarray(fetched_positions, dtype=np.int32).reshape(-1))
+            # Exclude any block overlapping a fetched position (zero double-counting!)
+            idx_lo = np.searchsorted(fp_sorted, plo, side="left")
+            idx_hi = np.searchsorted(fp_sorted, phi, side="right")
+            eligible &= (idx_lo == idx_hi)
+        pruned = np.flatnonzero(eligible).astype(np.int32)
+        if pruned.size == 0:
+            return None
+
+        n_rep, C, D = q_heads.shape
+        k_mu_hat = boxes["k_mu"][pruned].astype(np.float64) * boxes["k_scale"][pruned].astype(np.float64)[:, None]
+        ntok_p = boxes["n_tok"][pruned].astype(np.float64)
+        mu_k = self._m_mu_k.astype(np.float64)
+        mu_v = self._m_mu_v.astype(np.float64)
+
+        v_res = np.zeros((n_rep, C, D), dtype=np.float32)
+        log_z_res = np.full((n_rep, C, 1), -np.inf, dtype=np.float32)
+
+        for r in range(n_rep):
+            for c_i in range(C):
+                q64 = q_heads[r, c_i].astype(np.float64)
+                q_mu = float(q64 @ mu_k) * float(attn_scale)
+                cent_s = (k_mu_hat @ q64) * float(attn_scale) + q_mu
+                m_c = float(cent_s.max())
+                wt = ntok_p * np.exp(np.clip(cent_s - m_c, -700.0, 0.0))
+                res_den = float(wt.sum())
+                if res_den > 0.0:
+                    res_dv = accumulate_value_residual(boxes, pruned, wt)
+                    v_res[r, c_i] = ((res_dv / res_den) + mu_v).astype(np.float32)
+                    log_z_res[r, c_i, 0] = np.float32(math.log(res_den) + m_c)
+        return v_res, log_z_res
 
     def _read_blocks_disk_counted(self, blk_ids: np.ndarray) -> tuple[np.ndarray, int]:
         """Read sorted unique block IDs from NVMe into one preallocated array using QD=16 parallel pread runs."""
@@ -1073,6 +1193,8 @@ class GroupL4Archive:
             return
         if not self.is_disk:
             self.n_tok = n
+            if self._moment_n_blocks > 0:
+                self._moment_n_blocks = min(self._moment_n_blocks, n // self.box_block_size)
             if n == 0:
                 self._sorted = True
                 self._last_pos = -1
@@ -1104,6 +1226,8 @@ class GroupL4Archive:
             self._tail_pos[:new_rem] = blk["pos"][:new_rem]
         old_nb = self._n_blocks
         self._n_blocks = new_nb
+        if self._moment_n_blocks > new_nb:
+            self._moment_n_blocks = new_nb
         self._tail_n = new_rem
         self.n_tok = n
         if new_nb < old_nb:
@@ -2340,9 +2464,14 @@ class GroupL4Archive:
             index (`pos_index_host_bytes()`).
         In RAM mode: `n_tok * (2*D + 8)` B.
         """
+        m_bytes = 0
+        if self._moment_boxes is not None and self._moment_n_blocks > 0:
+            m_bytes = int(self._moment_n_blocks * self._moment_boxes.dtype.itemsize) + int(self._moment_n_blocks * 8)
+            if self._m_mu_k is not None and self._m_mu_v is not None:
+                m_bytes += int(self._m_mu_k.nbytes + self._m_mu_v.nbytes)
         if self.is_disk:
-            return int(self._tail_n * (2 * self.d_h + 8)) + self.pos_index_host_bytes()
-        return int(self.n_tok * (2 * self.d_h + 8))
+            return int(self._tail_n * (2 * self.d_h + 8)) + self.pos_index_host_bytes() + m_bytes
+        return int(self.n_tok * (2 * self.d_h + 8)) + m_bytes
 
     def disk_bytes(self) -> int:
         """Exact honest byte count stored on NVMe disk (0 in RAM mode)."""
