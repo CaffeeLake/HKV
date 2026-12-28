@@ -463,17 +463,40 @@ python scripts/55_bench_v060_certified_eps_real.py --out reports/v060_certified_
 
 ## References
 
+- Ashkboos et al. (2024). *QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs*. NeurIPS 2024, arXiv:2404.00456.
+- Behnam et al. (2025). *RocketKV: Accelerating Long-Context LLM Inference via Two-Stage KV Cache Compression*. ICML 2025.
 - Chen et al. (2024). *ArkVale: Efficient Generative LLM Inference with Recallable Key-Value Eviction*. NeurIPS 2024.
+- Chen et al. (2025). *MagicPIG: LSH Sampling for Efficient LLM Generation*. ICLR 2025, arXiv:2410.16179.
+- Dao et al. (2023). *Flash-Decoding for Long-Context Inference*.
 - DeepSeek-AI (2024). *DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model* and *DeepSeek-V3 Technical Report*.
+- Dong et al. (2024). *Get More with LESS: Synthesizing Recurrence with KV Cache Compression for Efficient LLM Inference*. ICML 2024.
+- Gao et al. (2024). *Cost-Efficient Large Language Model Serving for Multi-turn Conversations with CachedAttention*. USENIX ATC 2024.
 - Guo et al. (2026). *Delta-Softmax Attention*. arXiv:2612.20844.
+- Han et al. (2025). *PolarQuant: Quantizing KV Caches with Polar Transformation*. arXiv:2502.02617. (See also Wu et al., 2025, arXiv:2502.00527.)
 - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
-- Liu et al. (2024). *KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache*. ICML 2024.
+- Hooper et al. (2024). *KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization*. NeurIPS 2024, arXiv:2401.18079.
+- Kwon et al. (2023). *Efficient Memory Management for Large Language Model Serving with PagedAttention*. SOSP 2023.
+- Lee et al. (2024). *InfiniGen: Efficient Generative Inference of Large Language Models with Dynamic KV Cache Management*. OSDI 2024.
+- Li et al. (2026). *MomentKV: Closing the Directional Gap in KV Cache Eviction for Long-Context Inference*. arXiv:2606.01563.
+- Liu et al. (2024a). *KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache*. ICML 2024.
+- Liu et al. (2024b). *RetrievalAttention: Accelerating Long-Context LLM Inference via Vector Retrieval*. NeurIPS 2024, arXiv:2409.10516.
+- Luo et al. (2026). *Shadow in the Cache: Unveiling and Mitigating Privacy Risks of KV-cache in LLM Inference* (KV-Cloak). NDSS 2026.
+- Qin et al. (2025). *Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving*. USENIX FAST 2025, arXiv:2407.00079.
+- Qiu et al. (2026). *Tutti: Making SSD-Backed KV Cache Practical for Long-Context LLM Serving*. arXiv:2605.03375.
 - Sheng et al. (2023). *FlexGen: High-Throughput Generative Inference of Large Language Models with a Single GPU*. ICML 2023.
 - Sun et al. (2025). *ShadowKV: KV Cache in Shadows for High-Throughput Long-Context LLM Inference*. ICML 2025.
 - Tang et al. (2024). *Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference*. ICML 2024.
-- Xiao et al. (2024). *Efficient Streaming Language Models with Attention Sinks (StreamingLLM)*. ICLR 2024.
+- Tian et al. (2025). *KeepKV: Eliminating Output Perturbation in KV Cache Compression for Efficient LLMs Inference*. arXiv:2504.09936.
+- Wu et al. (2025). *I Know What You Asked: Prompt Leakage via KV-Cache Sharing in Multi-Tenant LLM Serving* (PROMPTPEEK). NDSS 2025.
+- Xiao, C. et al. (2024). *InfLLM: Training-Free Long-Context Extrapolation for LLMs with an Efficient Context Memory*. NeurIPS 2024.
+- Xiao, G. et al. (2024). *Efficient Streaming Language Models with Attention Sinks (StreamingLLM)*. ICLR 2024.
+- Xiao, G. et al. (2025). *DuoAttention: Efficient Long-Context LLM Inference with Retrieval and Streaming Heads*. ICLR 2025.
 - Xiao et al. (2026). *OasisKV*. arXiv:2608.08097.
-- Zandieh et al. (2025). *QJL: 1-Bit Quantized JL Transform for KV Cache Quantization with Zero Overhead* and *TurboQuant*.
-- Zhang et al. (2023). *H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models*. NeurIPS 2023.
+- Yang et al. (2025). *TidalDecode: Fast and Accurate LLM Decoding with Position Persistent Sparse Attention*. ICLR 2025, arXiv:2410.05076.
+- Zandieh et al. (2024). *QJL: 1-Bit Quantized JL Transform for KV Cache Quantization with Zero Overhead*. arXiv:2406.03482.
+- Zandieh et al. (2026). *TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*. ICLR 2026, arXiv:2504.19874.
+- Zhang, H., Xia, C., & Wang, Z. (2025). *KVSwap: Disk-aware KV Cache Offloading for Long-Context On-device Inference*. arXiv:2511.11907.
 - Zhang, J. / Marchematics (2026). *QCC-Transformer: bounded KV caching for long-context inference*. alphaXiv:2612.qcc (`https://github.com/Marchematics/qcc-transformer`, published Sep to Dec 2026). Prior training-free bounded-GPU KV caching system featuring quantized paged Triton attention, reusable host document archives, lexical anchors, 8-token output-adaptive retention, and mid-generation reference lookup with RoPE-remapped prefix replay; orthogonal to HorizonKV's query-aware tiered NVMe/RAM storage, Zero-Drop Value Moment Residuals, mean-centered WHT/QJL codecs, Zig AEAD/radix core, and Theorem 2b certificates.
+- Zhang, Y. et al. (2024). *CaM: Cache Merging for Memory-efficient LLMs Inference*. ICML 2024.
+- Zhang, Z. et al. (2023). *H2O: Heavy-Hitter Oracle for Efficient Generative Inference of Large Language Models*. NeurIPS 2023.
 - Zheng et al. (2024). *SGLang: Efficient Execution of Structured Language Model Programs (RadixAttention)*. NeurIPS 2024.
