@@ -237,7 +237,6 @@ def test_metal_flash_decode_with_value_residual_exact_fp64_parity(H: int, G: int
 
 
 def test_disk_streamed_mbox_host_ram_and_parity(tmp_path: Path) -> None:
-    pytest.importorskip("mlx.core")
     from palimpsest.mlx_x0.l4_archive import GroupL4Archive
 
     rng = np.random.default_rng(802)

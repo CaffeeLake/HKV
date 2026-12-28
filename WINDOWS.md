@@ -17,8 +17,10 @@ path (`horizonkv.attach`, `hkv` CLI attach flow) does not apply on Windows; see
 |---|---|---|
 | `horizonkv.torch_mla` (PyTorch/CUDA MLA backend) | Works, including NVMe L4 layout, `.mla.sbox` Super-Boxes, async prefetch, and session save/resume | Yes (full test suite) |
 | `scripts/bench_cuda_mla.py --device cuda` | Works on NVIDIA GPUs | Yes: RTX 5070 receipt at [`reports/win_rtx5070_mla_receipt.json`](reports/win_rtx5070_mla_receipt.json) |
+| `horizonkv.flash_decode_cuda` (native CUDA Split-K FlashDecode) | Works on NVIDIA GPUs with MSVC + `ninja` + CUDA toolkit | Yes (`v0.8.0`: `16/16` tests on RTX 5070 / `sm_120`, `21.4×` speedup at `16K`, Issue #42) |
+| `palimpsest.mlx_x0.l4_archive` (`.mbox` disk archive) | Works in pure NumPy without MLX (`v0.8.1+`) | Yes (guarded `fcntl`/`resource`/`mlx`, `O_BINARY`, thread-safe Windows positional I/O) |
 | `scripts/verify_receipts.py` | Works | Yes |
-| Test suite (`pytest tests/`) | Passes with POSIX-only files ignored (see below) | Yes (70 passed, 5 skipped on v0.3.0 baseline before PR #7/#16 fixes landed in v0.4.1) |
+| Test suite (`pytest tests/`) | Passes with MLX-only modules skipping cleanly | Yes (`v0.8.0` on RTX 5070: `198 passed, 56 skipped, 0 failed`, Issue #42) |
 
 ## Installation
 
@@ -143,6 +145,22 @@ in the newer modules, all now fixed:
    with a reason naming the missing toolchain (Ninja + host C++ compiler +
    CUDA/HIP toolkit); set `HKV_REQUIRE_NATIVE_FLASH_DECODE=1` to keep the old
    hard-failure behavior for CI that must guarantee the native path.
+
+### Verified `v0.8.0` Blackwell CUDA & `v0.8.1` `.mbox` portability (Issue #42)
+
+Independent Windows 11 verification on `v0.8.0` (RTX 5070 12 GB, `sm_120`,
+`torch 2.11.0+cu128`, `nvcc 12.9`, VS 2022 Build Tools + `ninja`, Issue #42)
+passed `198 passed, 56 skipped, 0 failed`, including all `16/16` native CUDA
+FlashDecode tests (standard and fused `value_residual` paths, `21.4×` speedup
+over PyTorch at `16K`).
+
+In `v0.8.1`, [`palimpsest/mlx_x0/l4_archive.py`](palimpsest/mlx_x0/l4_archive.py)
+and [`horizonkv/_gen_gc.py`](horizonkv/_gen_gc.py) also drop their hard POSIX
+and MLX import requirements: `fcntl`, `resource`, and `mlx.core` are guarded
+with `try/except ImportError`, every `_L4FDPool` open carries `O_BINARY`, and
+`_pwrite_all`/`_pread_all` use thread-safe Windows handle caching and
+independent-handle reads (cleaned on pool eviction and `retire()`), enabling
+disk-streamed `.mbox` tests directly on Windows.
 
 **Rule of thumb for future contributors:** any `os.open` / `open` that touches
 KV or archive bytes must carry `O_BINARY` on Windows, and any positional I/O

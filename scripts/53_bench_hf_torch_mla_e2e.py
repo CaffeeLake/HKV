@@ -55,6 +55,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from horizonkv.torch_mla import (
     TorchHorizonMLASession,
+    prefill_torch_mla_layerwise_l4,
     torch_mla_absorbed_attention,
     wrap_hf_deepseek_mla,
 )
@@ -229,6 +230,7 @@ def _run_prefill_and_greedy_decode(
     gen_steps: int,
     chunk_size: int,
     device: torch.device,
+    prefill_mode: str = "streaming",
     record_all_step_logits: bool = False,
     on_after_prefill: Optional[Any] = None,
 ) -> dict[str, Any]:
@@ -236,10 +238,21 @@ def _run_prefill_and_greedy_decode(
     _sync_device(device)
     t_pre0 = time.perf_counter()
     last_logits: Optional[torch.Tensor] = None
-    for s0 in range(0, T, chunk_size):
-        s1 = min(s0 + chunk_size, T)
-        out = model(prompt_ids[:, s0:s1], **{cache_kw: cache_obj, "use_cache": True})
-        last_logits = out.logits[0, -1, :].detach().float().cpu()
+    use_layerwise = (
+        prefill_mode == "layerwise"
+        and isinstance(cache_obj, TorchHorizonMLASession)
+        and int(cache_obj.offset) == 0
+    )
+    if use_layerwise:
+        out_lw = prefill_torch_mla_layerwise_l4(
+            model, prompt_ids, cache_obj, chunk_q=chunk_size, return_last_only=True
+        )
+        last_logits = out_lw[0, -1, :].detach().float().cpu()
+    else:
+        for s0 in range(0, T, chunk_size):
+            s1 = min(s0 + chunk_size, T)
+            out = model(prompt_ids[:, s0:s1], **{cache_kw: cache_obj, "use_cache": True})
+            last_logits = out.logits[0, -1, :].detach().float().cpu()
     _sync_device(device)
     prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
     assert last_logits is not None
@@ -747,6 +760,13 @@ def main() -> None:
         help="Prefill chunk size (default: 1024, or auto-reduced to 256 on tight CUDA VRAM after pretrained model load)",
     )
     parser.add_argument(
+        "--prefill-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "layerwise", "streaming"],
+        help="HorizonKV Check 2 long-context prefill mode (default: auto -> layerwise when long_len > hot_window)",
+    )
+    parser.add_argument(
         "--cold-quant",
         type=str,
         default="int8",
@@ -972,6 +992,11 @@ def main() -> None:
             _sync_device(device)
             return (time.perf_counter() - ts0) * 1000.0
 
+        eff_long_prefill_mode = (
+            "layerwise"
+            if (args.prefill_mode == "layerwise" or (args.prefill_mode == "auto" and args.long_len > args.hot_window))
+            else "streaming"
+        )
         try:
             hkv_long_res = _run_prefill_and_greedy_decode(
                 model,
@@ -981,6 +1006,7 @@ def main() -> None:
                 gen_steps=args.gen_steps,
                 chunk_size=args.chunk_size,
                 device=device,
+                prefill_mode=eff_long_prefill_mode,
                 record_all_step_logits=False,
                 on_after_prefill=_save_snapshot,
             )
@@ -1000,6 +1026,7 @@ def main() -> None:
         kv_compression_x = float(stock_long_kv_bytes) / float(max(1, hkv_gpu_kv_bytes))
         check_2 = {
             "long_len": int(args.long_len),
+            "prefill_mode": eff_long_prefill_mode,
             "gen_steps": int(args.gen_steps),
             "sink": int(args.sink),
             "hot_window": int(args.hot_window),

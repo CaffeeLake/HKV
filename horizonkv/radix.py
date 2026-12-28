@@ -78,10 +78,18 @@ _NODE_DOMAIN = b"hkv-radix-node-v1\x00"
 _FP16_MIN_POS = np.float64(np.finfo(np.float16).tiny)
 
 _IS_WINDOWS = sys.platform == "win32"
+msvcrt: Any = None
+fcntl: Any = None
 if _IS_WINDOWS:
-    import msvcrt
+    try:
+        import msvcrt  # type: ignore[assignment]
+    except ImportError:
+        msvcrt = None
 else:
-    import fcntl
+    try:
+        import fcntl  # type: ignore[assignment]
+    except ImportError:
+        fcntl = None
 
 
 # ---------------------------------------------------------------------------
@@ -440,12 +448,13 @@ class _FileLock:
             while True:
                 try:
                     if _IS_WINDOWS:
-                        if os.fstat(fd).st_size == 0:
+                        if msvcrt is not None:
+                            if os.fstat(fd).st_size == 0:
+                                os.lseek(fd, 0, os.SEEK_SET)
+                                os.write(fd, b"0")
                             os.lseek(fd, 0, os.SEEK_SET)
-                            os.write(fd, b"0")
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    else:
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    elif fcntl is not None:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self._fd = fd
                     return self
@@ -462,9 +471,10 @@ class _FileLock:
         if self._fd >= 0:
             try:
                 if _IS_WINDOWS:
-                    os.lseek(self._fd, 0, os.SEEK_SET)
-                    msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
-                else:
+                    if msvcrt is not None:
+                        os.lseek(self._fd, 0, os.SEEK_SET)
+                        msvcrt.locking(self._fd, msvcrt.LK_UNLCK, 1)
+                elif fcntl is not None:
                     fcntl.flock(self._fd, fcntl.LOCK_UN)
             except OSError:
                 pass

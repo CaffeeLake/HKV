@@ -26,10 +26,8 @@ import collections
 import concurrent.futures
 import contextlib
 import errno
-import fcntl
 import math
 import os
-import resource
 import sys
 import tempfile
 import threading
@@ -39,16 +37,46 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
-import mlx.core as mx
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
+
+try:
+    import mlx.core as mx
+except ImportError:  # Non-Apple-Silicon / Windows / Linux CPU+CUDA hosts
+    mx = None  # type: ignore[assignment]
+
 import numpy as np
 
-_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 48
+_O_BINARY = getattr(os, "O_BINARY", 0)
 _IS_DARWIN = sys.platform == "darwin"
 _HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 _PAGE_SIZE = max(4096, int(os.sysconf("SC_PAGE_SIZE"))) if hasattr(os, "sysconf") else 4096
 _NOFILE_BUMPED = False
 _NVME_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _FP16_MIN_POS = np.nextafter(np.float16(0.0), np.float16(1.0))  # 2^-24, exact normal float32
+_WIN_WRITE_FD_LOCK = threading.Lock()
+_WIN_WRITE_FD_CACHE: dict[int, tuple[str, int]] = {}
+
+
+def _close_win_write_cache(fd: int) -> None:
+    """Close and evict any Windows cached write handle associated with `fd`."""
+    if fd < 0:
+        return
+    with _WIN_WRITE_FD_LOCK:
+        cached = _WIN_WRITE_FD_CACHE.pop(fd, None)
+    if cached is not None:
+        try:
+            os.close(cached[1])
+        except OSError:
+            pass
 
 
 def _get_nvme_pool() -> concurrent.futures.ThreadPoolExecutor:
@@ -64,18 +92,19 @@ def _ensure_nofile_limit(min_limit: int = 4096) -> None:
     global _NOFILE_BUMPED
     if _NOFILE_BUMPED:
         return
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        target = min(max(soft, min_limit), hard if hard != resource.RLIM_INFINITY else min_limit)
-        if target > soft:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    except Exception:
-        pass
+    if resource is not None:
+        try:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = min(max(soft, min_limit), hard if hard != resource.RLIM_INFINITY else min_limit)
+            if target > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except Exception:
+            pass
     _NOFILE_BUMPED = True
 
 
 def _enable_nocache(fd: int) -> None:
-    if _IS_DARWIN:
+    if _IS_DARWIN and fcntl is not None:
         try:
             fcntl.fcntl(fd, _F_NOCACHE, 1)
         except Exception:
@@ -120,6 +149,7 @@ class _L4FDPool:
         self._lock = threading.RLock()
         self._next_key = 1
         self._open: collections.OrderedDict[int, _FDSlot] = collections.OrderedDict()
+        self._fd_paths: dict[int, str] = {}
         env_cap = os.environ.get("HKV_L4_MAX_OPEN_FDS")
         if max_open is not None:
             self._max_open = max(32, int(max_open))
@@ -139,6 +169,10 @@ class _L4FDPool:
         with self._lock:
             return len(self._open)
 
+    def path_for_fd(self, fd: int) -> Optional[str]:
+        with self._lock:
+            return self._fd_paths.get(fd)
+
     def _evict_to_fit(self, limit: int) -> None:
         """Caller must hold `self._lock`."""
         if len(self._open) <= limit:
@@ -157,6 +191,8 @@ class _L4FDPool:
             fd = slot.fd
             slot.fd = -1
             del self._open[key]
+            self._fd_paths.pop(fd, None)
+            _close_win_write_cache(fd)
             if not slot.readonly:
                 _drop_page_cache(fd, 0, 0, sync=True)
             try:
@@ -167,15 +203,17 @@ class _L4FDPool:
     def _raw_open_with_retry(self, path: Path, flags: int, mode: Optional[int] = None) -> int:
         """Caller must hold `self._lock`."""
         self._evict_to_fit(max(0, self._max_open - 1))
+        open_flags = flags | _O_BINARY
         try:
-            fd = os.open(str(path), flags) if mode is None else os.open(str(path), flags, mode)
+            fd = os.open(str(path), open_flags) if mode is None else os.open(str(path), open_flags, mode)
         except OSError as exc:
             if exc.errno != errno.EMFILE:
                 raise
             # Emergency eviction of all idle evictable FDs before retrying once
             self._evict_to_fit(0)
-            fd = os.open(str(path), flags) if mode is None else os.open(str(path), flags, mode)
+            fd = os.open(str(path), open_flags) if mode is None else os.open(str(path), open_flags, mode)
         _enable_nocache(fd)
+        self._fd_paths[fd] = str(path)
         return fd
 
     def register(
@@ -278,7 +316,10 @@ class _L4FDPool:
             self._open.pop(slot.key, None)
             close_fd = slot.fd
             slot.fd = -1
+            if close_fd >= 0:
+                self._fd_paths.pop(close_fd, None)
         if close_fd >= 0:
+            _close_win_write_cache(close_fd)
             try:
                 os.close(close_fd)
             except OSError:
@@ -314,14 +355,35 @@ def _drop_page_cache(fd: int, offset: int = 0, length: int = 0, *, sync: bool = 
 
 
 def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> int:
-    """Write all bytes at `offset` using a short-write retry loop, flushing & dropping page cache on Linux."""
+    """Write all bytes at `offset` using a short-write retry loop, with thread-safe Windows fallback."""
     mv = memoryview(data)
     if mv.format != "B":
         mv = mv.cast("B")
     total = len(mv)
     written = 0
     while written < total:
-        n = os.pwrite(fd, mv[written:], offset + written)
+        if hasattr(os, "pwrite"):
+            n = os.pwrite(fd, mv[written:], offset + written)
+        else:
+            # Windows fallback: reuse a cached O_RDWR|O_BINARY write handle strictly under
+            # _WIN_WRITE_FD_LOCK across lseek+write (zero concurrent offset or close races).
+            path = _L4_FD_POOL.path_for_fd(fd)
+            if path is None:
+                raise OSError(f"No tracked path for fd {fd} (Windows pwrite emulation)")
+            with _WIN_WRITE_FD_LOCK:
+                cached = _WIN_WRITE_FD_CACHE.get(fd)
+                if cached is not None and cached[0] == path:
+                    w_fd = cached[1]
+                else:
+                    if cached is not None:
+                        try:
+                            os.close(cached[1])
+                        except OSError:
+                            pass
+                    w_fd = os.open(path, os.O_RDWR | _O_BINARY)
+                    _WIN_WRITE_FD_CACHE[fd] = (path, w_fd)
+                os.lseek(w_fd, offset + written, os.SEEK_SET)
+                n = os.write(w_fd, mv[written:])
         if n <= 0:
             raise OSError(f"Short pwrite at offset {offset + written}")
         written += n
@@ -330,31 +392,52 @@ def _pwrite_all(fd: int, data: bytes | memoryview, offset: int) -> int:
 
 
 def _pread_all(fd: int, size: int, offset: int) -> bytes:
-    """Read exactly `size` bytes at `offset` (using Zig 16-thread pread for >=512 KiB) and drop page cache on Linux."""
+    """Read exactly `size` bytes at `offset` (Zig 16-thread pread for >=512 KiB; independent handle on Windows)."""
     if size <= 0:
         return b""
-    if size >= 524288:
-        try:
-            from horizonkv.native import native_pread_parallel
+    if hasattr(os, "pread"):
+        if size >= 524288:
+            try:
+                from horizonkv.native import native_pread_parallel
 
-            raw = native_pread_parallel(fd, size, offset, num_threads=16)
-            if raw is not None:
-                _drop_page_cache(fd, offset, size)
-                return raw
-        except OSError:
-            raise
-        except Exception:
-            pass
-    chunks: list[bytes] = []
-    got = 0
-    while got < size:
-        chunk = os.pread(fd, size - got, offset + got)
-        if not chunk:
-            raise EOFError(f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})")
-        chunks.append(chunk)
-        got += len(chunk)
-    _drop_page_cache(fd, offset, size)
-    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+                raw = native_pread_parallel(fd, size, offset, num_threads=16)
+                if raw is not None:
+                    _drop_page_cache(fd, offset, size)
+                    return raw
+            except OSError:
+                raise
+            except Exception:
+                pass
+        chunks: list[bytes] = []
+        got = 0
+        while got < size:
+            chunk = os.pread(fd, size - got, offset + got)
+            if not chunk:
+                raise EOFError(f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})")
+            chunks.append(chunk)
+            got += len(chunk)
+        _drop_page_cache(fd, offset, size)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+    # Windows fallback: open an independent O_RDONLY|O_BINARY handle per positional read so
+    # concurrent worker threads never share a file offset.
+    path = _L4_FD_POOL.path_for_fd(fd)
+    if path is None:
+        raise OSError(f"No tracked path for fd {fd} (Windows pread emulation)")
+    r_fd = os.open(path, os.O_RDONLY | _O_BINARY)
+    try:
+        os.lseek(r_fd, offset, os.SEEK_SET)
+        chunks = []
+        got = 0
+        while got < size:
+            chunk = os.read(r_fd, size - got)
+            if not chunk:
+                raise EOFError(f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})")
+            chunks.append(chunk)
+            got += len(chunk)
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        os.close(r_fd)
 
 
 def _fp16_scale_ceil(amax: np.ndarray) -> np.ndarray:

@@ -1,6 +1,6 @@
 """HorizonKV: O(1)-VRAM & O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 for frozen Transformers, MoEs, and MLAs."""
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 from horizonkv.crypto import (
     L4_ENCRYPTION_SCHEME,
@@ -235,6 +235,7 @@ try:
         TorchHorizonMLACache,
         TorchHorizonMLASession,
         is_hf_deepseek_mla,
+        prefill_torch_mla_layerwise_l4,
         torch_mla_absorbed_attention,
         wrap_hf_deepseek_mla,
     )
@@ -244,6 +245,7 @@ try:
         "TorchHorizonMLASession",
         "TorchHorizonMLAAttention",
         "torch_mla_absorbed_attention",
+        "prefill_torch_mla_layerwise_l4",
         "is_hf_deepseek_mla",
         "wrap_hf_deepseek_mla",
         "flash_decode_int8_cuda",

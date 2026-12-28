@@ -27,10 +27,18 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 _IS_WINDOWS = sys.platform == "win32"
+msvcrt = None
+fcntl = None
 if _IS_WINDOWS:
-    import msvcrt
+    try:
+        import msvcrt  # type: ignore[assignment]
+    except ImportError:
+        msvcrt = None
 else:
-    import fcntl
+    try:
+        import fcntl  # type: ignore[assignment]
+    except ImportError:
+        fcntl = None
 
 _PIN_LOCK = threading.RLock()
 _INPROC_PINS: dict[tuple[str, str], int] = {}
@@ -41,9 +49,13 @@ def _try_lock_exclusive_nonblocking(fd: int) -> bool:
     """Try acquiring an exclusive non-blocking lock on byte 0 of `fd`."""
     try:
         if _IS_WINDOWS:
+            if msvcrt is None:
+                return True
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
+            if fcntl is None:
+                return True
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return True
     except OSError:
@@ -53,9 +65,13 @@ def _try_lock_exclusive_nonblocking(fd: int) -> bool:
 def _unlock_fd(fd: int) -> None:
     try:
         if _IS_WINDOWS:
+            if msvcrt is None:
+                return
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
+            if fcntl is None:
+                return
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass

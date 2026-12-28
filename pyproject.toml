@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "horizonkv"
-version = "0.8.0"
+version = "0.8.1"
 description = "O(1)-VRAM and O(1)-Host-RAM attention with O(T) NVMe Direct-I/O L4 virtual attention for frozen Transformers, MoEs, and MLAs via tomography-compiled tiered KV and fused Metal int8 FlashDecoding."
 readme = "README.md"
 license = "MIT"
