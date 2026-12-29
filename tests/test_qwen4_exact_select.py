@@ -70,9 +70,12 @@ def _assert_exact(c: HorizonQwen4LayerCache, keys_f16: np.ndarray, q_f: np.ndarr
     best, ids, n_surv = c.exact_select_topk(q_f, c.n_blocks, n_comp, k, INV_SQ, tail)
     sc, top = _brute_topk(q_f, keys_f16, n_comp, k)
     kth = sc[top[-1]]
-    # Exact up to ties at the k-th score: same score multiset, every strictly better key selected
-    np.testing.assert_array_equal(np.sort(best)[::-1], sc[top])
-    np.testing.assert_array_equal(best, sc[ids])
+    # Compare membership exactly using one score matrix. BLAS can round the
+    # same dot product differently for the full matrix and the survivor slice.
+    assert np.unique(ids).size == ids.size
+    assert np.all((0 <= ids) & (ids < n_comp))
+    np.testing.assert_array_equal(np.sort(sc[ids])[::-1], sc[top])
+    np.testing.assert_allclose(best, sc[ids], rtol=1e-6, atol=1e-6)
     assert set(np.flatnonzero(sc[:n_comp] > kth).tolist()) <= set(ids.tolist())
     return n_surv
 
