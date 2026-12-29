@@ -730,6 +730,28 @@ HorizonKV is an open-source systems integration building on and intersecting wit
 
 ---
 
+## Contributors
+
+Thanks to everyone who contributed code, bug reports, RFCs, and independent hardware receipts to HorizonKV:
+
+- **`@lnsy2008`**: Windows 11 porting (`O_BINARY`, `msvcrt` locking, write-handle reuse, `WINDOWS.md`, `CONTRIBUTING.md`), Blackwell RTX 5070 verification receipts, and format-version / FlashDecode test guards (`#22`, `#23`, `#25`, `#29`, `#36`, `#38`, `#39`, `#40`, `#41`, `#42`, `#44`).
+- **`@discochuck`**: dual-path INT4/INT8 MLA latent packing (`horizonkv/quantmla.py`), portable HIP/CUDA Split-K FlashDecode kernels, Linux `O_DIRECT` wrapper, QBox chunk helper, and ROCm 7.2 / RX 9070 XT receipts (`#4`, `#5`, `#6`, `#7`, `#12`, `#13`, `#14`, `#32`).
+- **`@jschmied`**: opt-in certified exact Qwen4 `QSAIndexer` decode selection (`exact_select=True`) and TensorFold radix cold-tier / Qwen4 handoff RFCs (`#24`, `#26`, `#27`, `#28`).
+- **`@MatheMatrix`**: zero-read-amplification Qwen4 layerwise L4 prefill, vLLM v1 chunked-prefill fixes, and thread-local `O_DIRECT` mmap buffer reuse (`#45`, `#46`, `#47`).
+- **`@matias-casal`**: OpenBLAS-independent exact-selection verification and tiled temporary-memory bounds for Qwen4 exact index scoring (`#48`, `#49`).
+- **`@h2ocloud`**: robust aarch64 NVPL LAPACK `svdvals` handling in `HeadRankAnalyzer` (`#33`).
+- **`@Jakevin`**: Qwen4 `refresh_phase`/`flush_phase` persistence across session reload and `.state` exposure (`#35`).
+- **`@jsarv32`**: cell-by-cell README receipt verification, GQA dropped-entry telemetry, RAM-mode `deepcopy` fix, and NVIDIA GB10 (DGX Spark) 610K × 60L CUDA receipt (`#8`, `#9`, `#10`, `#11`).
+- **`@konspace-ops`**: `sitehook` L4 key validation and CUDA T4 receipts (`#16`).
+- **`@anitguru`**: RTX 5090 610K × 60L CUDA and pretrained DeepSeek-V2-Lite verification receipt plus `transformers >= 5` / `bf16` fixes (`#31`).
+- **`@enilsen16`**: GQA L4 multi-fact decode-cache regression report (`#30`).
+- **`@pgg3`**: Delta-Softmax page erasure + HorizonKV NVMe L4 interoperability design (`#20`).
+- **`@flufy3d`**: Qwen4-35B long-generation quality and async refresh verification report (`#19`).
+- **`@1337hero`**: GQA default L4 coverage (`l4_frac`) and receipt-verifier coverage reports (`#2`, `#3`).
+- **`@feitelogram`**: Qwen4 between-step decode working-set KV telemetry report (`#1`).
+
+---
+
 ## Scope and tradeoffs
 
 - **Storage and compute complexity:** Active GPU KV (`~9.6–57 MiB`) stays `O(1)` in context length, while cold `int8` blocks grow `O(T)` on NVMe (`1.07 GiB` at `64K` MLA; `2.18 GiB` at `64K` Llama-3.1-8B; `6.56 GiB` at `256K` Qwen3-30B; `10.71 GiB` at `1M` Qwen4-35B) and refresh index scans grow `O(T/B)` (reduced `5.59×` on 32L × 610K MLA via Level-2 `.mla.sbox`, or `14.39×` with RAM-resident `.mla.sbox`). On systems with spare Host RAM, `tier_policy="ram_first"` or `tier_policy="auto"` with `host_ram_budget_mib` keeps full cold sessions or `.mla.sbox` indexes in Host RAM (`282.1 ms` across 32L × 610K with `0 B` SSD I/O and exact allocated capacity `12,373.95 MiB <= 16,384 MiB`) and spills automatically to NVMe only past the configured RAM budget; strict `tier_policy="nvme"` keeps `0 B` permanent Host RAM for unified-memory Apple Silicon machines and multi-session servers exceeding RAM capacity.
