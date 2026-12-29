@@ -3,7 +3,8 @@
 
 Evaluates HorizonKV head-to-head against Stock Full KV, StreamingLLM (fixed
 sink + sliding window), and Quest/ArkVale-style bounding-box drop (`int8`,
-`value_residual=False`) on real pretrained MLX models using:
+`value_residual=False`) on real pretrained MLX (`--backend mlx`) or PyTorch
+CUDA/ROCm/MPS/CPU HuggingFace MLA (`--backend torch`) models using:
 
   1. Official NVIDIA RULER task formulations (Hsieh et al., COLM 2024):
      - `niah_multikey_2`: 1 target magic number hidden among distractor key-value pairs
@@ -854,15 +855,621 @@ def run_model_suite(
     return results
 
 
+_TORCH_MLA_SUPPORTED_ARMS: tuple[str, ...] = (
+    "stock_full_kv",
+    "hkv_drop_int8",
+    "hkv_v08_res_int8",
+    "hkv_v08_res_wht4",
+)
+_MLX_DEFAULT_MODELS: tuple[str, ...] = ("mlx-community/Qwen2.5-7B-Instruct-1M-4bit",)
+_MLX_DEFAULT_ARMS: tuple[str, ...] = (
+    "stock_full_kv",
+    "streaming_llm",
+    "hkv_drop_int8",
+    "hkv_v08_res_wht4",
+)
+
+
+def _validate_torch_arms(arms: list[str]) -> list[str]:
+    if not arms:
+        raise ValueError(
+            f"--backend torch requires at least one arm from {list(_TORCH_MLA_SUPPORTED_ARMS)}."
+        )
+    unsupported = [a for a in arms if a not in _TORCH_MLA_SUPPORTED_ARMS]
+    if unsupported:
+        raise ValueError(
+            f"Unsupported arm(s) for --backend torch: {unsupported}. "
+            f"Supported Torch MLA arms: {list(_TORCH_MLA_SUPPORTED_ARMS)}."
+        )
+    return list(arms)
+
+
+def _sync_torch_device(device: Any) -> None:
+    import torch
+
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+    elif device.type == "mps" and hasattr(torch, "mps"):
+        torch.mps.synchronize()
+
+
+def _resolve_torch_device(device_arg: str) -> Any:
+    import torch
+
+    req = str(device_arg).strip().lower()
+    if req == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+    if req == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("Requested --device cuda, but CUDA/ROCm is not available.")
+    if req == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+        raise RuntimeError("Requested --device mps, but Apple MPS is not available.")
+    return torch.device(req)
+
+
+def _resolve_torch_dtype(dtype_arg: str, device: Any) -> tuple[str, Any]:
+    import torch
+
+    req = str(dtype_arg).strip().lower()
+    if req == "auto":
+        req = "bfloat16" if device.type == "cuda" else "float32"
+    mapping = {
+        "float32": torch.float32,
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+    }
+    if req not in mapping:
+        raise ValueError(f"Unsupported --dtype {dtype_arg!r}; choose from auto, bfloat16, float16, float32.")
+    return req, mapping[req]
+
+
+def _torch_hardware_provenance(device: Any, dtype_name: str) -> dict[str, Any]:
+    import torch
+    import transformers
+
+    prov: dict[str, Any] = {
+        "backend": "torch",
+        "torch_version": torch.__version__,
+        "torch_cuda": getattr(torch.version, "cuda", None),
+        "torch_hip": getattr(torch.version, "hip", None),
+        "transformers_version": transformers.__version__,
+        "device": str(device),
+        "dtype": dtype_name,
+    }
+    if device.type == "cuda" and torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(device)
+        prov["gpu_name"] = props.name
+        gcn_arch = getattr(props, "gcnArchName", None)
+        if gcn_arch:
+            prov["gpu_arch"] = str(gcn_arch)
+        elif hasattr(props, "major") and hasattr(props, "minor"):
+            prov["gpu_arch"] = f"sm_{props.major}{props.minor}"
+    return prov
+
+
+def _torch_dynamic_cache_bytes(dc: Any) -> int:
+    import torch
+
+    total = 0
+    if hasattr(dc, "layers") and dc.layers is not None:
+        for layer in dc.layers:
+            for attr in ("keys", "values"):
+                t = getattr(layer, attr, None)
+                if isinstance(t, torch.Tensor):
+                    total += int(t.numel() * t.element_size())
+    elif hasattr(dc, "key_cache") and hasattr(dc, "value_cache"):
+        for t in list(dc.key_cache) + list(dc.value_cache):
+            if isinstance(t, torch.Tensor):
+                total += int(t.numel() * t.element_size())
+    return total
+
+
+def _unwrap_hf_deepseek_mla(model: Any) -> None:
+    """Restore original HF attention modules and forward method after a TorchHorizonMLASession arm."""
+    from horizonkv.torch_mla import TorchHorizonMLAAttention
+
+    inner = getattr(model, "model", None)
+    for target in (inner, model):
+        if target is not None and hasattr(target, "_hkv_orig_forward"):
+            target.forward = target._hkv_orig_forward
+            delattr(target, "_hkv_orig_forward")
+            if hasattr(target, "_hkv_session_template"):
+                delattr(target, "_hkv_session_template")
+
+    for parent in model.modules():
+        for name, child in list(parent.named_children()):
+            if isinstance(child, TorchHorizonMLAAttention):
+                setattr(parent, name, child.orig)
+
+    if hasattr(model, "horizon_mla_session"):
+        delattr(model, "horizon_mla_session")
+
+
+def _format_prompt_with_chat_template(tokenizer: Any, prompt_text: str) -> str:
+    if getattr(tokenizer, "chat_template", None):
+        try:
+            return tokenizer.apply_chat_template(
+                [{"role": "user", "content": prompt_text}],
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            try:
+                return tokenizer.apply_chat_template(
+                    [{"role": "user", "content": prompt_text}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            except Exception:
+                return prompt_text
+        except Exception:
+            return prompt_text
+    return prompt_text
+
+
+def _greedy_generate_torch(
+    model: Any,
+    tokenizer: Any,
+    prompt_text: str,
+    *,
+    arm_kind: str,
+    arm_cfg: dict[str, Any],
+    max_new_tokens: int,
+    nvme_dir: Path,
+    device: Any,
+    dtype: Any,
+) -> dict[str, Any]:
+    """Run one prompt under one arm (stock or torch_mla) on PyTorch CUDA/ROCm/MPS/CPU."""
+    import inspect
+
+    import torch
+    from transformers import DynamicCache
+
+    from horizonkv.torch_mla import (
+        prefill_torch_mla_layerwise_l4,
+        wrap_hf_deepseek_mla,
+    )
+
+    formatted = _format_prompt_with_chat_template(tokenizer, prompt_text)
+    prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
+    prompt_len = len(prompt_ids)
+    ids_t = torch.tensor([prompt_ids], device=device, dtype=torch.long)
+
+    eos_ids: set[int] = set()
+    if getattr(tokenizer, "eos_token_id", None) is not None:
+        et = tokenizer.eos_token_id
+        if isinstance(et, (list, tuple, set)):
+            eos_ids.update(int(x) for x in et)
+        else:
+            eos_ids.add(int(et))
+    if getattr(tokenizer, "eos_token_ids", None):
+        eos_ids.update(int(x) for x in tokenizer.eos_token_ids)
+
+    params = inspect.signature(model.forward).parameters
+    cache_kw = "cache" if "cache" in params else "past_key_values"
+
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
+    session: Any = None
+    run_dir: Optional[Path] = None
+    try:
+        if arm_kind == "stock":
+            _unwrap_hf_deepseek_mla(model)
+            cache_obj: Any = DynamicCache()
+        else:
+            run_dir = Path(tempfile.mkdtemp(prefix="item_", dir=str(nvme_dir)))
+            session = wrap_hf_deepseek_mla(
+                model,
+                disk_dir=run_dir,
+                sink=int(arm_cfg.get("sink", 16)),
+                hot_window=int(arm_cfg.get("hot_window", 512)),
+                device=device,
+                dtype=dtype,
+                refresh_interval=int(arm_cfg.get("refresh_interval", 16)),
+                sbox_size=int(arm_cfg.get("sbox_size", 8)),
+                tier_policy=str(arm_cfg.get("tier_policy", "nvme")),
+                cold_quant=str(arm_cfg.get("cold_quant", "int8")),
+                value_residual=bool(arm_cfg.get("value_residual", False)),
+                async_prefetch=bool(arm_cfg.get("async_prefetch", True)),
+                unlink_on_close=True,
+                overwrite=True,
+            )
+            cache_obj = session
+
+        q_chunk = max(1, int(arm_cfg.get("q_chunk", 1024)))
+        prefill_mode = str(arm_cfg.get("prefill_mode", "layerwise"))
+        extra_prefill_kw: dict[str, Any] = {}
+        if "logits_to_keep" in params:
+            extra_prefill_kw["logits_to_keep"] = 1
+        elif "num_logits_to_keep" in params:
+            extra_prefill_kw["num_logits_to_keep"] = 1
+
+        _sync_torch_device(device)
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            if arm_kind != "stock" and prefill_mode == "layerwise":
+                out_lw = prefill_torch_mla_layerwise_l4(
+                    model, ids_t, cache_obj, chunk_q=q_chunk, return_last_only=True
+                )
+                last_logits = out_lw[0, -1, :].detach().to(dtype=torch.float32).clone()
+                del out_lw
+            else:
+                last_logits = None
+                for s0 in range(0, prompt_len, q_chunk):
+                    s1 = min(s0 + q_chunk, prompt_len)
+                    out = model(
+                        ids_t[:, s0:s1],
+                        **{cache_kw: cache_obj, "use_cache": True, **extra_prefill_kw},
+                    )
+                    if s1 == prompt_len:
+                        # Clone the 1D last-token slice so deleting `out` immediately frees full-chunk logits storage.
+                        last_logits = out.logits[0, -1, :].detach().to(dtype=torch.float32).clone()
+                    del out
+                assert last_logits is not None
+        _sync_torch_device(device)
+        t_prefill = time.perf_counter() - t0
+
+        # Count only timed autoregressive decode forwards (unlike the legacy MLX loop,
+        # the first token produced by prefill is excluded so immediate EOS reports 0.0 tok/s).
+        gen_ids: list[int] = []
+        decode_steps = 0
+        next_tok = int(torch.argmax(last_logits).item())
+        _sync_torch_device(device)
+        t_dec0 = time.perf_counter()
+        with torch.no_grad():
+            for step in range(max_new_tokens):
+                gen_ids.append(next_tok)
+                if next_tok in eos_ids:
+                    break
+                if step + 1 >= max_new_tokens:
+                    break
+                tok_t = torch.tensor([[next_tok]], device=device, dtype=torch.long)
+                out_step = model(tok_t, **{cache_kw: cache_obj, "use_cache": True})
+                decode_steps += 1
+                next_tok = int(torch.argmax(out_step.logits[0, -1, :]).item())
+                del out_step
+        _sync_torch_device(device)
+        t_dec = max(time.perf_counter() - t_dec0, 1e-6)
+        decode_tps = round(decode_steps / t_dec, 2) if decode_steps > 0 else 0.0
+
+        if arm_kind == "stock":
+            gpu_kv_bytes = _torch_dynamic_cache_bytes(cache_obj)
+            stats_out = {
+                "gpu_kv_mib": round(gpu_kv_bytes / (1024 * 1024), 2),
+                "l4_host_mib": 0.0,
+                "l4_nvme_mib": 0.0,
+            }
+        else:
+            st = session.stats()
+            stats_out = {
+                "gpu_kv_mib": round(float(st.get("gpu_kv_bytes", 0)) / (1024 * 1024), 2),
+                "l4_host_mib": round(float(st.get("host_bytes", 0)) / (1024 * 1024), 4),
+                "l4_nvme_mib": round(float(st.get("disk_bytes", 0)) / (1024 * 1024), 2),
+            }
+
+        peak_gpu_available = bool(device.type == "cuda" and torch.cuda.is_available())
+        peak_gpu_gib: Optional[float] = (
+            round(float(torch.cuda.max_memory_allocated(device)) / (1024 ** 3), 3)
+            if peak_gpu_available
+            else None
+        )
+
+        pred_text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        return {
+            "prompt_tokens": prompt_len,
+            "gen_tokens": len(gen_ids),
+            "decode_steps": decode_steps,
+            "prefill_s": round(t_prefill, 3),
+            "prefill_tps": round(prompt_len / max(t_prefill, 1e-6), 1),
+            "decode_tps": decode_tps,
+            "peak_gpu_gib": peak_gpu_gib,
+            "peak_gpu_gib_available": peak_gpu_available,
+            "prediction": pred_text,
+            **stats_out,
+        }
+    finally:
+        if session is not None:
+            session.close()
+        _unwrap_hf_deepseek_mla(model)
+        if run_dir is not None:
+            import shutil
+
+            shutil.rmtree(run_dir, ignore_errors=True)
+        if device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
+
+
+def run_model_suite_torch(
+    model_id: str,
+    *,
+    suite: str,
+    ruler_lengths: list[int],
+    ruler_tasks: list[str],
+    ruler_samples: int,
+    lb2_samples_per_domain: int,
+    lb2_min_tokens: int,
+    lb2_max_tokens: int,
+    arms: list[str],
+    hot_window: int,
+    refresh_interval: int,
+    device_arg: str = "auto",
+    dtype_arg: str = "auto",
+    q_chunk: int = 1024,
+    prefill_mode: str = "layerwise",
+    trust_remote_code: bool = False,
+    model_override: Optional[Any] = None,
+    tokenizer_override: Optional[Any] = None,
+    lb2_items_override: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Evaluate a HuggingFace PyTorch MLA model on official RULER and LongBench v2."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    validated_arms = _validate_torch_arms(arms)
+    device = _resolve_torch_device(device_arg)
+    dtype_name, dtype = _resolve_torch_dtype(dtype_arg, device)
+    prov = _torch_hardware_provenance(device, dtype_name)
+
+    print(f"\n=== Loading {model_id} (backend=torch, device={device}, dtype={dtype_name}) ===", flush=True)
+    if tokenizer_override is not None:
+        tokenizer = tokenizer_override
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=bool(trust_remote_code))
+
+    if model_override is not None:
+        model = model_override.to(device=device, dtype=dtype).eval()
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=dtype, trust_remote_code=bool(trust_remote_code)
+        )
+        model = model.to(device=device, dtype=dtype).eval()
+
+    ruler_items: list[dict[str, Any]] = []
+    if suite in ("ruler", "both"):
+        for L in ruler_lengths:
+            for task in ruler_tasks:
+                for si in range(ruler_samples):
+                    ruler_items.append(build_ruler_item(task, target_tokens=L, sample_idx=si, tokenizer=tokenizer))
+
+    lb2_items: list[dict[str, Any]] = []
+    if suite in ("longbench_v2", "both"):
+        if lb2_items_override is not None:
+            lb2_items = list(lb2_items_override)
+        else:
+            lb2_items = select_longbench_v2_subset(
+                tokenizer,
+                samples_per_domain=lb2_samples_per_domain,
+                min_tokens=lb2_min_tokens,
+                max_tokens=lb2_max_tokens,
+            )
+        print(
+            f"Selected {len(lb2_items)} LongBench v2 items across {len({x['domain'] for x in lb2_items})} domains",
+            flush=True,
+        )
+
+    arm_configs: dict[str, tuple[str, dict[str, Any]]] = {
+        "stock_full_kv": ("stock", {"q_chunk": q_chunk}),
+        "hkv_drop_int8": (
+            "torch_mla",
+            {
+                "hot_window": hot_window,
+                "refresh_interval": refresh_interval,
+                "cold_quant": "int8",
+                "value_residual": False,
+                "prefill_mode": prefill_mode,
+                "q_chunk": q_chunk,
+                "sbox_size": 8,
+                "tier_policy": "nvme",
+            },
+        ),
+        "hkv_v08_res_int8": (
+            "torch_mla",
+            {
+                "hot_window": hot_window,
+                "refresh_interval": refresh_interval,
+                "cold_quant": "int8",
+                "value_residual": True,
+                "prefill_mode": prefill_mode,
+                "q_chunk": q_chunk,
+                "sbox_size": 8,
+                "tier_policy": "nvme",
+            },
+        ),
+        "hkv_v08_res_wht4": (
+            "torch_mla",
+            {
+                "hot_window": hot_window,
+                "refresh_interval": refresh_interval,
+                "cold_quant": "wht4",
+                "value_residual": True,
+                "prefill_mode": prefill_mode,
+                "q_chunk": q_chunk,
+                "sbox_size": 8,
+                "tier_policy": "nvme",
+            },
+        ),
+    }
+
+    results: dict[str, Any] = {
+        "model_id": model_id,
+        "family": "torch_mla",
+        "hardware": prov,
+        "arms": {},
+    }
+
+    for arm_name in validated_arms:
+        arm_kind, cfg = arm_configs[arm_name]
+        print(f"\n--- [{model_id}] Arm: {arm_name} (torch_mla / {device}) ---", flush=True)
+
+        with tempfile.TemporaryDirectory(prefix=f"hkv_bench58_torch_{arm_name}_") as td:
+            nvme_dir = Path(td)
+            arm_rec: dict[str, Any] = {
+                "config": cfg,
+                "ruler": [],
+                "ruler_summary": {},
+                "longbench_v2": [],
+                "longbench_v2_summary": {},
+            }
+
+            for item in ruler_items:
+                out = _greedy_generate_torch(
+                    model,
+                    tokenizer,
+                    item["prompt"],
+                    arm_kind=arm_kind,
+                    arm_cfg=cfg,
+                    max_new_tokens=int(item["max_new_tokens"]),
+                    nvme_dir=nvme_dir,
+                    device=device,
+                    dtype=dtype,
+                )
+                sc = score_ruler_prediction(out["prediction"], item["gold"])
+                arm_rec["ruler"].append(
+                    {
+                        "task": item["task"],
+                        "target_tokens": item["target_tokens"],
+                        "sample_idx": item["sample_idx"],
+                        "depths": item["depths"],
+                        "gold": item["gold"],
+                        "score": round(sc, 4),
+                        **out,
+                    }
+                )
+                print(
+                    f"  [RULER {item['target_tokens']} {item['task']} #{item['sample_idx']}] "
+                    f"score={sc:.2f} | tok={out['prompt_tokens']} | kv={out['gpu_kv_mib']}MiB | "
+                    f"host={out['l4_host_mib']}MiB | pf={out['prefill_tps']}t/s | dec={out['decode_tps']}t/s",
+                    flush=True,
+                )
+
+            if arm_rec["ruler"]:
+                by_len: dict[str, Any] = {}
+                for L in ruler_lengths:
+                    sub = [r for r in arm_rec["ruler"] if r["target_tokens"] == L]
+                    if not sub:
+                        continue
+                    task_means = {}
+                    for t in ruler_tasks:
+                        tsub = [r["score"] for r in sub if r["task"] == t]
+                        if tsub:
+                            task_means[t] = round(100.0 * float(np.mean(tsub)), 2)
+                    avail_peaks = [
+                        float(r["peak_gpu_gib"])
+                        for r in sub
+                        if r.get("peak_gpu_gib_available") and r.get("peak_gpu_gib") is not None
+                    ]
+                    by_len[str(L)] = {
+                        "overall_pct": round(100.0 * float(np.mean([r["score"] for r in sub])), 2),
+                        "by_task_pct": task_means,
+                        "mean_gpu_kv_mib": round(float(np.mean([r["gpu_kv_mib"] for r in sub])), 2),
+                        "mean_l4_host_mib": round(float(np.mean([r["l4_host_mib"] for r in sub])), 4),
+                        "mean_l4_nvme_mib": round(float(np.mean([r["l4_nvme_mib"] for r in sub])), 2),
+                        "mean_prefill_tps": round(float(np.mean([r["prefill_tps"] for r in sub])), 1),
+                        "mean_decode_tps": round(float(np.mean([r["decode_tps"] for r in sub])), 2),
+                        "max_peak_gpu_gib": round(max(avail_peaks), 3) if avail_peaks else None,
+                    }
+                arm_rec["ruler_summary"] = by_len
+
+            for item in lb2_items:
+                out = _greedy_generate_torch(
+                    model,
+                    tokenizer,
+                    item["prompt"],
+                    arm_kind=arm_kind,
+                    arm_cfg=cfg,
+                    max_new_tokens=128,
+                    nvme_dir=nvme_dir,
+                    device=device,
+                    dtype=dtype,
+                )
+                extracted = extract_longbench_v2_answer(out["prediction"])
+                correct = extracted == item["gold"]
+                arm_rec["longbench_v2"].append(
+                    {
+                        "_id": item["_id"],
+                        "domain": item["domain"],
+                        "difficulty": item["difficulty"],
+                        "gold": item["gold"],
+                        "extracted": extracted,
+                        "correct": correct,
+                        **out,
+                    }
+                )
+                print(
+                    f"  [LongBench-v2 {item['domain'][:18]} {out['prompt_tokens']}tok] "
+                    f"gold={item['gold']} got={extracted} ok={correct} | kv={out['gpu_kv_mib']}MiB",
+                    flush=True,
+                )
+
+            if arm_rec["longbench_v2"]:
+                sub = arm_rec["longbench_v2"]
+                n_ok = sum(1 for r in sub if r["correct"])
+                by_dom: dict[str, Any] = {}
+                for dom in sorted({r["domain"] for r in sub}):
+                    dsub = [r for r in sub if r["domain"] == dom]
+                    dok = sum(1 for r in dsub if r["correct"])
+                    by_dom[dom] = {"correct": dok, "total": len(dsub), "acc_pct": round(100.0 * dok / len(dsub), 2)}
+                arm_rec["longbench_v2_summary"] = {
+                    "correct": n_ok,
+                    "total": len(sub),
+                    "acc_pct": round(100.0 * n_ok / len(sub), 2),
+                    "by_domain": by_dom,
+                    "mean_prompt_tokens": round(float(np.mean([r["prompt_tokens"] for r in sub])), 1),
+                    "mean_gpu_kv_mib": round(float(np.mean([r["gpu_kv_mib"] for r in sub])), 2),
+                    "mean_l4_host_mib": round(float(np.mean([r["l4_host_mib"] for r in sub])), 4),
+                    "mean_l4_nvme_mib": round(float(np.mean([r["l4_nvme_mib"] for r in sub])), 2),
+                    "mean_prefill_tps": round(float(np.mean([r["prefill_tps"] for r in sub])), 1),
+                    "mean_decode_tps": round(float(np.mean([r["decode_tps"] for r in sub])), 2),
+                }
+
+            results["arms"][arm_name] = arm_rec
+
+    if model_override is None:
+        del model
+        gc.collect()
+    return results
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="HorizonKV Standardized External Benchmark Suite (RULER & LongBench v2)")
     ap.add_argument("--dry-run", action="store_true", help="CPU-only self-check of task builders and graders.")
+    ap.add_argument(
+        "--backend",
+        choices=("mlx", "torch"),
+        default="mlx",
+        help="Execution backend: 'mlx' (Apple Silicon / MLX-CUDA) or 'torch' (PyTorch CUDA/ROCm/MPS/CPU HF MLA).",
+    )
+    ap.add_argument("--device", choices=("auto", "cuda", "mps", "cpu"), default="auto", help="PyTorch device (--backend torch).")
+    ap.add_argument(
+        "--dtype",
+        choices=("auto", "bfloat16", "float16", "float32"),
+        default="auto",
+        help="PyTorch dtype (--backend torch).",
+    )
+    ap.add_argument("--q-chunk", type=int, default=1024, help="Prefill chunk size (--backend torch).")
+    ap.add_argument(
+        "--prefill-mode",
+        choices=("layerwise", "streaming"),
+        default="layerwise",
+        help="HorizonKV prefill mode (--backend torch).",
+    )
+    ap.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        default=False,
+        help="Explicitly allow HuggingFace remote code when loading models/tokenizers (--backend torch).",
+    )
     ap.add_argument("--suite", choices=("ruler", "longbench_v2", "both"), default="both")
     ap.add_argument(
         "--models",
         nargs="+",
-        default=["mlx-community/Qwen2.5-7B-Instruct-1M-4bit"],
-        help="MLX model IDs to evaluate sequentially.",
+        default=None,
+        help="Model IDs to evaluate sequentially (defaults to Qwen2.5-7B MLX for --backend mlx; required for --backend torch).",
     )
     ap.add_argument("--ruler-lengths", nargs="+", type=int, default=[32768])
     ap.add_argument(
@@ -877,7 +1484,8 @@ def main() -> int:
     ap.add_argument(
         "--arms",
         nargs="+",
-        default=["stock_full_kv", "streaming_llm", "hkv_drop_int8", "hkv_v08_res_wht4"],
+        default=None,
+        help="Evaluation arms (backend-specific defaults when omitted).",
     )
     ap.add_argument("--hot-window", type=int, default=512)
     ap.add_argument("--l2-slots", type=int, default=256)
@@ -889,6 +1497,20 @@ def main() -> int:
         rep = _run_dry_check()
         print(json.dumps(rep, indent=2))
         return 0
+
+    if args.backend == "torch":
+        if not args.models:
+            ap.error("--backend torch requires an explicit HuggingFace MLA checkpoint via --models <model_id>.")
+        resolved_models = list(args.models)
+        try:
+            resolved_arms = _validate_torch_arms(
+                list(_TORCH_MLA_SUPPORTED_ARMS) if args.arms is None else list(args.arms)
+            )
+        except ValueError as exc:
+            ap.error(str(exc))
+    else:
+        resolved_models = list(_MLX_DEFAULT_MODELS) if args.models is None else list(args.models)
+        resolved_arms = list(_MLX_DEFAULT_ARMS) if args.arms is None else list(args.arms)
 
     t_all = time.perf_counter()
     report: dict[str, Any] = {
@@ -903,9 +1525,11 @@ def main() -> int:
             "horizonkv/attach.py": _file_sha16("horizonkv/attach.py"),
             "horizonkv/gqa_cache.py": _file_sha16("horizonkv/gqa_cache.py"),
             "horizonkv/mla.py": _file_sha16("horizonkv/mla.py"),
+            "horizonkv/torch_mla.py": _file_sha16("horizonkv/torch_mla.py"),
             "palimpsest/mlx_x0/l4_archive.py": _file_sha16("palimpsest/mlx_x0/l4_archive.py"),
             "palimpsest/mlx_x0/qwen4_hkv.py": _file_sha16("palimpsest/mlx_x0/qwen4_hkv.py"),
         },
+        "backend": args.backend,
         "suite": args.suite,
         "ruler_lengths": args.ruler_lengths,
         "ruler_tasks": args.ruler_tasks,
@@ -914,21 +1538,41 @@ def main() -> int:
         "models": [],
     }
 
-    for mid in args.models:
-        mres = run_model_suite(
-            mid,
-            suite=args.suite,
-            ruler_lengths=args.ruler_lengths,
-            ruler_tasks=args.ruler_tasks,
-            ruler_samples=args.ruler_samples,
-            lb2_samples_per_domain=args.lb2_samples_per_domain,
-            lb2_min_tokens=args.lb2_min_tokens,
-            lb2_max_tokens=args.lb2_max_tokens,
-            arms=args.arms,
-            hot_window=args.hot_window,
-            l2_slots=args.l2_slots,
-            refresh_interval=args.refresh_interval,
-        )
+    for mid in resolved_models:
+        if args.backend == "torch":
+            mres = run_model_suite_torch(
+                mid,
+                suite=args.suite,
+                ruler_lengths=args.ruler_lengths,
+                ruler_tasks=args.ruler_tasks,
+                ruler_samples=args.ruler_samples,
+                lb2_samples_per_domain=args.lb2_samples_per_domain,
+                lb2_min_tokens=args.lb2_min_tokens,
+                lb2_max_tokens=args.lb2_max_tokens,
+                arms=resolved_arms,
+                hot_window=args.hot_window,
+                refresh_interval=args.refresh_interval,
+                device_arg=args.device,
+                dtype_arg=args.dtype,
+                q_chunk=args.q_chunk,
+                prefill_mode=args.prefill_mode,
+                trust_remote_code=args.trust_remote_code,
+            )
+        else:
+            mres = run_model_suite(
+                mid,
+                suite=args.suite,
+                ruler_lengths=args.ruler_lengths,
+                ruler_tasks=args.ruler_tasks,
+                ruler_samples=args.ruler_samples,
+                lb2_samples_per_domain=args.lb2_samples_per_domain,
+                lb2_min_tokens=args.lb2_min_tokens,
+                lb2_max_tokens=args.lb2_max_tokens,
+                arms=resolved_arms,
+                hot_window=args.hot_window,
+                l2_slots=args.l2_slots,
+                refresh_interval=args.refresh_interval,
+            )
         report["models"].append(mres)
 
     report["total_wall_s"] = round(time.perf_counter() - t_all, 2)

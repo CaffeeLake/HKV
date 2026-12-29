@@ -1743,6 +1743,7 @@ def verify_all(repo_root: Path) -> list[str]:
     v5_lw = _load(reports, "phase12_v050_layerwise_gqa_mla_receipt.json")
     v5_tp = _load(reports, "phase12_v050_tier_pareto_receipt.json")
     v5_hf = _load(reports, "phase12_v050_hf_torch_mla_mps_e2e_receipt.json")
+    v5_hf_rocm = _load(reports, "phase12_v050_hf_torch_mla_rocm_e2e_receipt.json")
     stock_1m = _load(reports, "phase8_qwen4_35b_stock_1m_receipt.json")
     hkv_1m = _load(reports, "phase8_qwen4_35b_1m_receipt.json")
     v3 = _load(reports, "phase10_v030_1m_receipt.json")
@@ -1895,27 +1896,61 @@ def verify_all(repo_root: Path) -> list[str]:
         v5_tp["lazy_spill_verification"]["needle_recalled_post_spill"] is True,
         "v0.5.0 tier_pareto lazy_spill_verification.needle_recalled_post_spill is not True",
     )
-    check(v5_hf.get("all_passed") is True, "v0.5.0 HF MPS E2E receipt all_passed is not True")
+    for hf_label, hf_rec in (("MPS", v5_hf), ("ROCm", v5_hf_rocm)):
+        check(hf_rec.get("all_passed") is True, f"v0.5.0 HF {hf_label} E2E receipt all_passed is not True")
+        for ck_name in (
+            "check_1_short_context_parity",
+            "check_2_long_context_compression",
+            "check_3_cold_session_resume",
+            "check_4_vllm_connector_roundtrip",
+        ):
+            check(
+                hf_rec.get(ck_name, {}).get("passed") is True,
+                f"v0.5.0 HF {hf_label} E2E {ck_name}.passed is not True",
+            )
+        c1 = hf_rec["check_1_short_context_parity"]
+        c1_steps = int(c1.get("gen_steps", 0))
+        check(
+            c1_steps > 0
+            and c1["stock_tokens"] == c1["hkv_tokens"]
+            and len(c1["stock_tokens"]) == c1_steps
+            and int(c1["exact_tokens_matched"]) == c1_steps,
+            f"v0.5.0 HF {hf_label} E2E check_1 token arrays disagree with gen_steps/exact_tokens_matched",
+        )
+        if "prefill_tol_used" in c1:
+            check(
+                float(c1["prefill_max_abs_logit_diff"]) <= float(c1["prefill_tol_used"]),
+                f"v0.5.0 HF {hf_label} E2E check_1 prefill_max_abs_logit_diff exceeds prefill_tol_used",
+            )
+        c2 = hf_rec["check_2_long_context_compression"]
+        c2_stock_b = int(c2.get("stock_kv_bytes", 0))
+        c2_hkv_b = int(c2.get("hkv_gpu_kv_bytes", 0))
+        c2_recomp_x = (float(c2_stock_b) / float(c2_hkv_b)) if c2_hkv_b > 0 else 0.0
+        check(
+            int(c2["hkv_host_ram_bytes"]) == 0
+            and int(c2.get("cold_tokens_per_layer", 0)) > 0
+            and c2_stock_b > c2_hkv_b > 0
+            and float(c2.get("kv_compression_x", 0.0)) > 1.0
+            and abs(c2_recomp_x - float(c2.get("kv_compression_x", 0.0))) <= 1e-3,
+            f"v0.5.0 HF {hf_label} E2E check_2 compression/bytes/cold_tokens/host_ram invariant failed",
+        )
+        check(
+            float(hf_rec["check_3_cold_session_resume"]["cold_resume_max_logit_diff"]) == 0.0
+            and hf_rec["check_3_cold_session_resume"]["cold_resume_top1_match"] is True,
+            f"v0.5.0 HF {hf_label} E2E check_3 cold resume failed exact match",
+        )
+        check(
+            hf_rec["check_4_vllm_connector_roundtrip"]["keyword_vllm_config_api"] is True
+            and hf_rec["check_4_vllm_connector_roundtrip"]["dc_box_needle_hits"] == "8/8",
+            f"v0.5.0 HF {hf_label} E2E check_4 vLLM connector failed",
+        )
+    rocm_hf_prov = v5_hf_rocm.get("provenance", {})
     check(
-        v5_hf["check_1_short_context_parity"]["stock_tokens"]
-        == v5_hf["check_1_short_context_parity"]["hkv_tokens"]
-        and len(v5_hf["check_1_short_context_parity"]["stock_tokens"])
-        == int(v5_hf["check_1_short_context_parity"]["exact_tokens_matched"]),
-        "v0.5.0 HF MPS E2E check_1 token arrays disagree with exact_tokens_matched",
-    )
-    check(
-        int(v5_hf["check_2_long_context_compression"]["hkv_host_ram_bytes"]) == 0,
-        "v0.5.0 HF MPS E2E check_2 host_ram_bytes != 0",
-    )
-    check(
-        float(v5_hf["check_3_cold_session_resume"]["cold_resume_max_logit_diff"]) == 0.0
-        and v5_hf["check_3_cold_session_resume"]["cold_resume_top1_match"] is True,
-        "v0.5.0 HF MPS E2E check_3 cold resume failed exact match",
-    )
-    check(
-        v5_hf["check_4_vllm_connector_roundtrip"]["keyword_vllm_config_api"] is True
-        and v5_hf["check_4_vllm_connector_roundtrip"]["dc_box_needle_hits"] == "8/8",
-        "v0.5.0 HF MPS E2E check_4 vLLM connector failed",
+        rocm_hf_prov.get("device") == "cuda"
+        and bool(rocm_hf_prov.get("torch_hip"))
+        and bool(rocm_hf_prov.get("gpu_name"))
+        and bool(rocm_hf_prov.get("gpu_arch")),
+        "v0.5.0 HF ROCm E2E receipt missing GPU/HIP provenance (device='cuda', torch_hip, gpu_name, gpu_arch)",
     )
 
     # v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O receipt internal integrity checks
