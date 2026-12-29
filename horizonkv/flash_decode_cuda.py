@@ -2,8 +2,8 @@
 
 Compiles ``horizonkv/csrc/flash_decode_int8.cu`` lazily via
 ``torch.utils.cpp_extension.load`` when running on a CUDA/ROCm GPU with
-``head_dim == 128``, and falls back to exact float32 PyTorch reference
-attention on CPU or unsupported head dimensions. Set
+``head_dim in {64, 128, 256}``, and falls back to exact float32 PyTorch
+reference attention on CPU or unsupported head dimensions. Set
 ``HKV_REQUIRE_NATIVE_FLASH_DECODE=1`` to raise instead of falling back if the
 native extension fails to build.
 """
@@ -21,10 +21,13 @@ from typing import Any, Optional
 import torch
 
 __all__ = [
+    "SUPPORTED_NATIVE_HEAD_DIMS",
     "flash_decode_int8_cuda",
     "flash_decode_int8_reference",
     "has_native_flash_decode_ext",
 ]
+
+SUPPORTED_NATIVE_HEAD_DIMS: tuple[int, ...] = (64, 128, 256)
 
 _EXT_LOCK = threading.Lock()
 _EXT_MODULE: Optional[Any] = None
@@ -98,6 +101,8 @@ def flash_decode_int8_reference(
     res_log_z: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Exact float32 PyTorch reference for single-token INT8 GQA decode (+ optional 1-slot residual)."""
+    if (res_v is None) != (res_log_z is None):
+        raise ValueError("res_v and res_log_z must either both be provided or both be None")
     n_q_heads, head_dim = q.shape
     n_active, n_kv_heads, _ = k_q.shape
     if n_q_heads <= 0 or n_kv_heads <= 0 or (n_q_heads % n_kv_heads) != 0:
@@ -158,19 +163,39 @@ def flash_decode_int8_cuda(
     res_log_z: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Single-token Split-K INT8 GQA FlashDecode on HIP/CUDA with optional fused 1-slot residual."""
+    if (res_v is None) != (res_log_z is None):
+        raise ValueError("res_v and res_log_z must either both be provided or both be None")
     head_dim = int(q.shape[-1])
     scale = (1.0 / math.sqrt(float(head_dim))) if sm_scale is None else float(sm_scale)
     has_res = res_v is not None and res_log_z is not None
 
-    if q.is_cuda and head_dim == 128:
+    empty_mixed_dev = int(k_q.shape[0]) == 0 and (
+        k_q.device != q.device
+        or v_q.device != q.device
+        or k_sc.device != q.device
+        or v_sc.device != q.device
+    )
+    if q.is_cuda and head_dim in SUPPORTED_NATIVE_HEAD_DIMS and not empty_mixed_dev:
         ext = _load_ext()
         if ext is not None:
-            if has_res and hasattr(ext, "flash_decode_int8_d128_res"):
-                return ext.flash_decode_int8_d128_res(
-                    q, k_q, v_q, k_sc, v_sc, res_v, res_log_z, scale, int(split_k)
-                )
-            if not has_res:
-                return ext.flash_decode_int8_d128(q, k_q, v_q, k_sc, v_sc, scale, int(split_k))
+            if has_res:
+                assert res_v is not None and res_log_z is not None
+                n_q_heads = int(q.shape[0])
+                rv_2d = res_v.to(device=q.device).reshape(n_q_heads, head_dim)
+                rlz_1d = res_log_z.to(device=q.device).reshape(n_q_heads)
+                if hasattr(ext, "flash_decode_int8_res"):
+                    return ext.flash_decode_int8_res(
+                        q, k_q, v_q, k_sc, v_sc, rv_2d, rlz_1d, scale, int(split_k)
+                    )
+                if head_dim == 128 and hasattr(ext, "flash_decode_int8_d128_res"):
+                    return ext.flash_decode_int8_d128_res(
+                        q, k_q, v_q, k_sc, v_sc, rv_2d, rlz_1d, scale, int(split_k)
+                    )
+            else:
+                if hasattr(ext, "flash_decode_int8"):
+                    return ext.flash_decode_int8(q, k_q, v_q, k_sc, v_sc, scale, int(split_k))
+                if head_dim == 128 and hasattr(ext, "flash_decode_int8_d128"):
+                    return ext.flash_decode_int8_d128(q, k_q, v_q, k_sc, v_sc, scale, int(split_k))
 
     return flash_decode_int8_reference(
         q, k_q, v_q, k_sc, v_sc, sm_scale=scale, res_v=res_v, res_log_z=res_log_z
