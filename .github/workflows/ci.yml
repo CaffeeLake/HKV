@@ -28,7 +28,7 @@ jobs:
       - name: Install build and verification tools
         run: python -m pip install --upgrade pip build twine numpy
 
-      - name: Verify all 23 README benchmark receipts
+      - name: Verify all 24 README benchmark receipts
         run: python -O scripts/verify_receipts.py
 
       - name: Verify C99 native ABI header syntax
