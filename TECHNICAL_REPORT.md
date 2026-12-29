@@ -422,9 +422,36 @@ Receipt: [`reports/v080_fused_flash_mbox_receipt.json`](reports/v080_fused_flash
 | `Qwen2.5-7B 8K GQA · gqa_drop_int8_ri1` | `1` | `0.994438` | `0.021208` | `0.2060` | `19.5310` | `30/32` | `0.31` | `216.11 / 0.00 / 229.41` | `6.03` |
 | **`Qwen2.5-7B 8K GQA · gqa_res_int8_ri1`** | `1` | **`0.996305`** | **`0.015072`** | **`0.1795`** | `20.4966` | `29/32` | **`0.42`** | `216.11 / 27.12 / 256.53` | `3.24` |
 
+### 6.6 `v0.9.0` Standardized external benchmarks: Official RULER (32K & 64K) and `THUDM/LongBench-v2`
+
+Receipts: [`reports/v090_ruler_longbench_v2_qwen4_35b.json`](reports/v090_ruler_longbench_v2_qwen4_35b.json), [`reports/v090_ruler_longbench_v2_deepseek_v2_lite.json`](reports/v090_ruler_longbench_v2_deepseek_v2_lite.json), and [`reports/v090_ruler_longbench_v2_qwen25_7b.json`](reports/v090_ruler_longbench_v2_qwen25_7b.json) (`scripts/58_bench_ruler_longbench_v2.py`). Evaluates three frozen pretrained models head-to-head on all five official NVIDIA RULER tasks (`niah_multikey_2`, `niah_multivalue`, `niah_multiquery`, 4-hop `vt`, and `cwe`, 2 calibrated samples per task) and an unmodified stratified 11-item `THUDM/LongBench-v2` subset across all 6 domains (`10K` to `48K` tokens).
+
+| Model & arm (`v0.9.0` RULER + `THUDM/LongBench-v2`) | Ctx | RULER Overall | MK-2 / MV / MQ / VT / CWE (%) | LongBench v2 | GPU KV (`MiB`) | Host L4 (`MiB`) | NVMe L4 (`MiB`) | Prefill (`tok/s`) | Decode (`tok/s`) |
+|---|---|---:|---|---|---:|---:|---:|---:|---:|
+| `Qwen4-35B-A3B · stock_full_kv` | `32K` | `100.0%` | `100.0 / 100.0 / 100.0 / 100.0 / 100.0` | `6/11 (54.55%)` | `803.75` | `0.00` | `0.00` | `2,799.3` | `68.35` |
+| **`Qwen4-35B-A3B · hkv_qwen4_l4`** | `32K` | **`90.0%`** | `50.0 / 100.0 / 100.0 / 100.0 / 100.0` | **`6/11 (54.55%)`** | **`51.52`** | `0.03` | `342.30` | `2,509.5` | `60.57` |
+| `Qwen4-35B-A3B · stock_full_kv` | `64K` | `87.5%` | `50.0 / 100.0 / 100.0 / 87.5 / 100.0` | `6/11 (54.55%)` | `1,614.38` | `0.00` | `0.00` | `2,320.6` | `63.62` |
+| **`Qwen4-35B-A3B · hkv_qwen4_l4`** | `64K` | **`86.5%`** | `50.0 / 100.0 / 100.0 / 87.5 / 95.0` | **`6/11 (54.55%)`** | **`51.30`** | `0.04` | `689.83` | **`2,371.0`** | `55.43` |
+| `DeepSeek-V2-Lite MLA · stock_full_kv` | `32K` | `62.5%` | `50.0 / 100.0 / 100.0 / 62.5 / 0.0` | `1/11 (9.09%)` | `8,694.00` | `0.00` | `0.00` | `1,066.0` | `24.91` |
+| `DeepSeek-V2-Lite MLA · hkv_drop_int8` | `32K` | `52.5%` | `50.0 / 87.5 / 100.0 / 25.0 / 0.0` | `2/11 (18.18%)` | `45.21` | `0.00` | `544.95` | `788.3` | `18.99` |
+| **`DeepSeek-V2-Lite MLA · hkv_v08_res_wht4`** | `32K` | **`55.0%`** | `50.0 / 87.5 / 100.0 / 37.5 / 0.0` | **`2/11 (18.18%)`** | **`44.45`** | **`0.00`** | **`305.81`** | `889.6` | `20.73` |
+| `Qwen2.5-7B-1M GQA · stock_full_kv` | `32K` | `72.0%` | `100.0 / 100.0 / 100.0 / 50.0 / 10.0` | `3/11 (27.27%)` | `1,803.20` | `0.00` | `0.00` | `1,817.1` | `68.93` |
+| `Qwen2.5-7B-1M GQA · streaming_llm (L4-off, L2=256)` | `32K` | `25.0%` | `0.0 / 75.0 / 50.0 / 0.0 / 0.0` | `3/11 (27.27%)` | `41.32` | `0.00` | `0.00` | `2,328.2` | `80.42` |
+| `Qwen2.5-7B-1M GQA · hkv_drop_int8` | `32K` | `55.0%` | `100.0 / 75.0 / 75.0 / 25.0 / 0.0` | `3/11 (27.27%)` | `44.83` | `0.19` | `963.59` | `1,844.9` | `23.14` |
+| `Qwen2.5-7B-1M GQA · hkv_v08_res_wht4` | `32K` | `53.5%` | `100.0 / 62.5 / 75.0 / 25.0 / 5.0` | `3/11 (27.27%)` | `45.58` | `0.30` | `637.38` | `1,162.3` | `11.54` |
+| `Qwen2.5-7B-1M GQA · stock_full_kv` | `64K` | `63.5%` | `100.0 / 87.5 / 100.0 / 25.0 / 5.0` | `3/11 (27.27%)` | `3,627.40` | `0.00` | `0.00` | `1,152.2` | `52.98` |
+| `Qwen2.5-7B-1M GQA · streaming_llm (L4-off, L2=256)` | `64K` | `35.0%` | `0.0 / 62.5 / 87.5 / 25.0 / 0.0` | `3/11 (27.27%)` | `41.32` | `0.00` | `0.00` | `2,308.9` | `78.53` |
+| **`Qwen2.5-7B-1M GQA · hkv_drop_int8`** | `64K` | **`63.5%`** | `100.0 / 87.5 / 100.0 / 25.0 / 5.0` | **`3/11 (27.27%)`** | **`44.90`** | `0.21` | `1,964.72` | `1,148.7` | `12.03` |
+| `Qwen2.5-7B-1M GQA · hkv_v08_res_wht4` | `64K` | `47.5%` | `50.0 / 75.0 / 87.5 / 25.0 / 0.0` | `3/11 (27.27%)` | `45.62` | `0.32` | `1,299.59` | `936.9` | `10.23` |
+
+Three clear architectural findings emerge across these standardized tasks:
+- **Hybrid QSA + GatedDeltaNet (`Qwen4-35B-A3B`):** Retains `86.5%` vs `87.5%` Stock on RULER `64K` (including `95.0%` on 68K-token Common Word Extraction and `87.5%` on 4-hop Variable Tracking) and matches Stock `11/11` on LongBench v2 (`6/11 = 54.55%`) at `31.5x` smaller GPU KV (`51.30` vs `1,614.38 MiB`) and faster 64K prefill (`2,371.0` vs `2,320.6 tok/s`).
+- **Decoupled-RoPE Absorbed MLA (`DeepSeek-Coder-V2-Lite`):** `hkv_v08_res_wht4` beats `hkv_drop_int8` on RULER 32K (`55.0%` vs `52.5%`, `vt` `37.5%` vs `25.0%`), beats Stock on LongBench v2 (`2/11` vs `1/11`), cuts NVMe disk `1.78x`, shrinks GPU KV `195.6x` (`44.45` vs `8,694.00 MiB`), and runs faster (`20.73` vs `18.99 tok/s`) with `0.00 MiB` Host RAM.
+- **Pure-RoPE GQA (`Qwen2.5-7B-1M`):** `hkv_drop_int8` matches Stock Full KV at `63.5%` on RULER `64K` (`80.8x` smaller GPU KV) and `3/11` on LongBench v2, whereas L4-off GPU eviction drops to `35.0%` (`0%` `niah_multikey_2`). Switching GQA to `wht4` saves `1.51x` NVMe disk and matches LongBench v2 (`3/11`) while introducing occasional single-digit rounding swaps on verbatim random 7-digit strings (`47.5%` at `64K`), guiding users to keep `cold_quant="int8"` for verbatim exact-digit workloads on pure-RoPE GQA and enable `wht4` + `value_residual=True` on absorbed MLA or disk-constrained dense-code workloads.
+
 ---
 
-## 7. Honest limitations, negative results, and `v0.8.0` status
+## 7. Honest limitations, negative results, and `v0.9.0` status
 
 All three `v0.7.0` systems items were implemented and measured live in `v0.8.0`; remaining physical and hardware boundaries are documented explicitly:
 
@@ -444,8 +471,12 @@ All three `v0.7.0` systems items were implemented and measured live in `v0.8.0`;
 pytest -q
 HKV_DISABLE_NATIVE=1 pytest -q
 
-# Cell-by-cell receipt verification across all 23 README tables
+# Cell-by-cell receipt verification across all 24 README tables
 python -O scripts/verify_receipts.py
+
+# v0.9.0 standardized external benchmarks (RULER 32K/64K + official THUDM/LongBench-v2)
+python scripts/58_bench_ruler_longbench_v2.py --dry-run
+python scripts/58_bench_ruler_longbench_v2.py --suite both --models mlx-community/Qwen4-35B-A3B-4bit-text --ruler-lengths 32768 65536 --arms stock_full_kv hkv_qwen4_l4 --out reports/v090_ruler_longbench_v2_qwen4_35b.json
 
 # v0.8.0 fused FlashDecode + .mbox + RoPE-invariant MLA live receipt (dry-run and full run)
 python scripts/57_bench_v080_fused_flash_mbox.py --dry-run
@@ -464,6 +495,7 @@ python scripts/55_bench_v060_certified_eps_real.py --out reports/v060_certified_
 ## References
 
 - Ashkboos et al. (2024). *QuaRot: Outlier-Free 4-Bit Inference in Rotated LLMs*. NeurIPS 2024, arXiv:2404.00456.
+- Bai et al. (2024). *LongBench v2: Towards Deeper Understanding and Reasoning on Realistic Long-context Multitasks*. arXiv:2412.15204 (`THUDM/LongBench-v2`).
 - Behnam et al. (2025). *RocketKV: Accelerating Long-Context LLM Inference via Two-Stage KV Cache Compression*. ICML 2025.
 - Chen et al. (2024). *ArkVale: Efficient Generative LLM Inference with Recallable Key-Value Eviction*. NeurIPS 2024.
 - Chen et al. (2025). *MagicPIG: LSH Sampling for Efficient LLM Generation*. ICLR 2025, arXiv:2410.16179.
@@ -475,6 +507,7 @@ python scripts/55_bench_v060_certified_eps_real.py --out reports/v060_certified_
 - Han et al. (2025). *PolarQuant: Quantizing KV Caches with Polar Transformation*. arXiv:2502.02617. (See also Wu et al., 2025, arXiv:2502.00527.)
 - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
 - Hooper et al. (2024). *KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization*. NeurIPS 2024, arXiv:2401.18079.
+- Hsieh et al. (2024). *RULER: What's the Real Context Size of Your Long-Context Language Models?*. COLM 2024, arXiv:2404.06654.
 - Kwon et al. (2023). *Efficient Memory Management for Large Language Model Serving with PagedAttention*. SOSP 2023.
 - Lee et al. (2024). *InfiniGen: Efficient Generative Inference of Large Language Models with Dynamic KV Cache Management*. OSDI 2024.
 - Li et al. (2026). *MomentKV: Closing the Directional Gap in KV Cache Eviction for Long-Context Inference*. arXiv:2606.01563.

@@ -295,6 +295,53 @@ def test_qwen4_and_gqa_handoff_model_fingerprint(tmp_path: Path) -> None:
     assert h1 == h2 and len(h1) == 64
 
 
+def test_qwen4_handoff_validates_nonzero_sbox_record_size(tmp_path: Path) -> None:
+    """Regression: Qwen4 .sbox record size is 2*Di + 4 bytes (includes 2-byte uint16 alignment pad)."""
+    mx = pytest.importorskip("mlx.core")
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        save_qwen4_session,
+    )
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "n_kv_heads": 2, "head_dim": 16, "idx_dim": 16})
+    c = HorizonQwen4LayerCache(
+        n_kv_heads=2,
+        head_dim=16,
+        idx_dim=16,
+        compress_ratio=4,
+        disk_path=tmp_path / "q4_sbox_live",
+        hot_window=8,
+        async_prefetch=False,
+    )
+    try:
+        # 256 cold tokens = 64 blocks = 1 complete super-box (default sbox_size=64 -> 2*16 + 4 = 36 bytes)
+        c.append_blocks(
+            mx.random.normal((1, 2, 256, 16)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, 256, 16)).astype(mx.bfloat16),
+            mx.random.normal((1, 64, 16)).astype(mx.float16),
+        )
+        c.update_hot(
+            mx.random.normal((1, 2, 8, 16)).astype(mx.bfloat16),
+            mx.random.normal((1, 2, 8, 16)).astype(mx.bfloat16),
+            8,
+        )
+        c.offset = 264
+        assert c.n_sboxes == 1
+
+        sdir = tmp_path / "q4_sbox_saved"
+        save_qwen4_session([c], sdir, model_id="example/qwen4-sbox", model_fingerprint=fp)
+
+        from horizonkv.handoff import compare_session_handoff
+
+        rep = validate_session_handoff(sdir, expected_family="qwen4", expected_model_fingerprint=fp)
+        assert rep["valid"] is True
+        cmp_rep = compare_session_handoff(sdir, sdir, expected_family="qwen4", expected_model_fingerprint=fp)
+        assert cmp_rep["exact_match"] is True
+    finally:
+        close_qwen4_cache([c])
+
+
 def test_encrypted_torch_mla_handoff_validation_and_tamper(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     from horizonkv.crypto import L4IntegrityError, generate_l4_key

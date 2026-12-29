@@ -70,18 +70,19 @@ Let `G = n_kv_heads`, `r = compress_ratio`, `D = head_dim`, `Di = idx_dim`, `S =
    - `v_i8`: `int8[G, r, D]` (`G * r * D` bytes), symmetric per-token quantized values
    - `ks_f16`: `float16[G, r]` (`2 * G * r` bytes), per-token key scales `max(|k|)/127` clamped to `[tiny_fp16, 65504]`
    - `vs_f16`: `float16[G, r]` (`2 * G * r` bytes), per-token value scales `max(|v|)/127` clamped to `[tiny_fp16, 65504]`
-   - Encrypted record size: plaintext size + `28` bytes (`12 B` nonce + `16 B` GCM tag).
+   - Encrypted record size: plaintext size + `20` bytes (`4 B` big-endian write epoch + `16 B` GCM tag; the 12-byte nonce is derived deterministically from `(domain, record_idx, write_epoch)`).
 
 2. **`.idx` (compressed QSAIndexer block keys)**
    - Plaintext (`n_blocks` records): `float16[Di]` (`2 * Di` bytes per block; `256 B` at `Di = 128`).
-   - Encrypted (`n_sboxes` pages): grouped into `S`-block pages of `S * 2 * Di` plaintext bytes + `28` bytes AEAD overhead (`16,412 B` per page at `S = 64, Di = 128`).
+   - Encrypted (`n_sboxes` pages): grouped into `S`-block pages of `S * 2 * Di` plaintext bytes + `20` bytes AEAD overhead (`16,404 B` per page at `S = 64, Di = 128`).
 
 3. **`.sbox` (`n_sboxes` records, covering `S` consecutive `.idx` blocks each)**
-   Each plaintext record (`2 * Di + 2` bytes; `258 B` at `Di = 128`):
+   Each plaintext record (`2 * Di + 4` bytes; `260 B` at `Di = 128`):
    - `bmin`: `int8[Di]` (`Di` bytes), outward-floored coordinate minimum (`floor(min_b / bscale)`)
    - `bmax`: `int8[Di]` (`Di` bytes), outward-ceiled coordinate maximum (`ceil(max_b / bscale)`)
    - `bscale`: `float16` (`2` bytes), outward-rounded scale `nextafter(max(|min|, |max|) / 127, +inf)`
-   - Encrypted record size: plaintext size + `28` bytes.
+   - `pad`: `uint16` (`2` bytes), zero-filled 4-byte alignment padding (`0`)
+   - Encrypted record size: plaintext size + `20` bytes.
 
 4. **Optional `.xq` exact-select per-key INT8 record (`exact_select=True`)**
    Each record is `Di + 4` bytes (`132 B` at `Di = 128`):
@@ -112,12 +113,12 @@ Let `d_c = kv_lora_rank`, `d_pe = qk_rope_head_dim`, `B = box_block_size` (defau
 1. **`.mla.blk` (`n_blocks` records)**
    - `cold_quant = "int8"`: plaintext size `B * (d_c + d_pe + 8)` bytes per block (`c_i8: int8[B, d_c]`, `pe_i8: int8[B, d_pe]`, `cs_f16: f16[B]`, `pes_f16: f16[B]`, `pos_i32: int32[B]`).
    - `cold_quant = "wht4"` or `"wht3"`: plaintext size `B * (wht_any_record_bytes(d_c, bits) + wht_any_record_bytes(d_pe, bits) + 4)` bytes per block (chunked power-of-2 WHT packed codes + scales + `pos_i32`).
-   - Encrypted record size: plaintext size + `28` bytes.
+   - Encrypted record size: plaintext size + `20` bytes.
 
 2. **`.mla.box` (`n_blocks` records) and `.mla.sbox` (`n_sboxes` records)**
    Each plaintext record is `2 * d_c + 2 * d_pe + 4` bytes:
    - `c_min: int8[d_c]`, `c_max: int8[d_c]`, `pe_min: int8[d_pe]`, `pe_max: int8[d_pe]`, `c_scale: float16`, `pe_scale: float16`.
-   - Encrypted record size: plaintext size + `28` bytes.
+   - Encrypted record size: plaintext size + `20` bytes.
 
 ---
 
@@ -166,7 +167,7 @@ Immediately following byte `160` is the concatenated payload `kv_payload || inde
 
 When `encrypt_l4=True` ([`SECURITY.md`](SECURITY.md)):
 - A 256-bit master key derives per-session and per-layer subkeys via HKDF-SHA256 (`info = "hkv-l4-aead-v1"`).
-- Each encrypted record has layout `[nonce: 12B | ciphertext: plain_bytes | gcm_tag: 16B]` (`+28 B` overhead).
+- Each encrypted fixed-size record has layout `[write_epoch: 4B BE | ciphertext: plain_bytes | gcm_tag: 16B]` (`+20 B` overhead; the 12-byte GCM nonce is derived deterministically from `(domain, record_idx, write_epoch)`).
 - AAD binds `(session_salt, layer_idx, domain, epoch, record_idx)` so blocks cannot be swapped across layers, files, epochs, or record indices.
 - Manifest JSON carries an HMAC-SHA256 signature verified before reading payloads.
 

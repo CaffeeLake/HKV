@@ -160,7 +160,7 @@ class TestVerifyReceipts(unittest.TestCase):
             "T4.rows",
         )
         extra_table = "\n| Col | Val |\n|---|---:|\n| Foo | `123` |\n"
-        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 23 README benchmark tables")
+        self._assert_readme_fails("## Reproduction commands", extra_table + "\n## Reproduction commands", "Expected 24 README benchmark tables")
 
     def test_adversarial_prose_bullets_extra_text_and_duplicates(self) -> None:
         ruler_prefix = "- Custom synthetic RULER-style subset"
@@ -547,6 +547,23 @@ class TestVerifyReceipts(unittest.TestCase):
             "v080_fused_flash_mbox_receipt.json",
             lambda d: d["real_gqa_qwen25_7b_8k"]["arms"]["gqa_res_int8"].__setitem__("host_l4_mib", 27.54),
             "Host RAM reduction check",
+        )
+
+    def test_v090_ruler_longbench_v2_table_and_receipt_mutations_fail(self) -> None:
+        self._assert_readme_fails(
+            "| **`Qwen4-35B-A3B · hkv_qwen4_l4`** | `64K` | **`86.5%`** | `50.0 / 100.0 / 100.0 / 87.5 / 95.0` |",
+            "| **`Qwen4-35B-A3B · hkv_qwen4_l4`** | `64K` | **`99.5%`** | `50.0 / 100.0 / 100.0 / 87.5 / 95.0` |",
+            "Table.V090.RulerLongBenchV2.row[3].col[2]",
+        )
+        self._assert_receipt_fails(
+            "v090_ruler_longbench_v2_qwen4_35b.json",
+            lambda d: d["models"][0]["arms"]["hkv_qwen4_l4"]["ruler"][0].__setitem__("score", 1.0),
+            "regraded=",
+        )
+        self._assert_receipt_fails(
+            "v090_ruler_longbench_v2_deepseek_v2_lite.json",
+            lambda d: d["models"][0]["arms"]["hkv_v08_res_wht4"]["longbench_v2"][0].__setitem__("prediction", ""),
+            "regraded extracted=",
         )
 
 

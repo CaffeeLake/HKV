@@ -323,7 +323,7 @@ def _qwen4_expected_record_sizes(lmeta: Mapping[str, Any], encrypted: bool) -> t
     sb = int(lmeta.get("sbox_size", 64))
     kv_plain = 2 * n_kv * cr * dh + 4 * n_kv * cr
     idx_plain = 2 * di
-    sbox_plain = 2 * di + 2
+    sbox_plain = 2 * di + 4
     ov = _AEAD_RECORD_OVERHEAD if encrypted else 0
     idx_page_plain = sb * idx_plain
     return kv_plain + ov, idx_plain, sbox_plain + ov, idx_page_plain + ov
