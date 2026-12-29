@@ -56,7 +56,7 @@ Used by `save_qwen4_session()` / `load_qwen4_session()` in `palimpsest/mlx_x0/qw
 - `model_fingerprint` / `model_hash`: optional canonical model fingerprint
 - `encryption`: `null` or AES-256-GCM metadata object (Section 5)
 - `layers`: list of `num_layers` entries in model order:
-  - Linear layers: `{"type": "arrays_cache", "layer_idx": li, ...}` (recurrent state stored inside `state.npz` under `L{li:02d}_ssm_*`)
+  - Linear layers: `{"type": "linear_arrays", "layer_idx": li, "n_slots": N, "slot_<i>_dtype": "..."}` (recurrent state stored inside `state.npz` under `L{li:02d}_s{slot}`)
   - Full-attention layers (`type == "hkv_full_attn"`):
     - `layer_idx`, `offset` (must be equal across all full-attention layers), `n_kv_heads`, `head_dim`, `idx_dim`, `compress_ratio` (`r`, typically `4`), `sbox_size` (typically `64`), `n_blocks`, `n_sboxes`, `rel_disk_prefix`, `hot_window`, `refresh_interval`, `refresh_phase`, `flush_phase`, `async_prefetch`, `exact_select`.
 
@@ -202,4 +202,23 @@ report = horizonkv.compare_session_handoff(
     expected_model_fingerprint=model,
 )
 assert report["exact_match"]
+```
+
+### Exporting Qwen4 v2 sessions from non-MLX engines (`Qwen4HandoffWriter`)
+
+Python/PyTorch/CUDA/ROCm prefill engines without MLX installed can stream Qwen4 v2 sessions directly via `horizonkv.Qwen4HandoffWriter`:
+
+```python
+import horizonkv
+
+with horizonkv.Qwen4HandoffWriter(
+    "/path/to/foreign_session",
+    num_layers=40,
+    model_id="Qwen/Qwen4-35B-A3B",
+    model_fingerprint=model_spec,
+) as writer:
+    writer.set_linear_layer_state(0, [conv_state, ssm_state])
+    writer.configure_full_attn_layer(3, n_kv_heads=2, head_dim=256, idx_dim=128)
+    writer.write_full_attn_layer_from_kv(3, k_post_rope, v_all, block_keys)
+    writer.finalize()
 ```

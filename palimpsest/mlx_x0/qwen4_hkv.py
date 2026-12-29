@@ -48,6 +48,7 @@ import numpy as np
 
 from horizonkv._gen_gc import (
     SessionGenerationPin,
+    SessionWriterLock,
     extract_generation_name,
     reclaim_superseded_generations,
 )
@@ -3672,7 +3673,9 @@ def save_qwen4_session(
             prev_root_files = []
     gen_rel = f"gen_{uuid.uuid4().hex[:8]}" if is_replacement else ""
     target_dir = (sdir / gen_rel) if gen_rel else sdir
+    staging_pin: Optional[SessionGenerationPin] = None
     if gen_rel:
+        staging_pin = SessionGenerationPin(sdir, gen_rel, strict_cross_process=True)
         target_dir.mkdir(parents=True, exist_ok=True)
 
     inplace_caches: list[HorizonQwen4LayerCache] = []
@@ -3907,38 +3910,41 @@ def save_qwen4_session(
             enc_meta["manifest_mac_hex"] = save_cipher.sign_manifest(
                 _canonical_qwen4_manifest_bytes(payload)
             )
-        tmp_meta = sdir / f".meta.tmp_{uuid.uuid4().hex[:8]}.json"
-        try:
-            with open(tmp_meta, "w") as f:
-                json.dump(payload, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(str(tmp_meta), str(sdir / "meta.json"))
-        except Exception:
-            tmp_meta.unlink(missing_ok=True)
-            raise
-        committed = True
-        _fsync_dir(sdir)
-        if inplace_caches:
-            inplace_pin = SessionGenerationPin(sdir, gen_rel)
-            for c in inplace_caches:
-                c._freeze_inplace_readonly()
-                if getattr(c, "_gen_pin", None) is None:
-                    c._gen_pin = inplace_pin.retain()
-            inplace_pin.release()
-        keep_rel_paths.append(state_file)
-        reclaim_superseded_generations(
-            sdir,
-            active_gen=gen_rel,
-            prev_root_files=prev_root_files,
-            keep_rel_paths=keep_rel_paths,
-        )
+        with SessionWriterLock(sdir):
+            tmp_meta = sdir / f".meta.tmp_{uuid.uuid4().hex[:8]}.json"
+            try:
+                with open(tmp_meta, "w") as f:
+                    json.dump(payload, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(str(tmp_meta), str(sdir / "meta.json"))
+            except Exception:
+                tmp_meta.unlink(missing_ok=True)
+                raise
+            committed = True
+            _fsync_dir(sdir)
+            if inplace_caches:
+                inplace_pin = SessionGenerationPin(sdir, gen_rel)
+                for c in inplace_caches:
+                    c._freeze_inplace_readonly()
+                    if getattr(c, "_gen_pin", None) is None:
+                        c._gen_pin = inplace_pin.retain()
+                inplace_pin.release()
+            keep_rel_paths.append(state_file)
+            reclaim_superseded_generations(
+                sdir,
+                active_gen=gen_rel,
+                prev_root_files=prev_root_files,
+                keep_rel_paths=keep_rel_paths,
+            )
         return sdir
     except Exception:
         if gen_rel and not committed:
             shutil.rmtree(target_dir, ignore_errors=True)
         raise
     finally:
+        if staging_pin is not None:
+            staging_pin.release()
         if owns_save_cipher and save_cipher is not None:
             save_cipher.release()
 
