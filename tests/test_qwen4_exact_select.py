@@ -77,17 +77,38 @@ def _assert_exact(c: HorizonQwen4LayerCache, keys_f16: np.ndarray, q_f: np.ndarr
     return n_surv
 
 
-def test_exact_index_bounds_contain_float32_score() -> None:
+@pytest.mark.parametrize("n", [0, 4095, 4096, 4097, 8195])
+def test_exact_index_bounds_contain_float32_score(n: int) -> None:
     rng = np.random.default_rng(3)
-    keys = _structured_keys(rng, 4096)
+    keys = _structured_keys(rng, n)
     q = (rng.standard_normal((4, DI)) * 2.0).astype(np.float32)
     codes, scale, rho = exact_index_encode(keys)
     assert codes.dtype == np.int8 and scale.dtype == np.float16 and rho.dtype == np.float16
     k_t = codes.astype(np.float64) * scale.astype(np.float64)[:, None]
     assert np.all(np.linalg.norm(keys.astype(np.float64) - k_t, axis=-1) <= rho.astype(np.float64))
     lo, hi = exact_index_bounds(q, codes, scale, rho, INV_SQ)
+    assert lo.shape == hi.shape == (n,)
+    assert lo.dtype == hi.dtype == np.float64
+    assert np.isfinite(lo).all() and np.isfinite(hi).all()
     sc, _ = _brute_topk(q, keys, keys.shape[0], 1)
     assert np.all(lo <= sc) and np.all(sc <= hi)
+    if n > 4096:
+        rows = slice(4094, 4098)
+        local = exact_index_bounds(q, codes[rows], scale[rows], rho[rows], INV_SQ)
+        np.testing.assert_allclose((lo[rows], hi[rows]), local, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "n, width, scales, radii",
+    [(0, DI - 1, 0, 0), (4096, DI, 4097, 4096), (4096, DI, 4096, 4097)],
+)
+def test_exact_index_bounds_reject_misaligned_inputs(n: int, width: int, scales: int, radii: int) -> None:
+    q = np.zeros((4, DI), dtype=np.float32)
+    codes = np.zeros((n, width), dtype=np.int8)
+    scale = np.ones(scales, dtype=np.float16)
+    rho = np.zeros(radii, dtype=np.float16)
+    with pytest.raises(ValueError):
+        exact_index_bounds(q, codes, scale, rho, INV_SQ)
 
 
 @pytest.mark.parametrize("mode", ["ram", "disk", "enc"])
