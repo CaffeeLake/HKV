@@ -470,3 +470,202 @@ def test_radix_encrypted_node_roundtrip_is_byte_exact(tmp_path: Path) -> None:
             f"record-length check would fail: {NODE_HEADER_BYTES}+{kv_b}+{idx_b}+{rec_b} "
             f"!= {len(on_disk)}"
         )
+
+
+def test_radix_concurrent_reads_bypass_blocked_writes_and_ryow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import horizonkv.radix as radix_mod
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "rw_sep"})
+    schema = {"num_layers": 4, "d_head": 128}
+    with RadixColdStore(tmp_path / "rw_sep", page_tokens=16, model_fingerprint=fp, layer_schema=schema) as store:
+        # Seed 4 persisted nodes first
+        pages = [
+            (list(range(p * 16, (p + 1) * 16)), bytes([p + 1]) * 4096)
+            for p in range(4)
+        ]
+        keys = store.put_chain(store.root_key, pages)
+        assert len(keys) == 4
+
+        write_started = threading.Event()
+        release_write = threading.Event()
+        orig_write = radix_mod._atomic_write_bytes
+
+        def _gated_write(dst: Path, data: bytes, **kwargs) -> None:
+            if dst.name == "node.hkvnode":
+                write_started.set()
+                assert release_write.wait(timeout=10.0)
+            orig_write(dst, data, **kwargs)
+
+        monkeypatch.setattr(radix_mod, "_atomic_write_bytes", _gated_write)
+        try:
+            # Queue an async background write of node 4 that blocks on release_write
+            new_toks = list(range(4 * 16, 5 * 16))
+            new_kv = b"\x55" * 4096
+            expected_k4 = store.chain_key(keys[3], new_toks)
+            wf = store.put_node_async(keys[3], new_toks, new_kv)
+            assert write_started.wait(timeout=5.0)
+
+            # Concurrent reads of persisted nodes 0..3 MUST complete while write 4 is blocked
+            recs = store.get_nodes(keys, max_workers=4)
+            assert [r.kv_bytes for r in recs] == [bytes([p + 1]) * 4096 for p in range(4)]
+            assert not wf.done()
+
+            # RYOW: a reader targeting the in-flight key waits ONLY for k4 and gets exact bytes
+            got_k4: list[bytes] = []
+
+            def _read_k4() -> None:
+                got_k4.append(store.get_node(expected_k4).kv_bytes)
+
+            reader_t = threading.Thread(target=_read_k4)
+            reader_t.start()
+            release_write.set()
+            assert wf.result(timeout=5.0) == expected_k4
+            reader_t.join(timeout=5.0)
+            assert not reader_t.is_alive()
+            assert got_k4 == [new_kv]
+            store.wait_writes()
+        finally:
+            release_write.set()
+
+
+def test_radix_inflight_prefix_dedup_and_put_chain_single_commit(tmp_path: Path) -> None:
+    import concurrent.futures
+    import threading
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "dedup"})
+    schema = {"num_layers": 4, "d_head": 128}
+
+    # 1) put_chain persists an 8-page chain in a single registry.json commit
+    with RadixColdStore(tmp_path / "single_commit", page_tokens=8, model_fingerprint=fp, layer_schema=schema) as store:
+        save_calls = 0
+        orig_save = store._save_registry_locked
+
+        def _counting_save() -> None:
+            nonlocal save_calls
+            save_calls += 1
+            orig_save()
+
+        store._save_registry_locked = _counting_save  # type: ignore[method-assign]
+        chain_pages = [(list(range(p * 8, (p + 1) * 8)), f"p{p}".encode() * 256) for p in range(8)]
+        keys = store.put_chain(store.root_key, chain_pages)
+        assert len(keys) == 8
+        assert save_calls == 1
+        assert [r.kv_bytes for r in store.get_nodes(keys)] == [p[1] for p in chain_pages]
+
+    # 2) 4 concurrent forked agents writing 6 shared prefix pages + 2 unique tail pages each
+    shared = [(list(range(p * 8, (p + 1) * 8)), bytes([10 + p]) * 2048) for p in range(6)]
+    branches = [
+        shared
+        + [
+            (list(range(1000 * (b + 1) + t * 8, 1000 * (b + 1) + (t + 1) * 8)), bytes([100 + b * 10 + t]) * 2048)
+            for t in range(2)
+        ]
+        for b in range(4)
+    ]
+
+    fork_dir = tmp_path / "fork_dedup"
+    with RadixColdStore(fork_dir, page_tokens=8, model_fingerprint=fp, layer_schema=schema) as store:
+        barrier = threading.Barrier(4)
+
+        def _worker(b: int) -> list[str]:
+            barrier.wait(timeout=5.0)
+            return store.put_chain(store.root_key, branches[b])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(_worker, b) for b in range(4)]
+            branch_keys = [f.result(timeout=15.0) for f in futs]
+
+        st = store.stats()
+        # 6 shared pages written ONCE + 4 * 2 unique branch pages = 14 total disk writes (18 dedup skips)
+        assert st["num_nodes"] == 14
+        assert st["nodes_written"] == 14
+        assert st["dedup_skips"] == 18
+        for b in range(4):
+            recs = store.get_nodes(branch_keys[b], max_workers=4)
+            assert [r.kv_bytes for r in recs] == [p[1] for p in branches[b]]
+
+    # Reopen from disk to confirm crash-safe single-commit persistence
+    with RadixColdStore(fork_dir, page_tokens=8, model_fingerprint=fp, layer_schema=schema) as reopened:
+        for b in range(4):
+            recs = reopened.get_nodes(branch_keys[b], max_workers=4)
+            assert [r.kv_bytes for r in recs] == [p[1] for p in branches[b]]
+
+
+def test_radix_writeback_touch_coalescing_preserves_lru_order(tmp_path: Path) -> None:
+    import time as _time
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "wb_touch"})
+    schema = {"num_layers": 2, "d_head": 64}
+    store_dir = tmp_path / "wb_touch"
+    with RadixColdStore(store_dir, page_tokens=8, model_fingerprint=fp, layer_schema=schema) as store:
+        p0 = store.put_node(store.root_key, list(range(0, 8)), kv_bytes=b"P" * 1024)
+        leaf_old = store.put_node(p0, list(range(8, 16)), kv_bytes=b"O" * 1024)
+        _time.sleep(0.02)
+        leaf_new = store.put_node(p0, list(range(16, 24)), kv_bytes=b"N" * 1024)
+
+        save_calls = 0
+        orig_save = store._save_registry_locked
+
+        def _counting_save() -> None:
+            nonlocal save_calls
+            save_calls += 1
+            orig_save()
+
+        store._save_registry_locked = _counting_save  # type: ignore[method-assign]
+        _time.sleep(0.02)
+        # Reading leaf_old updates dirty touch in RAM with ZERO registry.json fsyncs
+        assert store.get_node(leaf_old, touch=True).kv_bytes == b"O" * 1024
+        assert save_calls == 0
+        assert store.stats()["dirty_touches"] == 1
+
+        # Evict 1 leaf's worth of space -> evict_lru merges dirty touches first, so leaf_new evicts before leaf_old
+        total = store.total_disk_bytes()
+        evicted = store.evict_lru(max_disk_bytes=total - 1)
+        assert evicted == [leaf_new]
+        assert store.has_node(leaf_old) is True
+        assert store.has_node(leaf_new) is False
+
+
+def test_radix_o_direct_and_encrypted_concurrent_roundtrip(tmp_path: Path) -> None:
+    fp = compute_model_fingerprint({"arch": "deepseek_v3", "case": "odirect_enc"})
+    schema = {"num_layers": 2, "kv_lora_rank": 64}
+    key = b"\xa5" * 32
+    store_dir = tmp_path / "odirect_enc"
+
+    with RadixColdStore(
+        store_dir,
+        page_tokens=8,
+        model_fingerprint=fp,
+        layer_schema=schema,
+        encryption_key=key,
+        require_encryption=True,
+        use_o_direct=True,
+    ) as store:
+        pages = [
+            (list(range(p * 8, (p + 1) * 8)), (b"\x0a" + bytes([p])) * 2048, b"\x0b" * 132 if p == 1 else None, b"\x0c" * 64 if p == 2 else None)
+            for p in range(4)
+        ]
+        keys = store.put_chain(store.root_key, pages)
+        # Monotonic upgrade on node 0 adds recurrent snapshot while keeping KV intact
+        store.put_node(store.root_key, pages[0][0], pages[0][1], recurrent_bytes=b"rec0")
+        recs = store.get_nodes(keys, max_workers=4)
+        assert recs[0].kv_bytes == pages[0][1] and recs[0].recurrent_bytes == b"rec0"
+        assert recs[1].index_bytes == b"\x0b" * 132
+        assert recs[2].recurrent_bytes == b"\x0c" * 64
+        assert recs[3].kv_bytes == pages[3][1]
+
+    with RadixColdStore(
+        store_dir,
+        page_tokens=8,
+        model_fingerprint=fp,
+        layer_schema=schema,
+        encryption_key=key,
+        require_encryption=True,
+        use_o_direct=True,
+    ) as reopened:
+        recs = reopened.get_nodes(keys, max_workers=4)
+        assert [r.kv_bytes for r in recs] == [p[1] for p in pages]
+        assert recs[0].recurrent_bytes == b"rec0"
