@@ -3396,13 +3396,21 @@ class HorizonQwen4Attention(nn.Module):
 
 def register_qwen4_mlx() -> bool:
     """Register qwen4_moe / qwen4_moe_text -> qwen4_exp in mlx_lm MODEL_REMAPPING if available."""
+    remapping = None
     try:
-        from mlx_lm.models import MODEL_REMAPPING
-    except ImportError:
-        return False
+        from mlx_lm.models import MODEL_REMAPPING as _rm
 
-    MODEL_REMAPPING.setdefault("qwen4_moe", "qwen4_exp")
-    MODEL_REMAPPING.setdefault("qwen4_moe_text", "qwen4_exp")
+        remapping = _rm
+    except ImportError:
+        try:
+            from mlx_lm.utils import MODEL_REMAPPING as _rm
+
+            remapping = _rm
+        except ImportError:
+            return False
+
+    remapping.setdefault("qwen4_moe", "qwen4_exp")
+    remapping.setdefault("qwen4_moe_text", "qwen4_exp")
     return True
 
 
@@ -4276,8 +4284,11 @@ def prefill_qwen4_layerwise_l4(
     - Bounds transient KV VRAM to 1/10th of Stock Qwen4 KV (~326 MiB at 128K) while preserving
       exact Stock QSAIndexer prefill outputs and 100% compatible L4 archives for decode & save_session.
     """
-    from mlx_lm.layers.attention import create_attention_mask
-    from mlx_lm.layers.recurrent import create_ssm_mask
+    try:
+        from mlx_lm.layers.attention import create_attention_mask
+        from mlx_lm.layers.recurrent import create_ssm_mask
+    except ImportError:
+        from mlx_lm.models.base import create_attention_mask, create_ssm_mask
     from mlx_lm.models.cache import CacheList, KVCache
 
     ids = input_ids.astype(mx.int32) if isinstance(input_ids, mx.array) else mx.array(input_ids, dtype=mx.int32)

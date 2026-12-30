@@ -28,6 +28,14 @@ Optional extras and toolchains:
 On Windows, see [`WINDOWS.md`](WINDOWS.md) for verified install steps, ignored
 POSIX-only tests, and the CUDA benchmark command.
 
+On AMD ROCm, compiling the native HIP extension (`horizonkv/csrc/flash_decode_int8.cu`)
+via `torch.utils.cpp_extension` requires a full ROCm installation (device bitcode
+plus Thrust headers), `ninja` on `PATH`, and `PYTORCH_ROCM_ARCH=<gfx...>` (for
+example `gfx1151` or `gfx1201`). Pip-only `rocm-sdk` wheels omit `<thrust/complex.h>`
+and place `amdgcn/bitcode` at a non-standard path, so they cannot JIT-build the
+native HIP kernel out of the box (though Python/PyTorch ROCm benchmarks such as
+`scripts/53_bench_hf_torch_mla_e2e.py` still run).
+
 ## Running the tests
 
 ```bash
@@ -43,7 +51,10 @@ The suite is organized by backend and concern:
 | `test_torch_mla.py` | PyTorch/CUDA MLA backend: absorbed-MLA parity, NVMe L4 `.mla.box`/`.mla.sbox`, needle recall, session save/resume |
 | `test_native.py` | Shared pure-Zig native core parity (`Aes256Gcm`, parallel `pread`, SIMD box scoring, fallback when disabled) |
 | `test_direct_io.py` | Standalone Linux `O_DIRECT` `DirectIOFile` and `AsyncDirectPrefetcher` (auto-skips without POSIX `pread`/`pwrite`) |
-| `test_flash_decode_cuda.py` | Portable HIP/CUDA Split-K INT8 GQA FlashDecode kernel and CPU float32 fallback |
+| `test_flash_decode_cuda.py` | Portable HIP/CUDA Split-K INT8 GQA FlashDecode kernel (`head_dim in {64, 128, 256}`) and CPU float32 fallback |
+| `test_qwen4_handoff_writer.py` | Zero-MLX streaming Qwen4 v2 handoff writer, encrypted `.idx` pages, and MLX round-trip parity |
+| `test_ruler_longbench_v2_torch.py` | PyTorch CUDA/ROCm/CPU backend for `scripts/58_bench_ruler_longbench_v2.py` |
+| `test_zipback.py` | Bit-exact BF16 LUT-12 codec (all 65,536 patterns) and `ZipBackHostTier` write-back accounting |
 | `test_horizonkv_universal.py` | `attach()`, GQA / Qwen3.5 / MLA / Qwen4 cache protocol, dropped-KV accounting |
 | `test_mlx_x0.py`, `test_x0_prefill.py` | Apple Silicon MLX engine paths (require `mlx`) |
 | `test_crypto.py` | AES-256-GCM L4 encryption, tamper rejection, crypto-shredding, and CLI sitehook |

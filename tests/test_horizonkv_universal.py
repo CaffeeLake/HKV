@@ -474,7 +474,8 @@ def test_hkv_cli_wrap_tf_info_and_sitehook(tmp_path: Path, capsys):
         "import mlx_lm, mlx_lm.utils as u, mlx_lm.models as m; "
         "assert getattr(mlx_lm.load, '_horizonkv_wrapped', False), 'mlx_lm.load not wrapped'; "
         "assert getattr(u.load, '_horizonkv_wrapped', False), 'mlx_lm.utils.load not wrapped'; "
-        "assert m.MODEL_REMAPPING.get('qwen4_moe') == 'qwen4_exp'; "
+        "rm = getattr(m, 'MODEL_REMAPPING', getattr(u, 'MODEL_REMAPPING', {})); "
+        "assert rm.get('qwen4_moe') == 'qwen4_exp'; "
         "print('SITEHOOK_OK')"
     )
     proc = subprocess.run(
@@ -3034,8 +3035,11 @@ import importlib
 import os
 import mlx.core as mx
 import mlx_lm
-from mlx_lm.models.qwen2.config import ModelArgs
-from mlx_lm.models.qwen2.model import Model
+try:
+    from mlx_lm.models.qwen2.config import ModelArgs
+    from mlx_lm.models.qwen2.model import Model
+except ImportError:
+    from mlx_lm.models.qwen2 import Model, ModelArgs
 import horizonkv
 attach_mod = importlib.import_module("horizonkv.attach")
 

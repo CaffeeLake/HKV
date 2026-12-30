@@ -902,7 +902,10 @@ def format_info() -> str:
 
         mlx_lm_ver = getattr(mlx_lm, "__version__", "installed")
         try:
-            from mlx_lm.models import MODEL_REMAPPING  # noqa: F401
+            try:
+                from mlx_lm.models import MODEL_REMAPPING  # noqa: F401
+            except ImportError:
+                from mlx_lm.utils import MODEL_REMAPPING  # noqa: F401
             from mlx_lm.models import qwen4_exp  # noqa: F401
 
             qwen4_status = "OK (qwen4_exp + MODEL_REMAPPING available)"

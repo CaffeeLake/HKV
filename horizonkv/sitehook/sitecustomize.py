@@ -162,6 +162,13 @@ def _patch_loaded_module(fullname: str, module: Any) -> None:
         return
 
     if fullname == "mlx_lm.utils":
+        try:
+            remapping = getattr(module, "MODEL_REMAPPING", None)
+            if isinstance(remapping, dict):
+                remapping.setdefault("qwen4_moe", "qwen4_exp")
+                remapping.setdefault("qwen4_moe_text", "qwen4_exp")
+        except Exception:
+            pass
         if hasattr(module, "load"):
             module.load = _wrap_load_fn(module.load)
         if hasattr(module, "sharded_load"):

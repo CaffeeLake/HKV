@@ -844,7 +844,11 @@ def test_torch_first_prefill_tiles_scores_and_matches_dense(monkeypatch: pytest.
 
 def test_import_horizonkv_exposes_and_runs_register_qwen4():
     import horizonkv
-    from mlx_lm.models import MODEL_REMAPPING
+
+    try:
+        from mlx_lm.models import MODEL_REMAPPING
+    except ImportError:
+        from mlx_lm.utils import MODEL_REMAPPING
 
     assert hasattr(horizonkv, "register_qwen4")
     assert MODEL_REMAPPING.get("qwen4_moe") == "qwen4_exp"
