@@ -27,6 +27,8 @@ __all__ = [
     "SECTOR_SIZE",
     "DirectIOFile",
     "AsyncDirectPrefetcher",
+    "DirectIOScheduler",
+    "coalesce_spans",
     "supports_o_direct",
 ]
 
@@ -477,8 +479,136 @@ class DirectIOFile:
         self.close()
 
 
+def coalesce_spans(
+    spans: Sequence[tuple[int, int]],
+    *,
+    max_coalesce_bytes: int = 2 * 1024 * 1024,
+    max_gap_bytes: int = 0,
+    align_sectors: bool = False,
+) -> list[tuple[int, int, list[tuple[int, int, int]]]]:
+    """Merge adjacent, overlapping, or nearby ``(offset, size)`` read spans.
+
+    Returns a list of ``(run_offset, run_size, slices)`` tuples where each
+    element of ``slices`` is ``(orig_index, rel_offset, length)`` mapping bytes
+    out of the coalesced read back into the caller's original span order.
+    Zero-length spans are omitted from I/O runs and return ``b""`` directly.
+    """
+    if max_coalesce_bytes <= 0:
+        raise ValueError(f"max_coalesce_bytes must be positive, got {max_coalesce_bytes}")
+    if max_gap_bytes < 0:
+        raise ValueError(f"max_gap_bytes must be non-negative, got {max_gap_bytes}")
+
+    non_empty: list[tuple[int, int, int]] = []
+    for idx, (off_raw, sz_raw) in enumerate(spans):
+        off = int(off_raw)
+        sz = int(sz_raw)
+        if off < 0 or sz < 0:
+            raise ValueError(f"Invalid span at index {idx}: offset={off}, size={sz}")
+        if sz > 0:
+            non_empty.append((off, sz, idx))
+
+    if not non_empty:
+        return []
+
+    non_empty.sort(key=lambda item: (item[0], -item[1], item[2]))
+    runs: list[tuple[int, int, list[tuple[int, int, int]]]] = []
+    run_start, first_sz, first_idx = non_empty[0]
+    run_end = run_start + first_sz
+    run_items: list[tuple[int, int, int]] = [(first_idx, run_start, first_sz)]
+
+    for off, sz, idx in non_empty[1:]:
+        end = off + sz
+        cand_end = max(run_end, end)
+        if align_sectors:
+            contiguous = _align_down(off) <= _align_up(run_end) + max_gap_bytes
+        else:
+            contiguous = off <= run_end + max_gap_bytes
+        if contiguous and (cand_end - run_start) <= max_coalesce_bytes:
+            run_end = cand_end
+            run_items.append((idx, off, sz))
+        else:
+            runs.append(
+                (
+                    run_start,
+                    run_end - run_start,
+                    [(i, o - run_start, s) for i, o, s in run_items],
+                )
+            )
+            run_start = off
+            run_end = end
+            run_items = [(idx, off, sz)]
+
+    runs.append(
+        (
+            run_start,
+            run_end - run_start,
+            [(i, o - run_start, s) for i, o, s in run_items],
+        )
+    )
+    return runs
+
+
+def _combine_run_futures(
+    total_items: int,
+    run_futs: list[tuple[concurrent.futures.Future[bytes], list[tuple[int, int, int]]]],
+) -> concurrent.futures.Future[list[bytes]]:
+    """Combine per-run read futures without occupying a worker thread (deadlock-free)."""
+    out_fut: concurrent.futures.Future[list[bytes]] = concurrent.futures.Future()
+    if not run_futs:
+        out_fut.set_result([b""] * total_items)
+        return out_fut
+
+    results: list[bytes] = [b""] * total_items
+    lock = threading.Lock()
+    remaining = len(run_futs)
+    first_exc: Optional[BaseException] = None
+
+    def _on_done(
+        fut: concurrent.futures.Future[bytes],
+        slices: list[tuple[int, int, int]],
+    ) -> None:
+        nonlocal remaining, first_exc
+        if fut.cancelled():
+            exc: Optional[BaseException] = concurrent.futures.CancelledError()
+            data: Optional[bytes] = None
+        else:
+            exc = fut.exception()
+            data = None if exc is not None else fut.result()
+
+        done_now = False
+        with lock:
+            if exc is not None:
+                if first_exc is None:
+                    first_exc = exc
+            elif first_exc is None and data is not None:
+                mv = memoryview(data)
+                data_len = len(data)
+                for orig_idx, rel_off, length in slices:
+                    if rel_off == 0 and length == data_len:
+                        results[orig_idx] = data
+                    else:
+                        results[orig_idx] = bytes(mv[rel_off : rel_off + length])
+            remaining -= 1
+            done_now = remaining == 0
+
+        if done_now and not out_fut.done():
+            if first_exc is not None:
+                out_fut.set_exception(first_exc)
+            else:
+                out_fut.set_result(results)
+
+    for fut, slices in run_futs:
+        fut.add_done_callback(lambda f, s=slices: _on_done(f, s))
+    return out_fut
+
+
 class AsyncDirectPrefetcher:
-    """Overlaps parallel background NVMe ``DirectIOFile`` reads with GPU compute."""
+    """Overlaps parallel background NVMe ``DirectIOFile`` reads with GPU compute.
+
+    Adjacent/overlapping spans are optionally coalesced before submission, and
+    batch results are gathered via non-blocking completion callbacks so
+    concurrent callers can never deadlock the worker pool.
+    """
 
     def __init__(self, max_workers: int = 4) -> None:
         self._pool = concurrent.futures.ThreadPoolExecutor(
@@ -490,19 +620,47 @@ class AsyncDirectPrefetcher:
         self,
         dio: DirectIOFile,
         spans: Sequence[tuple[int, int]],
+        *,
+        drop_cache: bool = True,
+        coalesce: bool = True,
+        max_coalesce_bytes: int = 2 * 1024 * 1024,
+        max_gap_bytes: int = 0,
     ) -> concurrent.futures.Future[list[bytes]]:
         """Submit ``(offset, size)`` reads across the worker pool and return a combined Future."""
         span_list = [(int(off), int(sz)) for off, sz in spans]
-        if len(span_list) <= 1:
-            return self._pool.submit(lambda: [dio.pread(sz, off) for off, sz in span_list])
+        for idx, (off, sz) in enumerate(span_list):
+            if off < 0 or sz < 0:
+                raise ValueError(f"Invalid span at index {idx}: offset={off}, size={sz}")
 
-        item_futs = [self._pool.submit(dio.pread, sz, off) for off, sz in span_list]
+        if not span_list:
+            fut: concurrent.futures.Future[list[bytes]] = concurrent.futures.Future()
+            fut.set_result([])
+            return fut
 
-        def _gather() -> list[bytes]:
-            concurrent.futures.wait(item_futs)
-            return [f.result() for f in item_futs]
+        if coalesce:
+            runs = coalesce_spans(
+                span_list,
+                max_coalesce_bytes=max_coalesce_bytes,
+                max_gap_bytes=max_gap_bytes,
+                align_sectors=dio.is_o_direct,
+            )
+        else:
+            runs = [
+                (off, sz, [(idx, 0, sz)])
+                for idx, (off, sz) in enumerate(span_list)
+                if sz > 0
+            ]
 
-        return self._pool.submit(_gather)
+        if not runs:
+            fut = concurrent.futures.Future()
+            fut.set_result([b""] * len(span_list))
+            return fut
+
+        run_futs = [
+            (self._pool.submit(dio.pread, run_sz, run_off, drop_cache=drop_cache), slices)
+            for run_off, run_sz, slices in runs
+        ]
+        return _combine_run_futures(len(span_list), run_futs)
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
@@ -512,3 +670,348 @@ class AsyncDirectPrefetcher:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
+
+
+class _InflightWrite:
+    __slots__ = ("dio", "start", "end", "future")
+
+    def __init__(
+        self,
+        dio: DirectIOFile,
+        start: int,
+        end: int,
+        future: concurrent.futures.Future[int],
+    ) -> None:
+        self.dio = dio
+        self.start = start
+        self.end = end
+        self.future = future
+
+
+class DirectIOScheduler:
+    """Separated read/write NVMe scheduler for ``DirectIOFile``.
+
+    Keeps foreground reads on a dedicated concurrent read pool (default 4
+    workers) and background writes / ``fdatasync`` calls on a separate write
+    lane (default 1 FIFO worker) so cold restores never stall behind queued
+    spill writes or flushes:
+    - Reads targeting non-overlapping byte ranges (or different files) execute
+      immediately on the read pool with zero wait on queued background writes.
+    - Reads overlapping an in-flight write on the *same* ``DirectIOFile`` wait
+      only for those overlapping write future(s) to finish before issuing
+      ``pread``, preserving strict read-your-own-writes consistency.
+    - Multi-span reads support adjacent/overlapping span coalescing via
+      :func:`coalesce_spans` and deadlock-free callback gathering.
+    """
+
+    def __init__(self, *, read_workers: int = 4, write_workers: int = 1) -> None:
+        self._read_workers = max(1, int(read_workers))
+        self._write_workers = max(1, int(write_workers))
+        self._read_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._read_workers,
+            thread_name_prefix="hkv-dio-rd",
+        )
+        self._write_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._write_workers,
+            thread_name_prefix="hkv-dio-wr",
+        )
+        self._lock = threading.Lock()
+        self._inflight_writes: dict[int, list[_InflightWrite]] = {}
+        self._inflight_syncs: dict[int, list[concurrent.futures.Future[None]]] = {}
+        self._closed = False
+        self._reads_submitted = 0
+        self._read_runs_issued = 0
+        self._writes_submitted = 0
+        self._syncs_submitted = 0
+        self._bytes_read = 0
+        self._bytes_written = 0
+        self._read_write_waits = 0
+
+    def _effective_range(self, dio: DirectIOFile, offset: int, size: int) -> tuple[int, int]:
+        end = offset + size
+        if dio.is_o_direct:
+            return _align_down(offset), _align_up(end)
+        return offset, end
+
+    def _overlapping_write_futures_locked(
+        self,
+        dio: DirectIOFile,
+        start: int,
+        end: int,
+    ) -> list[concurrent.futures.Future[int]]:
+        entries = self._inflight_writes.get(id(dio))
+        if not entries:
+            return []
+        return [e.future for e in entries if e.start < end and start < e.end]
+
+    def _retire_write(self, dio_id: int, entry: _InflightWrite) -> None:
+        with self._lock:
+            entries = self._inflight_writes.get(dio_id)
+            if entries is not None:
+                try:
+                    entries.remove(entry)
+                except ValueError:
+                    pass
+                if not entries:
+                    self._inflight_writes.pop(dio_id, None)
+
+    def _retire_sync(self, dio_id: int, fut: concurrent.futures.Future[None]) -> None:
+        with self._lock:
+            entries = self._inflight_syncs.get(dio_id)
+            if entries is not None:
+                try:
+                    entries.remove(fut)
+                except ValueError:
+                    pass
+                if not entries:
+                    self._inflight_syncs.pop(dio_id, None)
+
+    def submit_write(
+        self,
+        dio: DirectIOFile,
+        data: Union[bytes, bytearray, memoryview],
+        offset: int,
+        *,
+        drop_cache: bool = True,
+        copy_mutable: bool = True,
+    ) -> concurrent.futures.Future[int]:
+        """Queue a background write on the dedicated write lane."""
+        off = int(offset)
+        if off < 0:
+            raise ValueError(f"Invalid write offset: {off}")
+        payload: Union[bytes, bytearray, memoryview] = (
+            data if (isinstance(data, bytes) or not copy_mutable) else bytes(memoryview(data))
+        )
+        size = len(payload)
+        if size == 0:
+            fut: concurrent.futures.Future[int] = concurrent.futures.Future()
+            fut.set_result(0)
+            return fut
+
+        dio_id = id(dio)
+        eff_start, eff_end = self._effective_range(dio, off, size)
+        out_fut: concurrent.futures.Future[int] = concurrent.futures.Future()
+        entry = _InflightWrite(dio, eff_start, eff_end, out_fut)
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DirectIOScheduler is closed")
+            deps = (
+                self._overlapping_write_futures_locked(dio, eff_start, eff_end)
+                if self._write_workers > 1
+                else []
+            )
+            self._inflight_writes.setdefault(dio_id, []).append(entry)
+            self._writes_submitted += 1
+            self._bytes_written += size
+
+        def _run_write() -> None:
+            try:
+                if deps:
+                    concurrent.futures.wait(deps)
+                nw = dio.pwrite(payload, off, drop_cache=drop_cache)
+                if not out_fut.done():
+                    out_fut.set_result(nw)
+            except BaseException as exc:
+                if not out_fut.done():
+                    out_fut.set_exception(exc)
+            finally:
+                self._retire_write(dio_id, entry)
+
+        try:
+            self._write_pool.submit(_run_write)
+        except BaseException:
+            self._retire_write(dio_id, entry)
+            raise
+        return out_fut
+
+    def submit_fdatasync(self, dio: DirectIOFile) -> concurrent.futures.Future[None]:
+        """Queue an ``fdatasync`` on the write lane ordered after all prior writes to ``dio``."""
+        dio_id = id(dio)
+        out_fut: concurrent.futures.Future[None] = concurrent.futures.Future()
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DirectIOScheduler is closed")
+            deps = (
+                [e.future for e in self._inflight_writes.get(dio_id, ())]
+                if self._write_workers > 1
+                else []
+            )
+            self._inflight_syncs.setdefault(dio_id, []).append(out_fut)
+            self._syncs_submitted += 1
+
+        def _run_sync() -> None:
+            try:
+                if deps:
+                    concurrent.futures.wait(deps)
+                dio.fdatasync()
+                if not out_fut.done():
+                    out_fut.set_result(None)
+            except BaseException as exc:
+                if not out_fut.done():
+                    out_fut.set_exception(exc)
+            finally:
+                self._retire_sync(dio_id, out_fut)
+
+        try:
+            self._write_pool.submit(_run_sync)
+        except BaseException:
+            self._retire_sync(dio_id, out_fut)
+            raise
+        return out_fut
+
+    def _submit_read_run(
+        self,
+        dio: DirectIOFile,
+        size: int,
+        offset: int,
+        *,
+        drop_cache: bool,
+    ) -> concurrent.futures.Future[bytes]:
+        eff_start, eff_end = self._effective_range(dio, offset, size)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DirectIOScheduler is closed")
+            deps = self._overlapping_write_futures_locked(dio, eff_start, eff_end)
+            self._read_runs_issued += 1
+            self._bytes_read += size
+            if deps:
+                self._read_write_waits += 1
+
+        def _run_read() -> bytes:
+            if deps:
+                concurrent.futures.wait(deps)
+            return dio.pread(size, offset, drop_cache=drop_cache)
+
+        return self._read_pool.submit(_run_read)
+
+    def submit_read(
+        self,
+        dio: DirectIOFile,
+        size: int,
+        offset: int,
+        *,
+        drop_cache: bool = True,
+    ) -> concurrent.futures.Future[bytes]:
+        """Submit a single foreground read on the dedicated read pool."""
+        sz = int(size)
+        off = int(offset)
+        if sz < 0 or off < 0:
+            raise ValueError(f"Invalid read arguments: size={sz}, offset={off}")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DirectIOScheduler is closed")
+            self._reads_submitted += 1
+        if sz == 0:
+            fut: concurrent.futures.Future[bytes] = concurrent.futures.Future()
+            fut.set_result(b"")
+            return fut
+        return self._submit_read_run(dio, sz, off, drop_cache=drop_cache)
+
+    def submit_read_batch(
+        self,
+        dio: DirectIOFile,
+        spans: Sequence[tuple[int, int]],
+        *,
+        drop_cache: bool = True,
+        coalesce: bool = True,
+        max_coalesce_bytes: int = 2 * 1024 * 1024,
+        max_gap_bytes: int = 0,
+    ) -> concurrent.futures.Future[list[bytes]]:
+        """Submit a batch of foreground ``(offset, size)`` reads on the dedicated read pool."""
+        span_list = [(int(off), int(sz)) for off, sz in spans]
+        for idx, (off, sz) in enumerate(span_list):
+            if off < 0 or sz < 0:
+                raise ValueError(f"Invalid span at index {idx}: offset={off}, size={sz}")
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("DirectIOScheduler is closed")
+            self._reads_submitted += len(span_list)
+
+        if not span_list:
+            fut: concurrent.futures.Future[list[bytes]] = concurrent.futures.Future()
+            fut.set_result([])
+            return fut
+
+        if coalesce:
+            runs = coalesce_spans(
+                span_list,
+                max_coalesce_bytes=max_coalesce_bytes,
+                max_gap_bytes=max_gap_bytes,
+                align_sectors=dio.is_o_direct,
+            )
+        else:
+            runs = [
+                (off, sz, [(idx, 0, sz)])
+                for idx, (off, sz) in enumerate(span_list)
+                if sz > 0
+            ]
+
+        if not runs:
+            fut = concurrent.futures.Future()
+            fut.set_result([b""] * len(span_list))
+            return fut
+
+        run_futs = [
+            (self._submit_read_run(dio, run_sz, run_off, drop_cache=drop_cache), slices)
+            for run_off, run_sz, slices in runs
+        ]
+        return _combine_run_futures(len(span_list), run_futs)
+
+    def flush_writes(self, dio: Optional[DirectIOFile] = None) -> None:
+        """Wait for all currently queued background writes/syncs (optionally for one file)."""
+        with self._lock:
+            if dio is not None:
+                dio_id = id(dio)
+                futs: list[concurrent.futures.Future] = [
+                    e.future for e in self._inflight_writes.get(dio_id, ())
+                ]
+                futs.extend(self._inflight_syncs.get(dio_id, ()))
+            else:
+                futs = [
+                    e.future
+                    for entries in self._inflight_writes.values()
+                    for e in entries
+                ]
+                for syncs in self._inflight_syncs.values():
+                    futs.extend(syncs)
+        if not futs:
+            return
+        concurrent.futures.wait(futs)
+        for fut in futs:
+            fut.result()
+
+    def stats(self) -> dict[str, int]:
+        """Return scheduler I/O counters."""
+        with self._lock:
+            inflight_w = sum(len(v) for v in self._inflight_writes.values())
+            inflight_s = sum(len(v) for v in self._inflight_syncs.values())
+            return {
+                "read_workers": self._read_workers,
+                "write_workers": self._write_workers,
+                "reads_submitted": self._reads_submitted,
+                "read_runs_issued": self._read_runs_issued,
+                "writes_submitted": self._writes_submitted,
+                "syncs_submitted": self._syncs_submitted,
+                "bytes_read": self._bytes_read,
+                "bytes_written": self._bytes_written,
+                "read_write_waits": self._read_write_waits,
+                "inflight_writes": inflight_w,
+                "inflight_syncs": inflight_s,
+            }
+
+    def close(self, *, wait: bool = True) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._write_pool.shutdown(wait=wait)
+        self._read_pool.shutdown(wait=wait)
+
+    def __enter__(self) -> "DirectIOScheduler":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(wait=True)

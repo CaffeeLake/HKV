@@ -17,6 +17,8 @@ from horizonkv.direct_io import (
     SECTOR_SIZE,
     AsyncDirectPrefetcher,
     DirectIOFile,
+    DirectIOScheduler,
+    coalesce_spans,
     supports_o_direct,
 )
 from horizonkv.eps_attention import (
@@ -110,6 +112,8 @@ __all__: list[str] = [
     "SECTOR_SIZE",
     "DirectIOFile",
     "AsyncDirectPrefetcher",
+    "DirectIOScheduler",
+    "coalesce_spans",
     "supports_o_direct",
     "native_available",
     "native_info",
