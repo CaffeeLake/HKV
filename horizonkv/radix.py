@@ -28,6 +28,7 @@ Also supports:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -78,6 +79,8 @@ _NODE_DOMAIN = b"hkv-radix-node-v1\x00"
 _FP16_MIN_POS = np.float64(np.finfo(np.float16).tiny)
 
 _IS_WINDOWS = sys.platform == "win32"
+_IS_DARWIN = sys.platform == "darwin"
+_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 msvcrt: Any = None
 fcntl: Any = None
 if _IS_WINDOWS:
@@ -90,6 +93,7 @@ else:
         import fcntl  # type: ignore[assignment]
     except ImportError:
         fcntl = None
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 48
 
 
 # ---------------------------------------------------------------------------
@@ -485,9 +489,43 @@ class _FileLock:
             self._fd = -1
 
 
-def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+def _drop_fd_cache(fd: int) -> None:
+    if fd < 0:
+        return
+    if _IS_DARWIN and fcntl is not None:
+        try:
+            fcntl.fcntl(fd, _F_NOCACHE, 1)
+        except OSError:
+            pass
+    elif (not _IS_WINDOWS) and _HAS_FADVISE:
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def _atomic_write_bytes(
+    dst: Path,
+    data: bytes,
+    *,
+    drop_page_cache: bool = False,
+    use_o_direct: bool = False,
+) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}")
+    if use_o_direct:
+        from horizonkv.direct_io import DirectIOFile
+
+        try:
+            with DirectIOFile(tmp, truncate=True, use_o_direct=True) as dio:
+                dio.pwrite(data, 0, drop_cache=drop_page_cache)
+                dio.fdatasync()
+            os.replace(str(tmp), str(dst))
+            return
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
     # O_BINARY is required on Windows: without it os.write runs in text mode and
     # translates every 0x0a byte to 0x0d 0x0a, silently growing binary records
     # (encrypted .hkvnode payloads contain 0x0a bytes at random, corrupting the
@@ -495,6 +533,8 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> None:
     # and torch_mla._O_BIN.
     fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_BIN, 0o600)
     try:
+        if drop_page_cache and _IS_DARWIN:
+            _drop_fd_cache(fd)
         mv = memoryview(data)
         off = 0
         while off < len(mv):
@@ -503,12 +543,60 @@ def _atomic_write_bytes(dst: Path, data: bytes) -> None:
                 raise OSError(f"Short write to {tmp}")
             off += nw
         os.fsync(fd)
+        if drop_page_cache and not _IS_DARWIN:
+            _drop_fd_cache(fd)
     except Exception:
         os.close(fd)
         tmp.unlink(missing_ok=True)
         raise
     os.close(fd)
     os.replace(str(tmp), str(dst))
+
+
+def _read_file_bytes(
+    path: Path,
+    *,
+    fd: Optional[int] = None,
+    drop_page_cache: bool = True,
+    use_o_direct: bool = False,
+) -> bytes:
+    """Read a whole binary file with optional O_DIRECT or page-cache bypass, closing ``fd`` if passed."""
+    if use_o_direct and fd is None:
+        from horizonkv.direct_io import DirectIOFile
+
+        with DirectIOFile(path, read_only=True, use_o_direct=True) as dio:
+            return dio.pread(dio.logical_size, 0, drop_cache=drop_page_cache)
+
+    own_fd = fd if fd is not None else os.open(str(path), os.O_RDONLY | _O_BIN)
+    try:
+        if drop_page_cache and _IS_DARWIN:
+            _drop_fd_cache(own_fd)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(own_fd, 4 * 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        if drop_page_cache and not _IS_DARWIN:
+            _drop_fd_cache(own_fd)
+        if not chunks:
+            return b""
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    finally:
+        try:
+            os.close(own_fd)
+        except OSError:
+            pass
+
+
+class _InflightWrite:
+    __slots__ = ("event", "has_index", "has_recurrent", "error")
+
+    def __init__(self, *, has_index: bool, has_recurrent: bool) -> None:
+        self.event = threading.Event()
+        self.has_index = has_index
+        self.has_recurrent = has_recurrent
+        self.error: Optional[BaseException] = None
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +676,10 @@ class RadixColdStore:
         require_qsa_alignment: bool = False,
         encryption_key: Optional[bytes | bytearray | memoryview | str] = None,
         require_encryption: bool = False,
+        drop_page_cache: bool = True,
+        use_o_direct: bool = False,
+        sync_touch: bool = False,
+        read_workers: int = 4,
     ) -> None:
         self.root = Path(archive_root)
         self.page_tokens = int(page_tokens)
@@ -611,14 +703,29 @@ class RadixColdStore:
         )
         self.root_key = self.root_key_bytes.hex()
 
+        self._drop_page_cache = bool(drop_page_cache)
+        self._use_o_direct = bool(use_o_direct)
+        self._sync_touch = bool(sync_touch)
+        self._read_workers = max(1, int(read_workers))
+
         self._lock = threading.RLock()
         self._lock_path = self.root / "registry.lock"
         self._registry_path = self.root / "registry.json"
         self._nodes_dir = self.root / "nodes"
         self._direct_pins: dict[str, int] = {}
+        self._dirty_touches: dict[str, float] = {}
+        self._inflight_writes: dict[str, _InflightWrite] = {}
+        self._async_keys: dict[str, list[concurrent.futures.Future[Any]]] = {}
+        self._async_futs: list[concurrent.futures.Future[Any]] = []
+        self._read_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._write_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._accepting_async = True
         self._index_ram_cache: dict[str, bytes] = {}
         self._cipher: Optional[Any] = None
         self._closed = False
+        self._nodes_written = 0
+        self._dedup_skips = 0
+        self._bytes_written = 0
 
         self.root.mkdir(parents=True, exist_ok=True)
         self._nodes_dir.mkdir(parents=True, exist_ok=True)
@@ -706,10 +813,175 @@ class RadixColdStore:
             self._registry.setdefault("roots", {})
             self._registry.setdefault("nodes", {})
 
+    def _merge_dirty_touches_locked(self) -> bool:
+        """Apply buffered write-back ``last_access`` updates into ``self._registry``."""
+        if not self._dirty_touches:
+            return False
+        nodes = self._registry["nodes"]
+        changed = False
+        for k_hex, ts in self._dirty_touches.items():
+            entry = nodes.get(k_hex)
+            if entry is not None and ts > float(entry.get("last_access", 0.0)):
+                entry["last_access"] = ts
+                changed = True
+        return changed
+
     def _save_registry_locked(self) -> None:
+        self._merge_dirty_touches_locked()
         _atomic_write_bytes(
             self._registry_path,
             json.dumps(self._registry, indent=2, sort_keys=True).encode("utf-8"),
+        )
+        self._dirty_touches.clear()
+
+    def flush_touches(self) -> int:
+        """Flush any write-back ``last_access`` timestamps to ``registry.json``."""
+        with self._lock:
+            if not self._dirty_touches or self._closed:
+                return 0
+            count = len(self._dirty_touches)
+        with self._lock, _FileLock(self._lock_path):
+            if not self._dirty_touches:
+                return 0
+            self._reload_registry_locked()
+            changed = self._merge_dirty_touches_locked()
+            if changed:
+                self._save_registry_locked()
+            else:
+                self._dirty_touches.clear()
+        return count
+
+    def _retain_cipher_locked(self) -> Optional[Any]:
+        c = self._cipher
+        if c is not None:
+            c.retain()
+        return c
+
+    def _get_read_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._lock:
+            if self._closed or not self._accepting_async:
+                raise RuntimeError("RadixColdStore is closed.")
+            if self._read_pool is None:
+                self._read_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=self._read_workers,
+                    thread_name_prefix="hkv-radix-rd",
+                )
+            return self._read_pool
+
+    def _get_write_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._lock:
+            if self._closed or not self._accepting_async:
+                raise RuntimeError("RadixColdStore is closed.")
+            if self._write_pool is None:
+                self._write_pool = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="hkv-radix-wr",
+                )
+            return self._write_pool
+
+    def _wait_for_key_writes(self, nk_hex: str) -> None:
+        """Wait only for any queued async or in-flight write targeting ``nk_hex`` (strict RYOW)."""
+        while True:
+            with self._lock:
+                async_futs = list(self._async_keys.get(nk_hex, ()))
+                inflight = self._inflight_writes.get(nk_hex)
+            if async_futs:
+                concurrent.futures.wait(async_futs)
+                continue
+            if inflight is not None:
+                inflight.event.wait()
+                continue
+            return
+
+    def _encode_node_bytes(
+        self,
+        *,
+        nk32: bytes,
+        pk32: bytes,
+        n_tokens: int,
+        depth_pages: int,
+        prefix_tokens: int,
+        kv_raw: bytes,
+        idx_raw: bytes,
+        rec_raw: bytes,
+        cipher: Optional[Any],
+    ) -> bytes:
+        flags = 0
+        if idx_raw:
+            flags |= FLAG_HAS_INDEX
+        if rec_raw:
+            flags |= FLAG_HAS_RECURRENT
+        if cipher is not None:
+            flags |= FLAG_ENCRYPTED
+            inner_hdr = struct.pack("<QQQ", len(kv_raw), len(idx_raw), len(rec_raw))
+            ct = cipher.encrypt_blob(
+                "radix_node",
+                inner_hdr + kv_raw + idx_raw + rec_raw,
+                context=nk32,
+            )
+            return encode_radix_node_record(
+                page_tokens=self.page_tokens,
+                n_tokens=n_tokens,
+                flags=flags,
+                depth_pages=depth_pages,
+                prefix_tokens=prefix_tokens,
+                node_key=nk32,
+                parent_key=pk32,
+                kv_payload=ct,
+                index_payload=b"",
+                recurrent_payload=b"",
+            )
+        return encode_radix_node_record(
+            page_tokens=self.page_tokens,
+            n_tokens=n_tokens,
+            flags=flags,
+            depth_pages=depth_pages,
+            prefix_tokens=prefix_tokens,
+            node_key=nk32,
+            parent_key=pk32,
+            kv_payload=kv_raw,
+            index_payload=idx_raw,
+            recurrent_payload=rec_raw,
+        )
+
+    def _decode_node_bytes(
+        self,
+        nk_hex: str,
+        raw: bytes,
+        cipher: Optional[Any],
+    ) -> RadixNodeRecord:
+        nk32 = bytes.fromhex(nk_hex)
+        hdr, kv_b, idx_b, rec_b = decode_and_verify_radix_node_record(
+            raw, expected_node_key=nk32
+        )
+        flags = int(hdr["flags"])
+        if flags & FLAG_ENCRYPTED:
+            if cipher is None:
+                from horizonkv.crypto import L4IntegrityError
+
+                raise L4IntegrityError(f"Radix node {nk_hex} is encrypted; encryption_key required.")
+            plain = cipher.decrypt_blob("radix_node", kv_b, context=nk32)
+            if len(plain) < 24:
+                raise ValueError(f"Corrupt decrypted radix payload in {nk_hex}")
+            kv_len, idx_len, rec_len = struct.unpack_from("<QQQ", plain, 0)
+            if 24 + kv_len + idx_len + rec_len != len(plain):
+                raise ValueError(f"Corrupt decrypted radix section lengths in {nk_hex}")
+            p0 = 24
+            kv_b = plain[p0 : p0 + kv_len]
+            idx_b = plain[p0 + kv_len : p0 + kv_len + idx_len]
+            rec_b = plain[p0 + kv_len + idx_len : p0 + kv_len + idx_len + rec_len]
+        return RadixNodeRecord(
+            node_key=hdr["node_key"].hex(),
+            parent_key=hdr["parent_key"].hex(),
+            page_tokens=int(hdr["page_tokens"]),
+            n_tokens=int(hdr["n_tokens"]),
+            depth_pages=int(hdr["depth_pages"]),
+            prefix_tokens=int(hdr["prefix_tokens"]),
+            kv_bytes=kv_b,
+            index_bytes=idx_b,
+            recurrent_bytes=rec_b,
+            has_index=bool(flags & FLAG_HAS_INDEX),
+            has_recurrent_snapshot=bool(flags & FLAG_HAS_RECURRENT),
         )
 
     def _node_path(self, node_key_hex: str) -> Path:
@@ -746,7 +1018,12 @@ class RadixColdStore:
         index_bytes: Optional[bytes] = None,
         recurrent_bytes: Optional[bytes] = None,
     ) -> str:
-        """Persist one immutable radix page node keyed by `chain_key(parent_key, page_token_ids)`."""
+        """Persist one immutable radix page node keyed by `chain_key(parent_key, page_token_ids)`.
+
+        Encodes, encrypts, and writes the `.hkvnode` payload outside the registry lock so
+        concurrent reads do not block behind writes, and deduplicates concurrent in-flight
+        writes targeting the same content-addressed node key.
+        """
         if self._closed:
             raise RuntimeError("RadixColdStore is closed.")
         pk32 = _as_key32(parent_key, "parent_key")
@@ -766,153 +1043,640 @@ class RadixColdStore:
         idx_raw = b"" if index_bytes is None else bytes(index_bytes)
         rec_raw = b"" if recurrent_bytes is None else bytes(recurrent_bytes)
 
-        with self._lock, _FileLock(self._lock_path):
-            self._reload_registry_locked()
-            nodes = self._registry["nodes"]
-            if pk_hex == self.root_key:
-                depth_pages = 1
-                prefix_tokens = n_tokens
-            else:
-                parent_entry = nodes.get(pk_hex)
-                if parent_entry is None or parent_entry.get("root_key") != self.root_key:
-                    raise KeyError(
-                        f"Parent radix node {pk_hex[:12]} not found under root {self.root_key[:12]}."
-                    )
-                depth_pages = int(parent_entry["depth_pages"]) + 1
-                prefix_tokens = int(parent_entry["prefix_tokens"]) + n_tokens
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("RadixColdStore is closed.")
+                existing_iw = self._inflight_writes.get(nk_hex)
+                if existing_iw is None:
+                    my_iw = _InflightWrite(has_index=bool(idx_raw), has_recurrent=bool(rec_raw))
+                    self._inflight_writes[nk_hex] = my_iw
+                    cipher = self._retain_cipher_locked()
+                    break
+            # Another thread is writing this exact content-addressed node: wait and deduplicate
+            existing_iw.event.wait()
+            if (
+                existing_iw.error is None
+                and (not idx_raw or existing_iw.has_index)
+                and (not rec_raw or existing_iw.has_recurrent)
+            ):
+                with self._lock:
+                    self._dedup_skips += 1
+                    self._dirty_touches[nk_hex] = time.time()
+                if self._sync_touch:
+                    self.flush_touches()
+                return nk_hex
 
-            # Monotonic upgrade if node already exists (never drop existing index or recurrent cut-point)
-            existing_entry = nodes.get(nk_hex)
-            npath = self._node_path(nk_hex)
-            if existing_entry is not None and npath.is_file():
-                if existing_entry.get("root_key") != self.root_key:
-                    raise ValueError(f"Radix node collision across different roots: {nk_hex}")
-                if (idx_raw and not existing_entry.get("has_index")) or (
-                    rec_raw and not existing_entry.get("has_recurrent_snapshot")
-                ):
-                    prev = self._read_node_locked(nk_hex)
+        parent_pinned = False
+        npath = self._node_path(nk_hex)
+        try:
+            with self._lock, _FileLock(self._lock_path):
+                self._reload_registry_locked()
+                nodes = self._registry["nodes"]
+                if pk_hex == self.root_key:
+                    depth_pages = 1
+                    prefix_tokens = n_tokens
+                else:
+                    parent_entry = nodes.get(pk_hex)
+                    if parent_entry is None or parent_entry.get("root_key") != self.root_key:
+                        raise KeyError(
+                            f"Parent radix node {pk_hex[:12]} not found under root {self.root_key[:12]}."
+                        )
+                    depth_pages = int(parent_entry["depth_pages"]) + 1
+                    prefix_tokens = int(parent_entry["prefix_tokens"]) + n_tokens
+                    self._direct_pins[pk_hex] = self._direct_pins.get(pk_hex, 0) + 1
+                    parent_pinned = True
+
+                # Monotonic upgrade if node already exists (never drop existing index or recurrent cut-point)
+                existing_entry = nodes.get(nk_hex)
+                need_upgrade = False
+                if existing_entry is not None and npath.is_file():
+                    if existing_entry.get("root_key") != self.root_key:
+                        raise ValueError(f"Radix node collision across different roots: {nk_hex}")
+                    if (idx_raw and not existing_entry.get("has_index")) or (
+                        rec_raw and not existing_entry.get("has_recurrent_snapshot")
+                    ):
+                        need_upgrade = True
+                    else:
+                        self._dedup_skips += 1
+                        if self._sync_touch:
+                            existing_entry["last_access"] = time.time()
+                            self._save_registry_locked()
+                        else:
+                            self._dirty_touches[nk_hex] = time.time()
+                        return nk_hex
+
+            if need_upgrade:
+                prev_raw = _read_file_bytes(
+                    npath,
+                    drop_page_cache=self._drop_page_cache,
+                    use_o_direct=self._use_o_direct,
+                )
+                prev = self._decode_node_bytes(nk_hex, prev_raw, cipher)
+                if not idx_raw and prev.index_bytes:
+                    idx_raw = prev.index_bytes
+                if not rec_raw and prev.recurrent_bytes:
+                    rec_raw = prev.recurrent_bytes
+
+            # Encode, encrypt, and persist .hkvnode OFF the registry lock so reads never stall
+            rec_bytes = self._encode_node_bytes(
+                nk32=nk32,
+                pk32=pk32,
+                n_tokens=n_tokens,
+                depth_pages=depth_pages,
+                prefix_tokens=prefix_tokens,
+                kv_raw=kv_raw,
+                idx_raw=idx_raw,
+                rec_raw=rec_raw,
+                cipher=cipher,
+            )
+            _atomic_write_bytes(
+                npath,
+                rec_bytes,
+                drop_page_cache=self._drop_page_cache,
+                use_o_direct=self._use_o_direct,
+            )
+
+            with self._lock, _FileLock(self._lock_path):
+                self._reload_registry_locked()
+                nodes = self._registry["nodes"]
+                if pk_hex != self.root_key:
+                    parent_entry = nodes.get(pk_hex)
+                    if parent_entry is None or parent_entry.get("root_key") != self.root_key:
+                        npath.unlink(missing_ok=True)
+                        raise KeyError(
+                            f"Parent radix node {pk_hex[:12]} disappeared during off-lock write."
+                        )
+                now = time.time()
+                nodes[nk_hex] = {
+                    "root_key": self.root_key,
+                    "parent_key": pk_hex,
+                    "page_tokens": self.page_tokens,
+                    "n_tokens": n_tokens,
+                    "depth_pages": depth_pages,
+                    "prefix_tokens": prefix_tokens,
+                    "disk_bytes": len(rec_bytes),
+                    "has_index": bool(idx_raw),
+                    "has_recurrent_snapshot": bool(rec_raw),
+                    "last_access": now,
+                }
+                if idx_raw:
+                    self._index_ram_cache[nk_hex] = idx_raw
+                self._save_registry_locked()
+                self._nodes_written += 1
+                self._bytes_written += len(rec_bytes)
+                return nk_hex
+        except BaseException as exc:
+            my_iw.error = exc
+            raise
+        finally:
+            if parent_pinned:
+                self._unpin_node(pk_hex)
+            if cipher is not None:
+                cipher.release()
+            with self._lock:
+                self._inflight_writes.pop(nk_hex, None)
+            my_iw.event.set()
+
+    def put_chain(
+        self,
+        parent_key: Union[bytes, str],
+        pages: Sequence[tuple[Any, ...]],
+    ) -> list[str]:
+        """Persist a contiguous chain of pages with deduplication and a single ``registry.json`` commit.
+
+        Each item in ``pages`` is a 2-, 3-, or 4-tuple:
+        ``(page_token_ids, kv_bytes[, index_bytes[, recurrent_bytes]])``.
+        Already-persisted prefix pages (and pages currently being written by concurrent callers)
+        are deduplicated so shared prefixes are written once, and all new pages are committed
+        in one atomic registry update instead of one ``fsync`` per page.
+        """
+        if self._closed:
+            raise RuntimeError("RadixColdStore is closed.")
+        base_pk32 = _as_key32(parent_key, "parent_key")
+        if not pages:
+            return []
+
+        prepared: list[tuple[bytes, str, bytes, str, int, bytes, bytes, bytes]] = []
+        cur_pk32 = base_pk32
+        cur_pk_hex = base_pk32.hex()
+        for item in pages:
+            if len(item) < 2 or len(item) > 4:
+                raise ValueError(
+                    "Each page in put_chain must be (page_token_ids, kv_bytes[, index_bytes[, recurrent_bytes]])"
+                )
+            raw_tids = np.asarray(item[0])
+            if raw_tids.ndim != 1 or raw_tids.size == 0 or int(raw_tids.size) > self.page_tokens:
+                raise ValueError(
+                    f"Page token count {int(raw_tids.size)} out of valid range [1, {self.page_tokens}]."
+                )
+            if np.issubdtype(raw_tids.dtype, np.signedinteger) and int(raw_tids.min()) < 0:
+                raise ValueError("page_token_ids must contain non-negative token IDs.")
+            tids = np.ascontiguousarray(raw_tids, dtype=np.uint32)
+            nk32 = radix_chain_key(cur_pk32, tids)
+            nk_hex = nk32.hex()
+            kv_raw = bytes(item[1])
+            idx_raw = b"" if (len(item) < 3 or item[2] is None) else bytes(item[2])
+            rec_raw = b"" if (len(item) < 4 or item[3] is None) else bytes(item[3])
+            prepared.append((cur_pk32, cur_pk_hex, nk32, nk_hex, int(tids.size), kv_raw, idx_raw, rec_raw))
+            cur_pk32 = nk32
+            cur_pk_hex = nk_hex
+
+        all_keys = [p[3] for p in prepared]
+
+        # Deadlock-free claim: never wait on any in-flight write while holding our own claims.
+        while True:
+            wait_evt: Optional[threading.Event] = None
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("RadixColdStore is closed.")
+                for nk_hex in all_keys:
+                    iw = self._inflight_writes.get(nk_hex)
+                    if iw is not None:
+                        wait_evt = iw.event
+                        break
+                if wait_evt is None:
+                    claimed: dict[str, _InflightWrite] = {}
+                    for p in prepared:
+                        iw = _InflightWrite(has_index=bool(p[6]), has_recurrent=bool(p[7]))
+                        claimed[p[3]] = iw
+                        self._inflight_writes[p[3]] = iw
+                    cipher = self._retain_cipher_locked()
+                    break
+            wait_evt.wait()
+
+        base_pk_hex = base_pk32.hex()
+        parent_pinned = False
+        try:
+            with self._lock, _FileLock(self._lock_path):
+                self._reload_registry_locked()
+                nodes = self._registry["nodes"]
+                if base_pk_hex == self.root_key:
+                    cur_depth = 0
+                    cur_prefix = 0
+                else:
+                    p_entry = nodes.get(base_pk_hex)
+                    if p_entry is None or p_entry.get("root_key") != self.root_key:
+                        raise KeyError(
+                            f"Parent radix node {base_pk_hex[:12]} not found under root {self.root_key[:12]}."
+                        )
+                    cur_depth = int(p_entry["depth_pages"])
+                    cur_prefix = int(p_entry["prefix_tokens"])
+                    self._direct_pins[base_pk_hex] = self._direct_pins.get(base_pk_hex, 0) + 1
+                    parent_pinned = True
+
+                to_write: list[tuple[bytes, str, bytes, str, int, int, int, bytes, bytes, bytes, bool]] = []
+                now = time.time()
+                for pk32, pk_hex, nk32, nk_hex, n_tokens, kv_raw, idx_raw, rec_raw in prepared:
+                    cur_depth += 1
+                    cur_prefix += n_tokens
+                    existing = nodes.get(nk_hex)
+                    npath = self._node_path(nk_hex)
+                    if existing is not None and npath.is_file():
+                        if existing.get("root_key") != self.root_key:
+                            raise ValueError(f"Radix node collision across different roots: {nk_hex}")
+                        need_up = bool(
+                            (idx_raw and not existing.get("has_index"))
+                            or (rec_raw and not existing.get("has_recurrent_snapshot"))
+                        )
+                        if not need_up:
+                            self._dedup_skips += 1
+                            self._dirty_touches[nk_hex] = now
+                            continue
+                        to_write.append(
+                            (pk32, pk_hex, nk32, nk_hex, n_tokens, cur_depth, cur_prefix, kv_raw, idx_raw, rec_raw, True)
+                        )
+                    else:
+                        to_write.append(
+                            (pk32, pk_hex, nk32, nk_hex, n_tokens, cur_depth, cur_prefix, kv_raw, idx_raw, rec_raw, False)
+                        )
+
+            if not to_write:
+                if self._sync_touch:
+                    self.flush_touches()
+                return all_keys
+
+            written_meta: list[tuple[str, dict[str, Any], bytes, int]] = []
+            for pk32, pk_hex, nk32, nk_hex, n_tokens, depth_p, prefix_t, kv_raw, idx_raw, rec_raw, need_up in to_write:
+                npath = self._node_path(nk_hex)
+                if need_up:
+                    prev_raw = _read_file_bytes(
+                        npath,
+                        drop_page_cache=self._drop_page_cache,
+                        use_o_direct=self._use_o_direct,
+                    )
+                    prev = self._decode_node_bytes(nk_hex, prev_raw, cipher)
                     if not idx_raw and prev.index_bytes:
                         idx_raw = prev.index_bytes
                     if not rec_raw and prev.recurrent_bytes:
                         rec_raw = prev.recurrent_bytes
-                else:
-                    existing_entry["last_access"] = time.time()
-                    self._save_registry_locked()
-                    return nk_hex
 
-            flags = 0
-            if idx_raw:
-                flags |= FLAG_HAS_INDEX
-            if rec_raw:
-                flags |= FLAG_HAS_RECURRENT
-
-            if self._cipher is not None:
-                flags |= FLAG_ENCRYPTED
-                inner_hdr = struct.pack("<QQQ", len(kv_raw), len(idx_raw), len(rec_raw))
-                ct = self._cipher.encrypt_blob(
-                    "radix_node",
-                    inner_hdr + kv_raw + idx_raw + rec_raw,
-                    context=nk32,
-                )
-                rec_bytes = encode_radix_node_record(
-                    page_tokens=self.page_tokens,
+                rec_bytes = self._encode_node_bytes(
+                    nk32=nk32,
+                    pk32=pk32,
                     n_tokens=n_tokens,
-                    flags=flags,
-                    depth_pages=depth_pages,
-                    prefix_tokens=prefix_tokens,
-                    node_key=nk32,
-                    parent_key=pk32,
-                    kv_payload=ct,
-                    index_payload=b"",
-                    recurrent_payload=b"",
+                    depth_pages=depth_p,
+                    prefix_tokens=prefix_t,
+                    kv_raw=kv_raw,
+                    idx_raw=idx_raw,
+                    rec_raw=rec_raw,
+                    cipher=cipher,
                 )
-            else:
-                rec_bytes = encode_radix_node_record(
-                    page_tokens=self.page_tokens,
-                    n_tokens=n_tokens,
-                    flags=flags,
-                    depth_pages=depth_pages,
-                    prefix_tokens=prefix_tokens,
-                    node_key=nk32,
-                    parent_key=pk32,
-                    kv_payload=kv_raw,
-                    index_payload=idx_raw,
-                    recurrent_payload=rec_raw,
+                _atomic_write_bytes(
+                    npath,
+                    rec_bytes,
+                    drop_page_cache=self._drop_page_cache,
+                    use_o_direct=self._use_o_direct,
+                )
+                written_meta.append(
+                    (
+                        nk_hex,
+                        {
+                            "root_key": self.root_key,
+                            "parent_key": pk_hex,
+                            "page_tokens": self.page_tokens,
+                            "n_tokens": n_tokens,
+                            "depth_pages": depth_p,
+                            "prefix_tokens": prefix_t,
+                            "disk_bytes": len(rec_bytes),
+                            "has_index": bool(idx_raw),
+                            "has_recurrent_snapshot": bool(rec_raw),
+                            "last_access": time.time(),
+                        },
+                        idx_raw,
+                        len(rec_bytes),
+                    )
                 )
 
-            _atomic_write_bytes(npath, rec_bytes)
-            now = time.time()
-            nodes[nk_hex] = {
-                "root_key": self.root_key,
-                "parent_key": pk_hex,
-                "page_tokens": self.page_tokens,
-                "n_tokens": n_tokens,
-                "depth_pages": depth_pages,
-                "prefix_tokens": prefix_tokens,
-                "disk_bytes": len(rec_bytes),
-                "has_index": bool(idx_raw),
-                "has_recurrent_snapshot": bool(rec_raw),
-                "last_access": now,
-            }
-            if idx_raw:
-                self._index_ram_cache[nk_hex] = idx_raw
-            self._save_registry_locked()
-            return nk_hex
+            with self._lock, _FileLock(self._lock_path):
+                self._reload_registry_locked()
+                nodes = self._registry["nodes"]
+                first_parent = str(written_meta[0][1]["parent_key"])
+                for req_parent in {base_pk_hex, first_parent}:
+                    if req_parent != self.root_key:
+                        p_entry = nodes.get(req_parent)
+                        if p_entry is None or p_entry.get("root_key") != self.root_key:
+                            for nk_hex, _, _, _ in written_meta:
+                                self._node_path(nk_hex).unlink(missing_ok=True)
+                            raise KeyError(
+                                f"Parent radix node {req_parent[:12]} disappeared during off-lock chain write."
+                            )
+                for nk_hex, entry_dict, idx_raw, nbytes in written_meta:
+                    nodes[nk_hex] = entry_dict
+                    if idx_raw:
+                        self._index_ram_cache[nk_hex] = idx_raw
+                    self._nodes_written += 1
+                    self._bytes_written += nbytes
+                self._save_registry_locked()
+            return all_keys
+        except BaseException as exc:
+            for iw in claimed.values():
+                iw.error = exc
+            raise
+        finally:
+            if parent_pinned:
+                self._unpin_node(base_pk_hex)
+            if cipher is not None:
+                cipher.release()
+            with self._lock:
+                for nk_hex in claimed:
+                    self._inflight_writes.pop(nk_hex, None)
+            for iw in claimed.values():
+                iw.event.set()
+
+    def _register_async_future(
+        self,
+        keys: Sequence[str],
+        out_fut: concurrent.futures.Future[Any],
+    ) -> None:
+        with self._lock:
+            self._async_futs.append(out_fut)
+            for k in keys:
+                self._async_keys.setdefault(k, []).append(out_fut)
+
+    def _retire_async_future(
+        self,
+        keys: Sequence[str],
+        out_fut: concurrent.futures.Future[Any],
+    ) -> None:
+        with self._lock:
+            try:
+                self._async_futs.remove(out_fut)
+            except ValueError:
+                pass
+            for k in keys:
+                lst = self._async_keys.get(k)
+                if lst is not None:
+                    try:
+                        lst.remove(out_fut)
+                    except ValueError:
+                        pass
+                    if not lst:
+                        self._async_keys.pop(k, None)
+
+    def put_node_async(
+        self,
+        parent_key: Union[bytes, str],
+        page_token_ids: Sequence[int] | np.ndarray,
+        kv_bytes: bytes,
+        *,
+        index_bytes: Optional[bytes] = None,
+        recurrent_bytes: Optional[bytes] = None,
+    ) -> concurrent.futures.Future[str]:
+        """Queue ``put_node`` on the dedicated background write worker so concurrent reads never block."""
+        pk32 = _as_key32(parent_key, "parent_key")
+        raw_tids = np.asarray(page_token_ids)
+        if raw_tids.ndim != 1 or raw_tids.size == 0 or int(raw_tids.size) > self.page_tokens:
+            raise ValueError(
+                f"Page token count {int(raw_tids.size)} out of valid range [1, {self.page_tokens}]."
+            )
+        if np.issubdtype(raw_tids.dtype, np.signedinteger) and int(raw_tids.min()) < 0:
+            raise ValueError("page_token_ids must contain non-negative token IDs.")
+        tids = np.ascontiguousarray(raw_tids, dtype=np.uint32).copy()
+        nk_hex = radix_chain_key(pk32, tids).hex()
+        kv_copy = bytes(kv_bytes)
+        idx_copy = None if index_bytes is None else bytes(index_bytes)
+        rec_copy = None if recurrent_bytes is None else bytes(recurrent_bytes)
+
+        pool = self._get_write_pool()
+        out_fut: concurrent.futures.Future[str] = concurrent.futures.Future()
+        self._register_async_future((nk_hex,), out_fut)
+
+        def _work() -> None:
+            try:
+                res = self.put_node(
+                    pk32,
+                    tids,
+                    kv_copy,
+                    index_bytes=idx_copy,
+                    recurrent_bytes=rec_copy,
+                )
+                if not out_fut.done():
+                    out_fut.set_result(res)
+            except BaseException as exc:
+                if not out_fut.done():
+                    out_fut.set_exception(exc)
+            finally:
+                self._retire_async_future((nk_hex,), out_fut)
+
+        try:
+            pool.submit(_work)
+        except BaseException:
+            self._retire_async_future((nk_hex,), out_fut)
+            raise
+        return out_fut
+
+    def put_chain_async(
+        self,
+        parent_key: Union[bytes, str],
+        pages: Sequence[tuple[Any, ...]],
+    ) -> concurrent.futures.Future[list[str]]:
+        """Queue ``put_chain`` on the dedicated background write worker with per-key RYOW tracking."""
+        pk32 = _as_key32(parent_key, "parent_key")
+        if not pages:
+            done_fut: concurrent.futures.Future[list[str]] = concurrent.futures.Future()
+            done_fut.set_result([])
+            return done_fut
+
+        copied_pages: list[tuple[np.ndarray, bytes, Optional[bytes], Optional[bytes]]] = []
+        keys: list[str] = []
+        cur = pk32
+        for item in pages:
+            if len(item) < 2 or len(item) > 4:
+                raise ValueError(
+                    "Each page in put_chain_async must be (page_token_ids, kv_bytes[, index_bytes[, recurrent_bytes]])"
+                )
+            raw_tids = np.asarray(item[0])
+            if raw_tids.ndim != 1 or raw_tids.size == 0 or int(raw_tids.size) > self.page_tokens:
+                raise ValueError(
+                    f"Page token count {int(raw_tids.size)} out of valid range [1, {self.page_tokens}]."
+                )
+            if np.issubdtype(raw_tids.dtype, np.signedinteger) and int(raw_tids.min()) < 0:
+                raise ValueError("page_token_ids must contain non-negative token IDs.")
+            tids = np.ascontiguousarray(raw_tids, dtype=np.uint32).copy()
+            cur = radix_chain_key(cur, tids)
+            keys.append(cur.hex())
+            copied_pages.append(
+                (
+                    tids,
+                    bytes(item[1]),
+                    None if (len(item) < 3 or item[2] is None) else bytes(item[2]),
+                    None if (len(item) < 4 or item[3] is None) else bytes(item[3]),
+                )
+            )
+
+        pool = self._get_write_pool()
+        out_fut: concurrent.futures.Future[list[str]] = concurrent.futures.Future()
+        self._register_async_future(keys, out_fut)
+
+        def _work() -> None:
+            try:
+                res = self.put_chain(pk32, copied_pages)
+                if not out_fut.done():
+                    out_fut.set_result(res)
+            except BaseException as exc:
+                if not out_fut.done():
+                    out_fut.set_exception(exc)
+            finally:
+                self._retire_async_future(keys, out_fut)
+
+        try:
+            pool.submit(_work)
+        except BaseException:
+            self._retire_async_future(keys, out_fut)
+            raise
+        return out_fut
+
+    def wait_writes(self) -> None:
+        """Wait for all queued background writes to finish, re-raising any write error."""
+        with self._lock:
+            futs = list(self._async_futs)
+        if not futs:
+            return
+        concurrent.futures.wait(futs)
+        for fut in futs:
+            fut.result()
 
     def _read_node_locked(self, nk_hex: str) -> RadixNodeRecord:
         npath = self._node_path(nk_hex)
         if not npath.is_file():
             raise FileNotFoundError(f"Missing radix node file for {nk_hex}: {npath}")
-        raw = npath.read_bytes()
-        nk32 = bytes.fromhex(nk_hex)
-        hdr, kv_b, idx_b, rec_b = decode_and_verify_radix_node_record(
-            raw, expected_node_key=nk32
+        raw = _read_file_bytes(
+            npath,
+            drop_page_cache=self._drop_page_cache,
+            use_o_direct=self._use_o_direct,
         )
-        flags = int(hdr["flags"])
-        if flags & FLAG_ENCRYPTED:
-            if self._cipher is None:
-                from horizonkv.crypto import L4IntegrityError
-
-                raise L4IntegrityError(f"Radix node {nk_hex} is encrypted; encryption_key required.")
-            plain = self._cipher.decrypt_blob("radix_node", kv_b, context=nk32)
-            if len(plain) < 24:
-                raise ValueError(f"Corrupt decrypted radix payload in {nk_hex}")
-            kv_len, idx_len, rec_len = struct.unpack_from("<QQQ", plain, 0)
-            if 24 + kv_len + idx_len + rec_len != len(plain):
-                raise ValueError(f"Corrupt decrypted radix section lengths in {nk_hex}")
-            p0 = 24
-            kv_b = plain[p0 : p0 + kv_len]
-            idx_b = plain[p0 + kv_len : p0 + kv_len + idx_len]
-            rec_b = plain[p0 + kv_len + idx_len : p0 + kv_len + idx_len + rec_len]
-        return RadixNodeRecord(
-            node_key=hdr["node_key"].hex(),
-            parent_key=hdr["parent_key"].hex(),
-            page_tokens=int(hdr["page_tokens"]),
-            n_tokens=int(hdr["n_tokens"]),
-            depth_pages=int(hdr["depth_pages"]),
-            prefix_tokens=int(hdr["prefix_tokens"]),
-            kv_bytes=kv_b,
-            index_bytes=idx_b,
-            recurrent_bytes=rec_b,
-            has_index=bool(flags & FLAG_HAS_INDEX),
-            has_recurrent_snapshot=bool(flags & FLAG_HAS_RECURRENT),
-        )
+        return self._decode_node_bytes(nk_hex, raw, self._cipher)
 
     def get_node(self, node_key: Union[bytes, str], *, touch: bool = True) -> RadixNodeRecord:
-        """Read, SHA-256 verify, optionally decrypt, and return one radix node record."""
+        """Read, SHA-256 verify, optionally decrypt, and return one radix node record.
+
+        Reads the `.hkvnode` payload and performs SHA-256 / AEAD verification outside the
+        registry lock so multiple cold restores proceed concurrently and never wait behind
+        unrelated background writes. Access timestamps are coalesced in memory by default
+        (``sync_touch=False``) and flushed on eviction, write commits, ``flush_touches()``,
+        or ``close()``.
+        """
         if self._closed:
             raise RuntimeError("RadixColdStore is closed.")
         nk_hex = _as_key32(node_key, "node_key").hex()
-        with self._lock, _FileLock(self._lock_path):
-            self._reload_registry_locked()
-            entry = self._registry["nodes"].get(nk_hex)
-            if entry is None or entry.get("root_key") != self.root_key:
-                raise KeyError(f"Radix node {nk_hex[:12]} not found under root {self.root_key[:12]}.")
-            rec = self._read_node_locked(nk_hex)
-            if touch:
-                entry["last_access"] = time.time()
-                self._save_registry_locked()
-            return rec
+        self._wait_for_key_writes(nk_hex)
+
+        npath = self._node_path(nk_hex)
+        open_fd: Optional[int] = None
+        cipher: Optional[Any] = None
+        pinned = False
+        try:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("RadixColdStore is closed.")
+                entry = self._registry["nodes"].get(nk_hex)
+                need_reload = entry is None or entry.get("root_key") != self.root_key
+                if not need_reload:
+                    self._direct_pins[nk_hex] = self._direct_pins.get(nk_hex, 0) + 1
+                    pinned = True
+                    cipher = self._retain_cipher_locked()
+                    if not self._use_o_direct:
+                        try:
+                            open_fd = os.open(str(npath), os.O_RDONLY | _O_BIN)
+                        except FileNotFoundError:
+                            need_reload = True
+                            self._unpin_node(nk_hex)
+                            pinned = False
+                            if cipher is not None:
+                                cipher.release()
+                                cipher = None
+
+            if need_reload:
+                with self._lock, _FileLock(self._lock_path):
+                    if self._closed:
+                        raise RuntimeError("RadixColdStore is closed.")
+                    self._reload_registry_locked()
+                    entry = self._registry["nodes"].get(nk_hex)
+                    if entry is None or entry.get("root_key") != self.root_key:
+                        raise KeyError(
+                            f"Radix node {nk_hex[:12]} not found under root {self.root_key[:12]}."
+                        )
+                    self._direct_pins[nk_hex] = self._direct_pins.get(nk_hex, 0) + 1
+                    pinned = True
+                    cipher = self._retain_cipher_locked()
+                    if not self._use_o_direct:
+                        try:
+                            open_fd = os.open(str(npath), os.O_RDONLY | _O_BIN)
+                        except FileNotFoundError as exc:
+                            raise FileNotFoundError(
+                                f"Missing radix node file for {nk_hex}: {npath}"
+                            ) from exc
+
+            # Perform disk read, SHA-256 verification, and optional AEAD decrypt OFF all locks
+            if self._use_o_direct:
+                if not npath.is_file():
+                    raise FileNotFoundError(f"Missing radix node file for {nk_hex}: {npath}")
+                raw = _read_file_bytes(
+                    npath,
+                    drop_page_cache=self._drop_page_cache,
+                    use_o_direct=True,
+                )
+            else:
+                fd_to_read = open_fd
+                open_fd = None
+                raw = _read_file_bytes(
+                    npath,
+                    fd=fd_to_read,
+                    drop_page_cache=self._drop_page_cache,
+                    use_o_direct=False,
+                )
+            rec = self._decode_node_bytes(nk_hex, raw, cipher)
+        finally:
+            if open_fd is not None:
+                try:
+                    os.close(open_fd)
+                except OSError:
+                    pass
+            if cipher is not None:
+                cipher.release()
+            if pinned:
+                self._unpin_node(nk_hex)
+
+        if touch:
+            now = time.time()
+            with self._lock:
+                self._dirty_touches[nk_hex] = now
+            if self._sync_touch:
+                self.flush_touches()
+        return rec
+
+    def get_nodes(
+        self,
+        node_keys: Sequence[Union[bytes, str]],
+        *,
+        touch: bool = True,
+        max_workers: Optional[int] = None,
+    ) -> list[RadixNodeRecord]:
+        """Read and verify multiple radix nodes concurrently (preserving input order)."""
+        if self._closed:
+            raise RuntimeError("RadixColdStore is closed.")
+        if not node_keys:
+            return []
+        if len(node_keys) == 1:
+            return [self.get_node(node_keys[0], touch=touch)]
+
+        workers = self._read_workers if max_workers is None else max(1, int(max_workers))
+        if workers <= 1:
+            return [self.get_node(nk, touch=touch) for nk in node_keys]
+
+        if max_workers is None or workers == self._read_workers:
+            pool = self._get_read_pool()
+            futs = [pool.submit(self.get_node, nk, touch=touch) for nk in node_keys]
+            concurrent.futures.wait(futs)
+            return [f.result() for f in futs]
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="hkv-radix-rd"
+        ) as tmp_pool:
+            futs = [tmp_pool.submit(self.get_node, nk, touch=touch) for nk in node_keys]
+            concurrent.futures.wait(futs)
+            return [f.result() for f in futs]
 
     def lookup_prefix(self, token_ids: Sequence[int] | np.ndarray) -> tuple[list[str], int]:
         """Longest-prefix match in the cold radix store.
@@ -1074,6 +1838,7 @@ class RadixColdStore:
         evicted: list[str] = []
         with self._lock, _FileLock(self._lock_path):
             self._reload_registry_locked()
+            touches_changed = self._merge_dirty_touches_locked()
             nodes = self._registry["nodes"]
             child_counts: dict[str, int] = {}
             total = 0
@@ -1085,12 +1850,14 @@ class RadixColdStore:
 
             resolved_root = self.root.resolve()
             while total > cap:
-                # Eligible leaves: zero live children and zero active in-process or cross-process pins
+                # Eligible leaves: zero live children, no active pins, and no in-flight writes
                 candidates = [
                     (float(entry.get("last_access", 0.0)), nk)
                     for nk, entry in nodes.items()
                     if child_counts.get(nk, 0) == 0
                     and self._direct_pins.get(nk, 0) == 0
+                    and nk not in self._inflight_writes
+                    and nk not in self._async_keys
                     and not _is_generation_pinned(resolved_root, f"radix_{nk}")
                 ]
                 if not candidates:
@@ -1103,6 +1870,7 @@ class RadixColdStore:
                 if pk in child_counts:
                     child_counts[pk] = max(0, child_counts[pk] - 1)
                 self._index_ram_cache.pop(victim, None)
+                self._dirty_touches.pop(victim, None)
                 vpath = self._node_path(victim)
                 try:
                     vpath.unlink(missing_ok=True)
@@ -1111,8 +1879,10 @@ class RadixColdStore:
                     pass
                 evicted.append(victim)
 
-            if evicted:
+            if evicted or touches_changed:
                 self._save_registry_locked()
+            else:
+                self._dirty_touches.clear()
         return evicted
 
     def stats(self) -> dict[str, Any]:
@@ -1132,12 +1902,33 @@ class RadixColdStore:
                 "root_disk_bytes": sum(int(v.get("disk_bytes", 0)) for v in my_nodes),
                 "pinned_nodes": len(self._direct_pins),
                 "encrypted": self._cipher is not None,
+                "nodes_written": self._nodes_written,
+                "dedup_skips": self._dedup_skips,
+                "bytes_written": self._bytes_written,
+                "dirty_touches": len(self._dirty_touches),
             }
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._accepting_async = False
+            wp = self._write_pool
+            self._write_pool = None
+            rp = self._read_pool
+            self._read_pool = None
+        if wp is not None:
+            wp.shutdown(wait=True)
+        if rp is not None:
+            rp.shutdown(wait=True)
+        try:
+            self.flush_touches()
+        except OSError:
+            pass
+        with self._lock:
             self._closed = True
             self._index_ram_cache.clear()
+            self._dirty_touches.clear()
             if self._cipher is not None:
                 c = self._cipher
                 self._cipher = None
