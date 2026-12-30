@@ -72,6 +72,14 @@ from horizonkv.radix import (
     radix_root_key,
     score_xq_bounds,
 )
+from horizonkv.zipback import (
+    LUT12Codec,
+    ZipBackEntry,
+    ZipBackHostTier,
+    ZipBackStats,
+    pack_bf16_tensor_lut12,
+    unpack_bf16_tensor_lut12,
+)
 from horizonkv.wht_quant import (
     CenteredWHTBank,
     HorizonWHTColdArchive,
@@ -155,6 +163,12 @@ __all__: list[str] = [
     "ClusteredBallBoxIndex",
     "build_clustered_ball_box_index",
     "select_candidate_mla_sboxes_chunk",
+    "LUT12Codec",
+    "ZipBackEntry",
+    "ZipBackStats",
+    "ZipBackHostTier",
+    "pack_bf16_tensor_lut12",
+    "unpack_bf16_tensor_lut12",
 ]
 
 try:
