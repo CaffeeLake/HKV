@@ -305,16 +305,29 @@ def exact_index_bounds(
     """
     q64 = np.asarray(q_f, dtype=np.float64)
     Di = int(q64.shape[-1])
+    if codes.ndim != 2 or codes.shape[1] != Di:
+        raise ValueError("exact_index_bounds: expected one code vector per key matching the query width")
+    n = codes.shape[0]
+    if scale.shape != (n,) or rho.shape != (n,):
+        raise ValueError("exact_index_bounds: expected one scale and one radius per key")
     c_d = float((Di + 4) * (2.0 ** -22))
     q_l2 = np.linalg.norm(q64, axis=-1)[:, None]                       # (H, 1)
-    cf = codes.astype(np.float32)
-    s64 = scale.astype(np.float64)
-    r64 = rho.astype(np.float64)
-    a = (np.asarray(q_f, dtype=np.float32) @ cf.T).astype(np.float64) * s64[None, :]  # (H, n)
-    kt_l2 = np.linalg.norm(cf, axis=-1).astype(np.float64) * s64      # ||k~||
-    e = q_l2 * (r64 + c_d * (kt_l2 + r64))[None, :]
-    lo = np.maximum(a - e, 0.0).sum(axis=0) * inv_sq * (1.0 - 2.0 ** -18)
-    hi = np.maximum(a + e, 0.0).sum(axis=0) * inv_sq * (1.0 + 2.0 ** -18)
+    q32 = np.asarray(q_f, dtype=np.float32)
+    lo = np.empty(n, dtype=np.float64)
+    hi = np.empty(n, dtype=np.float64)
+    # Only the two bounds per key need to survive this pass. At Di=128
+    # a tile of 4096 expanded keys occupies 2 MiB even for a long prefix.
+    tile = 4096
+    for start in range(0, n, tile):
+        rows = slice(start, start + tile)
+        cf = codes[rows].astype(np.float32)
+        s64 = scale[rows].astype(np.float64)
+        r64 = rho[rows].astype(np.float64)
+        a = (q32 @ cf.T).astype(np.float64) * s64[None, :]
+        kt_l2 = np.linalg.norm(cf, axis=-1).astype(np.float64) * s64
+        e = q_l2 * (r64 + c_d * (kt_l2 + r64))[None, :]
+        lo[rows] = np.maximum(a - e, 0.0).sum(axis=0) * inv_sq * (1.0 - 2.0 ** -18)
+        hi[rows] = np.maximum(a + e, 0.0).sum(axis=0) * inv_sq * (1.0 + 2.0 ** -18)
     return lo, hi
 
 
