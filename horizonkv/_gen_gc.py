@@ -43,6 +43,58 @@ else:
 _PIN_LOCK = threading.RLock()
 _INPROC_PINS: dict[tuple[str, str], int] = {}
 _PINS_DIR_NAME = ".hkv_pins"
+_WRITER_LOCKS_GUARD = threading.Lock()
+_WRITER_LOCKS: dict[str, threading.Lock] = {}
+_O_BIN = getattr(os, "O_BINARY", 0)
+
+
+class SessionWriterLock:
+    """In-process + cross-process exclusive lock serializing manifest commit & reclamation per session_dir."""
+
+    def __init__(self, session_dir: Path | str) -> None:
+        self._sdir = Path(session_dir).resolve()
+        self._key = str(self._sdir)
+        self._lock_path = self._sdir / ".hkv_writer.lock"
+        self._fd: int = -1
+        with _WRITER_LOCKS_GUARD:
+            lock = _WRITER_LOCKS.get(self._key)
+            if lock is None:
+                lock = threading.Lock()
+                _WRITER_LOCKS[self._key] = lock
+            self._tlock = lock
+
+    def __enter__(self) -> "SessionWriterLock":
+        self._tlock.acquire()
+        try:
+            self._sdir.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR | _O_BIN, 0o600)
+            try:
+                if _IS_WINDOWS:
+                    if msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+            except Exception:
+                os.close(fd)
+                raise
+            self._fd = fd
+        except Exception:
+            self._tlock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        try:
+            if self._fd >= 0:
+                try:
+                    _unlock_fd(self._fd)
+                finally:
+                    os.close(self._fd)
+                    self._fd = -1
+        finally:
+            self._tlock.release()
 
 
 def _try_lock_exclusive_nonblocking(fd: int) -> bool:
@@ -92,7 +144,13 @@ def extract_generation_name(rel_paths: Iterable[str]) -> str:
 class SessionGenerationPin:
     """Refcounted reader pin shared across all layers of one loaded session (<= 1 FD)."""
 
-    def __init__(self, session_dir: Path | str, gen_name: str = "") -> None:
+    def __init__(
+        self,
+        session_dir: Path | str,
+        gen_name: str = "",
+        *,
+        strict_cross_process: bool = False,
+    ) -> None:
         self._sdir = Path(session_dir).resolve()
         self._gen_name = str(gen_name or "")
         self._key = (str(self._sdir), self._gen_name)
@@ -104,18 +162,20 @@ class SessionGenerationPin:
         with _PIN_LOCK:
             _INPROC_PINS[self._key] = _INPROC_PINS.get(self._key, 0) + 1
 
-        # Best-effort cross-process reader pin file (gracefully skipped on read-only FS)
+        # Cross-process pin file (best-effort for read-only readers; strict for writable staging)
         try:
             pins_dir = self._sdir / _PINS_DIR_NAME
             pins_dir.mkdir(parents=True, exist_ok=True)
             tag = self._gen_name if self._gen_name else "root"
             pin_path = pins_dir / f"{tag}.{os.getpid()}.{uuid.uuid4().hex[:8]}.pin"
-            fd = os.open(str(pin_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            fd = os.open(str(pin_path), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _O_BIN, 0o600)
             try:
                 os.write(fd, b"1")
                 if not _try_lock_exclusive_nonblocking(fd):
                     os.close(fd)
                     pin_path.unlink(missing_ok=True)
+                    if strict_cross_process:
+                        raise OSError(f"Failed to lock cross-process staging pin {pin_path}")
                 else:
                     self._fd = fd
                     self._pin_path = pin_path
@@ -125,8 +185,12 @@ class SessionGenerationPin:
                 except OSError:
                     pass
                 pin_path.unlink(missing_ok=True)
+                if strict_cross_process:
+                    raise
         except OSError:
-            pass
+            if strict_cross_process:
+                self.release()
+                raise
 
     def retain(self) -> "SessionGenerationPin":
         with _PIN_LOCK:

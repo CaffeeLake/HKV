@@ -56,6 +56,11 @@ from horizonkv.qbox import (
     build_clustered_ball_box_index,
     select_candidate_mla_sboxes_chunk,
 )
+from horizonkv.qwen4_handoff import (
+    Qwen4HandoffWriter,
+    pack_qwen4_sboxes,
+    quantize_qwen4_kv_blocks,
+)
 from horizonkv.radix import (
     RadixColdStore,
     RadixNodePin,
@@ -135,6 +140,9 @@ __all__: list[str] = [
     "require_session_model_fingerprint",
     "validate_session_handoff",
     "compare_session_handoff",
+    "Qwen4HandoffWriter",
+    "quantize_qwen4_kv_blocks",
+    "pack_qwen4_sboxes",
     "RadixColdStore",
     "RadixNodePin",
     "RadixNodeRecord",

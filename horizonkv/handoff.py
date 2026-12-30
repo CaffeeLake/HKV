@@ -529,6 +529,18 @@ def validate_session_handoff(
             rel_prefix = lm.get("rel_disk_prefix")
             n_blocks = int(lm.get("n_blocks", 0))
             n_sboxes = int(lm.get("n_sboxes", 0))
+            sbox_size = int(lm.get("sbox_size", 64))
+            if "sbox_tail_n" in lm:
+                raw_tail_n = lm["sbox_tail_n"]
+                if type(raw_tail_n) is not int:
+                    raise ValueError(
+                        f"Qwen4 layer {lm.get('layer_idx')} in {sdir} has invalid sbox_tail_n={raw_tail_n!r} (expected int)."
+                    )
+                if not (0 <= raw_tail_n < sbox_size) or (n_sboxes * sbox_size + raw_tail_n != n_blocks):
+                    raise ValueError(
+                        f"Qwen4 layer {lm.get('layer_idx')} in {sdir} violates super-box invariant: "
+                        f"n_sboxes({n_sboxes}) * sbox_size({sbox_size}) + sbox_tail_n({raw_tail_n}) != n_blocks({n_blocks})."
+                    )
             if rel_prefix is None:
                 continue
             kv_sz, idx_sz, sbox_sz, idx_page_sz = _qwen4_expected_record_sizes(lm, encrypted)
